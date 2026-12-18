@@ -5,7 +5,7 @@ namespace rsc::env {
 
 namespace {
 
-constexpr int32_t kBlockSize = 64;
+constexpr int32_t kBlockSize = 32;
 
 __device__ inline void compact_push(bool need, int32_t idx,
                                     int32_t *active_count, int32_t *active) {
@@ -65,7 +65,7 @@ __device__ inline void accumulate_stats(const Arena1v1 &a,
               static_cast<unsigned long long>(a.pickup[1]));
 }
 
-__global__ void __launch_bounds__(kBlockSize, 10)
+__global__ void __launch_bounds__(kBlockSize, 18)
     step_1v0_hot_kernel(ArenaSoa state, const float *controls,
                         const __grid_constant__ Shared shared,
                         int32_t *active_count, int32_t *active,
@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(kBlockSize, 10)
   compact_push(need_cold, i, active_count, active);
 }
 
-__global__ void __launch_bounds__(kBlockSize, 8)
+__global__ void __launch_bounds__(kBlockSize, 16)
     step_1v0_cold_kernel(ArenaSoa state, const float *controls,
                          const __grid_constant__ Shared shared,
                          const int32_t *active_count, const int32_t *active,
@@ -184,7 +184,7 @@ __global__ void set_state_1v1_kernel(Arena1v1Soa state, const float *ball_in,
   store_arena1v1(state, i, a);
 }
 
-__global__ void __launch_bounds__(kBlockSize, 10)
+__global__ void __launch_bounds__(kBlockSize, 20)
     step_1v1_hot_kernel(Arena1v1Soa state, const float *controls,
                         const __grid_constant__ Shared shared,
                         unsigned long long *stats, int32_t *active_count,
@@ -212,7 +212,7 @@ __global__ void __launch_bounds__(kBlockSize, 10)
   compact_push(need_cold, i, active_count, active);
 }
 
-__global__ void __launch_bounds__(kBlockSize, 8)
+__global__ void __launch_bounds__(kBlockSize, 16)
     step_1v1_cold_kernel(Arena1v1Soa state, const float *controls,
                          const __grid_constant__ Shared shared,
                          unsigned long long *stats, const int32_t *active_count,

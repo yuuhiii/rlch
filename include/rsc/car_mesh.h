@@ -433,12 +433,39 @@ RSC_HD inline void add_separated_contact(CarTriManifold &m, const car::State &s,
                      threshold);
 }
 
+RSC_HD inline float aabb_box_dist2(Vec3 core, Vec3 lmin, Vec3 lmax) {
+  float d2 = 0.f;
+  if (lmax.x < -core.x) {
+    const float dx = -core.x - lmax.x;
+    d2 += dx * dx;
+  } else if (lmin.x > core.x) {
+    const float dx = lmin.x - core.x;
+    d2 += dx * dx;
+  }
+  if (lmax.y < -core.y) {
+    const float dy = -core.y - lmax.y;
+    d2 += dy * dy;
+  } else if (lmin.y > core.y) {
+    const float dy = lmin.y - core.y;
+    d2 += dy * dy;
+  }
+  if (lmax.z < -core.z) {
+    const float dz = -core.z - lmax.z;
+    d2 += dz * dz;
+  } else if (lmin.z > core.z) {
+    const float dz = lmin.z - core.z;
+    d2 += dz * dz;
+  }
+  return d2;
+}
+
 RSC_HD inline void collide_car_mesh(const car::State &s, const ArenaView &arena,
                                     int32_t mesh_index, Vec3 box_center,
                                     Vec3 core, float margin, Vec3 lo, Vec3 hi,
                                     float threshold, CarContacts &list) {
   CarTriManifold manifold;
   const float max_gap = margin + threshold;
+  const float max_gap2 = max_gap * max_gap + 1e-6f;
   const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
   const Vec3 qlo = lo - eps;
   const Vec3 qhi = hi + eps;
@@ -453,6 +480,10 @@ RSC_HD inline void collide_car_mesh(const car::State &s, const ArenaView &arena,
     const Vec3 q[3] = {car::apply_transposed(s.basis, tri.a - box_center),
                        car::apply_transposed(s.basis, tri.b - box_center),
                        car::apply_transposed(s.basis, tri.c - box_center)};
+    const Vec3 lmin = vmin(vmin(q[0], q[1]), q[2]);
+    const Vec3 lmax = vmax(vmax(q[0], q[1]), q[2]);
+    if (aabb_box_dist2(core, lmin, lmax) > max_gap2)
+      return;
     const SatResult sat = sat_box_triangle(core, q, max_gap);
     if (!sat.overlap)
       return;
