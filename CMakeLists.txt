@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_library(rsc_core src/cmf.cpp src/bvh.cpp)
+add_library(rsc_core src/cmf.cpp src/bvh.cpp src/rl_spec.cpp)
 target_include_directories(rsc_core PUBLIC include)
 
 enable_testing()
@@ -70,3 +70,27 @@ target_link_libraries(test_carcar PRIVATE rsc_core)
 if(RSC_CARCAR_ORACLE)
   add_test(NAME carcar COMMAND test_carcar ${RSC_MESH_DIR} ${RSC_CARCAR_ORACLE})
 endif()
+
+add_executable(test_rl_spec tests/test_rl_spec.cpp)
+target_link_libraries(test_rl_spec PRIVATE rsc_core)
+add_test(NAME rl_spec COMMAND test_rl_spec)
+
+add_executable(test_rl_soa tests/test_rl_soa.cpp)
+target_link_libraries(test_rl_soa PRIVATE rsc_core)
+add_test(NAME rl_soa COMMAND test_rl_soa)
+
+add_executable(test_rl_reward tests/test_rl_reward.cpp)
+target_link_libraries(test_rl_reward PRIVATE rsc_core)
+add_test(NAME rl_reward COMMAND test_rl_reward)
+
+add_executable(test_rl_obs tests/test_rl_obs.cpp)
+target_link_libraries(test_rl_obs PRIVATE rsc_core)
+add_test(NAME rl_obs COMMAND test_rl_obs)
+
+add_executable(test_rl_reset tests/test_rl_reset.cpp)
+target_link_libraries(test_rl_reset PRIVATE rsc_core)
+add_test(NAME rl_reset COMMAND test_rl_reset)
+
+add_executable(test_rl_step tests/test_rl_step.cpp)
+target_link_libraries(test_rl_step PRIVATE rsc_core)
+add_test(NAME rl_step COMMAND test_rl_step)
