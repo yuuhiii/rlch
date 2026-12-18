@@ -47,14 +47,15 @@ RSC_HD inline void to_uu(const BallState& s, Vec3& pos, Vec3& vel,
   ang_vel = s.ang_vel;
 }
 
-RSC_HD inline void add_ball_world_rows(solve::System& sys,
-                                       const ContactList& list, Vec3 ball_pos) {
+template <class Sys>
+RSC_HD inline void add_ball_world_rows(Sys& sys, const ContactList& list,
+                                       Vec3 ball_pos) {
   Vec3 total_n;
   float total_dist = 0.f;
   for (int32_t i = 0; i < list.count; ++i) {
     const ListPoint& cp = list.pts[i];
     const Vec3 rel_pos = cp.world_a - ball_pos;
-    const solve::Row row =
+    const auto row =
         solve::make_contact(sys, 0, -1, cp.normal, rel_pos, Vec3{}, cp.dist,
                             kFriction, kRestitution, true);
     solve::add_contact(sys, row, cp.normal, rel_pos, Vec3{}, false);
@@ -66,8 +67,8 @@ RSC_HD inline void add_ball_world_rows(solve::System& sys,
   const float dist = total_dist / count;
   const Vec3 n = total_n / count;
   const Vec3 rel_pos = n * -dist;
-  const solve::Row row = solve::make_contact(
-      sys, 0, -1, n, rel_pos, Vec3{}, dist, kFriction, kRestitution, false);
+  const auto row = solve::make_contact(sys, 0, -1, n, rel_pos, Vec3{}, dist,
+                                       kFriction, kRestitution, false);
   solve::add_contact(sys, row, n, rel_pos, Vec3{}, true);
 }
 
@@ -116,21 +117,40 @@ RSC_HD inline void write_back(BallState& s, solve::Body& body,
   finish_tick(s, velocity_cache);
 }
 
-RSC_HD inline StepStats step(BallState& s, const ArenaView& arena,
-                             const BroadphaseView& bp, ContactList& list) {
+RSC_HD RSC_NOINLINE inline int32_t solve_ball_world(BallState& s,
+                                                    const ContactList& list) {
+  solve::SystemT<1, 17, 1> sys;
+  setup_body(sys.bodies[0], s, false);
+  add_ball_world_rows(sys, list, s.pos);
+  const int32_t dropped = sys.dropped;
+  solve::solve(sys);
+  write_back(s, sys.bodies[0]);
+  return dropped;
+}
+
+RSC_HD RSC_NOINLINE inline StepStats step(BallState& s, const ArenaView& arena,
+                                          const BroadphaseView& bp,
+                                          ContactList& list) {
   StepStats stats;
   if (is_asleep(s)) return stats;
   apply_drag(s);
   gather_contacts(arena, bp, s.pos, list);
   stats.contacts = list.count;
   stats.overflow = list.overflow;
-  solve::System sys;
-  setup_body(sys.bodies[0], s, false);
-  add_ball_world_rows(sys, list, s.pos);
-  stats.overflow += sys.dropped;
-  solve::solve(sys);
-  write_back(s, sys.bodies[0]);
+  if (list.count == 0) {
+    s.vel.z += kGravityZ * kUuToBt * kDt;
+    s.pos = s.pos + s.vel * kDt;
+    finish_tick(s);
+    return stats;
+  }
+  stats.overflow += solve_ball_world(s, list);
   return stats;
+}
+
+RSC_HD inline StepStats step(BallState& s, const ArenaView& arena,
+                             const BroadphaseView& bp) {
+  ContactList list;
+  return step(s, arena, bp, list);
 }
 
 }  // namespace rsc::ball

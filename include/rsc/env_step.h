@@ -15,6 +15,36 @@ constexpr float kDt = 1.f / 120.f;
 constexpr uint32_t kCarId = 1;
 constexpr int32_t kControlWidth = 8;
 constexpr int32_t kExportWidth = 13;
+constexpr float kGoalThresholdYUu = 5124.25f + 91.25f;
+constexpr float kBallKickoffZUu = 92.75f;
+constexpr int32_t kExport1v1BallWidth = 9;
+constexpr int32_t kExport1v1CarWidth = 20;
+constexpr int32_t kExport1v1EventWidth = 7;
+
+enum CarFlagBits : int32_t {
+  kFlagOnGround = 1 << 0,
+  kFlagHasJumped = 1 << 1,
+  kFlagHasDoubleJumped = 1 << 2,
+  kFlagHasFlipped = 1 << 3,
+  kFlagIsFlipping = 1 << 4,
+  kFlagIsJumping = 1 << 5,
+  kFlagIsSupersonic = 1 << 6,
+  kFlagIsDemoed = 1 << 7,
+  kFlagWorldContact = 1 << 8,
+};
+
+struct Arena1v1 {
+  ball::BallState ball;
+  car::State cars[2];
+  pads::PadState pads;
+  uint32_t tick = 2;
+  uint32_t rng_state = 1;
+  int32_t goal = 0;
+  int32_t touch[2] = {0, 0};
+  int32_t bump[2] = {0, 0};
+  int32_t demo[2] = {0, 0};
+  int32_t pickup[2] = {0, 0};
+};
 
 struct Arena {
   ball::BallState ball;
@@ -78,6 +108,148 @@ RSC_HD inline void export_state(const Arena& a, float* out) {
   out[10] = cv.y;
   out[11] = cv.z;
   out[12] = a.car.boost;
+}
+
+RSC_HD inline uint32_t xorshift32(uint32_t& state) {
+  uint32_t x = state != 0 ? state : 0x9e3779b9u;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  state = x;
+  return x;
+}
+
+RSC_HD inline void reset_1v1_kickoff(Arena1v1& a, uint32_t seed) {
+  const float kx[5] = {-2048.f, 2048.f, -256.f, 256.f, 0.f};
+  const float ky[5] = {-2560.f, -2560.f, -3840.f, -3840.f, -4608.f};
+  const float kyaw[5] = {0.78539816f, 2.3561945f, 1.5707963f, 1.5707963f,
+                         1.5707963f};
+  a = Arena1v1{};
+  a.rng_state = seed != 0 ? seed : 1u;
+  const uint32_t slot = xorshift32(a.rng_state) % 5u;
+  a.ball = ball::from_uu({0.f, 0.f, kBallKickoffZUu}, {}, {});
+  for (int32_t k = 0; k < 2; ++k) {
+    const float sign = k == 0 ? 1.f : -1.f;
+    const float yaw = k == 0 ? kyaw[slot] : kyaw[slot] + 3.14159265f;
+    const float c = std::cos(yaw);
+    const float s = std::sin(yaw);
+    a.cars[k].pos = Vec3{kx[slot] * sign, ky[slot] * sign, 17.f} * kUuToBt;
+    a.cars[k].basis = {{c, s, 0.f}, {-s, c, 0.f}, {0.f, 0.f, 1.f}};
+    a.cars[k].boost = 100.f / 3.f;
+  }
+}
+
+RSC_HD inline int32_t check_goal_1v1(const ball::BallState& b) {
+  const float by = b.pos.y * kBtToUu;
+  if (by > kGoalThresholdYUu) return 1;
+  if (by < -kGoalThresholdYUu) return -1;
+  return 0;
+}
+
+RSC_HD inline void clear_1v1_events(Arena1v1& a) {
+  a.goal = 0;
+  for (int32_t k = 0; k < 2; ++k) {
+    a.touch[k] = 0;
+    a.bump[k] = 0;
+    a.demo[k] = 0;
+    a.pickup[k] = 0;
+  }
+}
+
+RSC_HD inline void step_1v1_tick(Arena1v1& a, const car::Controls controls[2],
+                                 const Shared& sh) {
+  pads::PadLocks locks;
+  pads::pre_tick(a.pads, locks, kDt);
+  const float pre_boost[2] = {a.cars[0].boost, a.cars[1].boost};
+  pair::StepEvents ev;
+  const uint32_t seed = xorshift32(a.rng_state);
+  pair::step_1v1(a.ball, a.cars, controls, sh.cfg, sh.arena, sh.bp, a.tick,
+                 seed, ev);
+  pads::CarRef refs[2] = {{&a.cars[0], 1u, a.cars[0].is_demoed},
+                          {&a.cars[1], 2u, a.cars[1].is_demoed}};
+  pads::check_car(*sh.layout, a.pads, locks, 0, refs[0], sh.cfg);
+  pads::check_car(*sh.layout, a.pads, locks, 1, refs[1], sh.cfg);
+  pads::post_tick(a.pads, locks, refs, 2);
+  for (int32_t k = 0; k < 2; ++k) {
+    a.touch[k] += ev.touch[k] ? 1 : 0;
+    a.bump[k] += ev.bump[k] ? 1 : 0;
+    a.demo[k] += ev.demo[k] ? 1 : 0;
+    a.pickup[k] += a.cars[k].boost > pre_boost[k] ? 1 : 0;
+  }
+  const int32_t g = check_goal_1v1(a.ball);
+  if (a.goal == 0 && g != 0) a.goal = g;
+  ++a.tick;
+}
+
+RSC_HD inline void step_1v1_arena(Arena1v1& a, const car::Controls controls[2],
+                                  const Shared& sh, int32_t ticks) {
+  clear_1v1_events(a);
+  for (int32_t i = 0; i < ticks; ++i) step_1v1_tick(a, controls, sh);
+}
+
+RSC_HD inline int32_t encode_car_flags(const car::State& c) {
+  int32_t f = 0;
+  if (c.is_on_ground) f |= kFlagOnGround;
+  if (c.has_jumped) f |= kFlagHasJumped;
+  if (c.has_double_jumped) f |= kFlagHasDoubleJumped;
+  if (c.has_flipped) f |= kFlagHasFlipped;
+  if (c.is_flipping) f |= kFlagIsFlipping;
+  if (c.is_jumping) f |= kFlagIsJumping;
+  if (c.is_supersonic) f |= kFlagIsSupersonic;
+  if (c.is_demoed) f |= kFlagIsDemoed;
+  if (c.world_contact) f |= kFlagWorldContact;
+  return f;
+}
+
+RSC_HD inline void export_1v1_state(const Arena1v1& a, float* ball_out,
+                                    float* cars_out, int32_t* flags_out,
+                                    float* pads_out, int32_t* events_out) {
+  const Vec3 bp = a.ball.pos * kBtToUu;
+  const Vec3 bv = a.ball.vel * kBtToUu;
+  ball_out[0] = bp.x;
+  ball_out[1] = bp.y;
+  ball_out[2] = bp.z;
+  ball_out[3] = bv.x;
+  ball_out[4] = bv.y;
+  ball_out[5] = bv.z;
+  ball_out[6] = a.ball.ang_vel.x;
+  ball_out[7] = a.ball.ang_vel.y;
+  ball_out[8] = a.ball.ang_vel.z;
+  for (int32_t k = 0; k < 2; ++k) {
+    const car::State& c = a.cars[k];
+    float* co = cars_out + k * kExport1v1CarWidth;
+    const Vec3 cp = c.pos * kBtToUu;
+    const Vec3 cv = c.vel * kBtToUu;
+    co[0] = cp.x;
+    co[1] = cp.y;
+    co[2] = cp.z;
+    co[3] = cv.x;
+    co[4] = cv.y;
+    co[5] = cv.z;
+    co[6] = c.ang_vel.x;
+    co[7] = c.ang_vel.y;
+    co[8] = c.ang_vel.z;
+    co[9] = c.basis.c0.x;
+    co[10] = c.basis.c0.y;
+    co[11] = c.basis.c0.z;
+    co[12] = c.basis.c1.x;
+    co[13] = c.basis.c1.y;
+    co[14] = c.basis.c1.z;
+    co[15] = c.basis.c2.x;
+    co[16] = c.basis.c2.y;
+    co[17] = c.basis.c2.z;
+    co[18] = c.boost;
+    co[19] = c.demo_respawn_timer;
+    flags_out[k] = encode_car_flags(c);
+  }
+  for (int32_t p = 0; p < pads::kNumPads; ++p) pads_out[p] = a.pads.cooldown[p];
+  events_out[0] = a.goal;
+  events_out[1] = a.touch[0];
+  events_out[2] = a.touch[1];
+  events_out[3] = a.bump[0];
+  events_out[4] = a.bump[1];
+  events_out[5] = a.demo[0];
+  events_out[6] = a.demo[1];
 }
 
 }  // namespace rsc::env

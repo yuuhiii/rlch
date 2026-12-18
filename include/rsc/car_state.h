@@ -128,6 +128,10 @@ struct State {
   float supersonic_time = 0.f;
   float handbrake_val = 0.f;
   uint32_t last_extra_tick = 0xFFFFFFFFu;
+  bool is_demoed = false;
+  float demo_respawn_timer = 0.f;
+  uint32_t car_contact_id = 0xFFFFFFFFu;
+  float car_contact_cooldown = 0.f;
   Wheel wheels[4];
 };
 
