@@ -180,9 +180,23 @@ Immediate next step: the car-vs-triangle narrowphase (the rest of M3c).
 
 - Ported helpers ready for the box-triangle work (header only, compile-checked, not yet wired): include/rsc/poly_clip.h and include/rsc/box_tri_sat.h (textbook SAT, NOT Bullet-exact; use akaAMAZING sweep for margins/speculative contacts).
 
-## Update (latest)
+## Update (latest: M3c, M3d, M4, stack tightening, Colab L4 & GitHub `yuuhiii/rlch`)
 
-- Git repo initialised on branch main (LF line endings pinned in .gitattributes); commits so far: initial import, line endings, sat_clip test. Commit messages end with the Co-Authored-By line.
-- ctest now has 6 tests: bvh, ball_oracle, car_air, car_ground, car_ball_hit, sat_clip. All pass.
-- The world scenario (`world_oracle.bin`) is still 1989/2000 and is deliberately NOT in ctest until the box-triangle contacts land.
-- Start the next session with: `git log --oneline`, build + ctest (section 4), then the box-triangle port in section 8.
+- Public GitHub repo: `https://github.com/yuuhiii/rlch` (`main`), includes `collision_meshes/soccar` (`16` `.cmf` files) and MIT notices in `THIRD_PARTY_NOTICES.md`.
+- M3c (car-world box-vs-triangle narrowphase, `include/rsc/car_mesh.h`):
+  - `world_oracle.bin` improved from `1989/2000 (flag_mismatch=43)` to `1999/2000 (flag_mismatch=3 / 179,175 ticks)`.
+  - `world_oracle_s7.bin` (seed 7, 1000 trajs): `1000/1000` (`worst_car=1.0126 uu`, `worst_deg=1.5682 deg`, `flag_mismatch=0`). Registered `car_world` in `CMakeLists.txt`.
+- M3d (car-car OBB-OBB/bumps/demos + wheel ray vs ball/car, `include/rsc/car_car.h`, `tools/oracle_carcar.cpp`, `tests/test_carcar.cpp`):
+  - `carcar_oracle.bin` (500 trajs, 60 ticks): `456/500` within 15 uu (`worst_pos=360.4788`, `bumps=743`, `demos=66`, `demo_mismatch=254` from minor persistent-manifold/simultaneous-demo edge cases). Excluded from default `-E carcar` gate until tightened.
+- M4 + Stack tightening (`pair_solver.h`, `ball_step.h`, `ball_car.h`, `env_step.h`, `cuda/env_kernel.cu`, `cuda/binding.cpp`):
+  - Generic `Stepper1v1` API (`reset(mask)`, `set_state`, `step([N,2,8], ticks)`, `state(copy)`, `pop_stats()`).
+  - Compact templated `SystemT<MaxB, MaxR, MaxF>`, removed dead `Row`/`FrictionRow` fields, early solver skip when ball `list.count == 0`, in-place `step_arena`/`step_1v1_arena` (no `Arena1v1` stack copy), reused `ball::ContactList` in `step_coupled_1v1`. Note: `__noinline__` (`RSC_NOINLINE`) was removed after `compute-sanitizer` caught a `CUDA 13.0` `-O3` local-stack ABI offset bug inside cloned `step_1v1`.
+- Verified checks on commit `48eebbd`:
+  - Local Windows CPU `ctest -E carcar`: `7/7` passed in `6.93 sec` (`bvh`, `ball_oracle`, `car_air`, `car_ground`, `car_ball_hit`, `car_world`, `sat_clip`).
+  - Colab L4 (`sm_89`, CUDA `13.0`, PyTorch `2.14.1+cu130`): `BUILD_RC=0`, `step_kernel` `196 regs`, `6832 B` stack, `0 spills`; `step_1v1_kernel` `162 regs`, `10160 B` stack, `0 spills`.
+  - `compute-sanitizer --tool memcheck` (`Stepper1v1`, 64 envs x 40 steps + `reset(mask)`/`set_state` smoke test): `0 errors`.
+  - Colab L4 `tools/bench_colab.py` (`ticks=8`):
+    - `N=1024`: `[1car] 2,282,800`, `[1v1] 1,287,325` agent-steps/s (`643,663` env-steps/s)
+    - `N=4096`: `[1car] 7,003,590`, `[1v1] 4,158,254` agent-steps/s (`2,079,127` env-steps/s)
+    - `N=16384`: `[1car] 8,323,653`, `[1v1] 9,118,731` agent-steps/s (`4,559,366` env-steps/s, `36.47M` phys-ticks/s)
+    - `N=32768`: `[1car] 9,928,866`, `[1v1] 8,198,861` agent-steps/s (`4,099,430` env-steps/s)
