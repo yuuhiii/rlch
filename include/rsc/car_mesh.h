@@ -426,8 +426,10 @@ RSC_HD inline void collide_car_mesh(const car::State& s, const ArenaView& arena,
     }
   };
   if (!for_grid_mesh_tris(arena.grid, mesh_index, lo, hi, cb)) {
+#if !defined(__CUDACC__)
     walk_mesh_leaves(arena.meshes[mesh_index], arena.subtrees, arena.leaves, lo,
                      hi, cb);
+#endif
   }
   for (int32_t i = 0; i < manifold.count; ++i) {
     if (list.count < kMaxCarContacts) {

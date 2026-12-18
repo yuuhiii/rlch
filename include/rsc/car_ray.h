@@ -11,6 +11,8 @@ struct RayHit {
   float fraction = 1.f;
   Vec3 point;
   Vec3 normal;
+  bool is_static = true;
+  bool hit_other = false;
 };
 
 RSC_HD inline bool ray_triangle(const Tri& t, Vec3 from, Vec3 to, float limit,
@@ -156,10 +158,13 @@ RSC_HD inline bool ray_arena(const ArenaView& arena, Vec3 from, Vec3 to,
       if (ray_triangle(arena.tris[tri], from, to, hit.fraction, f, n)) {
         hit.fraction = f;
         hit.normal = n;
+        hit.is_static = true;
+        hit.hit_other = false;
         found = true;
       }
     };
-    if (!for_grid_aabb_tris(arena.grid, lo, hi, tri_cb)) {
+    if (!for_grid_aabb_unordered(arena.grid, lo, hi, tri_cb)) {
+#if !defined(__CUDACC__)
       for (int32_t m = 0; m < arena.num_meshes; ++m) {
         const MeshQuant& q = arena.meshes[m];
         if (hi.x < q.lo.x || lo.x > q.hi.x || hi.y < q.lo.y || lo.y > q.hi.y ||
@@ -169,6 +174,7 @@ RSC_HD inline bool ray_arena(const ArenaView& arena, Vec3 from, Vec3 to,
         walk_mesh_leaves(arena.meshes[m], arena.subtrees, arena.leaves, lo, hi,
                          tri_cb);
       }
+#endif
     }
     for (int32_t p = 0; p < kNumPlanes; ++p) {
       float f;
@@ -176,6 +182,8 @@ RSC_HD inline bool ray_arena(const ArenaView& arena, Vec3 from, Vec3 to,
       if (ray_plane(p, from, to, hit.fraction, f, n)) {
         hit.fraction = f;
         hit.normal = n;
+        hit.is_static = true;
+        hit.hit_other = false;
         found = true;
       }
     }
@@ -186,6 +194,8 @@ RSC_HD inline bool ray_arena(const ArenaView& arena, Vec3 from, Vec3 to,
     if (ray_sphere(from, to, *ball_pos, 91.25f * kUuToBt, hit.fraction, f, n)) {
       hit.fraction = f;
       hit.normal = n;
+      hit.is_static = false;
+      hit.hit_other = false;
       found = true;
     }
   }
@@ -199,6 +209,8 @@ RSC_HD inline bool ray_arena(const ArenaView& arena, Vec3 from, Vec3 to,
     if (ray_obb(from, to, center, other->basis, half, hit.fraction, f, n)) {
       hit.fraction = f;
       hit.normal = n;
+      hit.is_static = false;
+      hit.hit_other = true;
       found = true;
     }
   }
