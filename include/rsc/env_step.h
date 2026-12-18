@@ -278,16 +278,12 @@ RSC_HD inline bool ball_world_contact_free(const ball::BallState& b,
   return true;
 }
 
-RSC_HD inline bool car_world_contact_free(const car::State& s,
-                                          const car::Config& cfg,
-                                          const Shared& sh) {
-  const float threshold = world::car_breaking_threshold(cfg);
-  Vec3 lo;
-  Vec3 hi;
-  car::aabb(s, cfg, lo, hi);
+RSC_HD inline bool car_aabb_world_contact_free(Vec3 alo, Vec3 ahi,
+                                               float threshold,
+                                               const Shared& sh) {
   const Vec3 pad = {threshold, threshold, threshold};
-  lo = lo - pad;
-  hi = hi + pad;
+  const Vec3 lo = alo - pad;
+  const Vec3 hi = ahi + pad;
   const float kx = 4096.f * kUuToBt;
   const float kz = 2048.f * kUuToBt;
   if (lo.z <= 0.f || hi.z >= kz || lo.x <= -kx || hi.x >= kx) return false;
@@ -328,28 +324,40 @@ RSC_HD inline bool car_world_contact_free(const car::State& s,
   return true;
 }
 
+RSC_HD inline bool car_world_contact_free(const car::State& s,
+                                          const car::Config& cfg,
+                                          const Shared& sh) {
+  Vec3 lo;
+  Vec3 hi;
+  car::aabb(s, cfg, lo, hi);
+  return car_aabb_world_contact_free(lo, hi, world::car_breaking_threshold(cfg),
+                                     sh);
+}
+
 RSC_HD inline bool hot_tick_eligible(const Arena1v1& a, const Shared& sh) {
   if (a.cars[0].is_demoed || a.cars[1].is_demoed) return false;
   const car::BoxDims dims = car::box_dims(sh.cfg);
+  const float car_thresh = dims.margin + 0.04f;
   const float ball_reach = ball::kRadius + dims.margin + length(dims.core) +
                            ball::breaking_threshold() + 0.4f;
   const Vec3 car_offset = sh.cfg.hitbox_offset * kUuToBt;
+  Vec3 clo[2];
+  Vec3 chi[2];
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int32_t k = 0; k < 2; ++k) {
     const Vec3 center = a.cars[k].pos + car::apply(a.cars[k].basis, car_offset);
     if (length2(a.ball.pos - center) <= ball_reach * ball_reach) return false;
-    if (!car_world_contact_free(a.cars[k], sh.cfg, sh)) return false;
+    car::aabb(a.cars[k], sh.cfg, clo[k], chi[k]);
+    if (!car_aabb_world_contact_free(clo[k], chi[k], car_thresh, sh)) {
+      return false;
+    }
   }
-  Vec3 alo;
-  Vec3 ahi;
-  Vec3 blo;
-  Vec3 bhi;
-  car::aabb(a.cars[0], sh.cfg, alo, ahi);
-  car::aabb(a.cars[1], sh.cfg, blo, bhi);
   const Vec3 pad = {0.4f, 0.4f, 0.4f};
-  if (boxes_overlap(alo - pad, ahi + pad, blo - pad, bhi + pad)) return false;
+  if (boxes_overlap(clo[0] - pad, chi[0] + pad, clo[1] - pad, chi[1] + pad)) {
+    return false;
+  }
   if (!ball::is_asleep(a.ball) && !ball_world_contact_free(a.ball, sh)) {
     return false;
   }
