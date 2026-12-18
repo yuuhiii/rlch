@@ -203,11 +203,12 @@ RSC_HD inline void add_car_world_rows(Sys& sys, int32_t car_index,
   }
 }
 
-RSC_HD RSC_NOINLINE inline void step_with_hit(
-    ball::BallState& b, car::State& c, car::Forces& f, const car::Config& cfg,
-    const HitContact& hc, const ArenaView& arena, const BroadphaseView& bp,
-    const world::CarContacts& world_list, ball::ContactList& list,
-    uint32_t tick) {
+RSC_HD inline void step_with_hit(ball::BallState& b, car::State& c,
+                                 car::Forces& f, const car::Config& cfg,
+                                 const HitContact& hc, const ArenaView& arena,
+                                 const BroadphaseView& bp,
+                                 const world::CarContacts& world_list,
+                                 ball::ContactList& list, uint32_t tick) {
   const bool asleep = ball::is_asleep(b);
   ball::apply_drag(b);
   const Vec3 cache = hit_velocity(c, b.pos, b.vel, tick, c.last_extra_tick);
@@ -229,9 +230,9 @@ RSC_HD RSC_NOINLINE inline void step_with_hit(
   write_back_car(c, sys.bodies[1]);
 }
 
-RSC_HD RSC_NOINLINE inline void step_car_world(
-    car::State& c, car::Forces& f, const car::Config& cfg,
-    const world::CarContacts& world_list) {
+RSC_HD inline void step_car_world(car::State& c, car::Forces& f,
+                                  const car::Config& cfg,
+                                  const world::CarContacts& world_list) {
   solve::SystemT<1, 8, 8> sys;
   setup_car_body(sys.bodies[0], c, cfg, f);
   add_car_world_rows(sys, 0, c, world_list);
@@ -295,7 +296,7 @@ RSC_HD inline void add_car_car_rows(Sys& sys, const car::State& a,
   }
 }
 
-RSC_HD RSC_NOINLINE inline void step_coupled_1v1(
+RSC_HD inline void step_coupled_1v1(
     ball::BallState& b, car::State cars[2], car::Forces f[2],
     const car::Config& cfg, const HitContact hc[2], const carcar::Manifold& cc,
     const ArenaView& arena, const BroadphaseView& bp, world::CarContacts wl[2],
@@ -335,7 +336,7 @@ RSC_HD RSC_NOINLINE inline void step_coupled_1v1(
   if (ball_hit) {
     ball::write_back(b, sys.bodies[0], ball_cache);
   } else {
-    ball::step(b, arena, bp);
+    ball::step(b, arena, bp, list);
   }
   for (int32_t k = 0; k < 2; ++k) {
     if (!cars[k].is_demoed) {
@@ -344,7 +345,7 @@ RSC_HD RSC_NOINLINE inline void step_coupled_1v1(
   }
 }
 
-RSC_HD RSC_NOINLINE inline void step_1v1_with_hit(
+RSC_HD inline void step_1v1_with_hit(
     ball::BallState& b, car::State& c, car::Forces& f, const car::Config& cfg,
     const HitContact& hc, const ArenaView& arena, const BroadphaseView& bp,
     const world::CarContacts& wl, uint32_t tick) {
@@ -352,10 +353,11 @@ RSC_HD RSC_NOINLINE inline void step_1v1_with_hit(
   step_with_hit(b, c, f, cfg, hc, arena, bp, wl, list, tick);
 }
 
-RSC_HD RSC_NOINLINE inline void step_1v1(
-    ball::BallState& b, car::State cars[2], const car::Controls controls[2],
-    const car::Config& cfg, const ArenaView& arena, const BroadphaseView& bp,
-    uint32_t tick, uint32_t seed, StepEvents& ev) {
+RSC_HD inline void step_1v1(ball::BallState& b, car::State cars[2],
+                            const car::Controls controls[2],
+                            const car::Config& cfg, const ArenaView& arena,
+                            const BroadphaseView& bp, uint32_t tick,
+                            uint32_t seed, StepEvents& ev) {
   constexpr float dt = 1.f / 120.f;
   ev = StepEvents{};
   for (int32_t k = 0; k < 2; ++k) {

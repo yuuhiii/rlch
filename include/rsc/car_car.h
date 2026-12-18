@@ -193,10 +193,9 @@ RSC_HD inline void clip_edge_edge(const Sat& sat, const Box& a, const Box& b,
   out.max_pen = sat.min_depth;
 }
 
-RSC_HD RSC_NOINLINE inline void collide_cars(const car::State& a,
-                                             const car::State& b,
-                                             const car::Config& cfg,
-                                             float threshold, Manifold& out) {
+RSC_HD inline void collide_cars(const car::State& a, const car::State& b,
+                                const car::Config& cfg, float threshold,
+                                Manifold& out) {
   out.count = 0;
   out.max_pen = 0.f;
   if (a.is_demoed || b.is_demoed) return;
