@@ -17,6 +17,8 @@ constexpr float kRestitutionThreshold = ball::kRestitutionThreshold;
 constexpr int32_t kIterations = ball::kIterations;
 constexpr float kUpperLimit = ball::kUpperLimit;
 constexpr float kTurnErp = ball::kSplitTurnErp;
+constexpr uint8_t kRowSpecial = 1u;
+constexpr uint8_t kRowHasFriction = 2u;
 
 struct Tensor {
   Vec3 r0;
@@ -45,31 +47,11 @@ struct Body {
   Tensor inv_inertia = diagonal(0.f);
 };
 
-template <bool TwoBody>
-struct RowT {
+struct Row {
   int8_t a;
   int8_t b;
-  bool special;
-  bool has_friction;
-  Vec3 n1;
-  Vec3 t1;
-  Vec3 t2;
-  Vec3 c1;
-  Vec3 c2;
-  float jac;
-  float rhs;
-  float rhs_pen;
-  float applied;
-  float applied_push;
-  float friction;
-};
-
-template <>
-struct RowT<false> {
-  int8_t a;
-  int8_t b;
-  bool special;
-  bool has_friction;
+  int8_t pair_slot;
+  uint8_t flags;
   Vec3 n1;
   Vec3 t1;
   Vec3 c1;
@@ -81,24 +63,7 @@ struct RowT<false> {
   float friction;
 };
 
-template <bool TwoBody>
-struct FrictionRowT {
-  int8_t a;
-  int8_t b;
-  int16_t contact;
-  Vec3 n1;
-  Vec3 t1;
-  Vec3 t2;
-  Vec3 c1;
-  Vec3 c2;
-  float jac;
-  float rhs;
-  float applied;
-  float friction;
-};
-
-template <>
-struct FrictionRowT<false> {
+struct FrictionRow {
   int8_t a;
   int8_t b;
   int16_t contact;
@@ -111,20 +76,52 @@ struct FrictionRowT<false> {
   float friction;
 };
 
-using Row = RowT<true>;
+struct RowWork {
+  Row row;
+  Vec3 t2;
+  Vec3 c2;
+};
+
+struct FrictionWork {
+  FrictionRow row;
+  Vec3 t2;
+  Vec3 c2;
+};
+
+template <bool TwoBody, int32_t Cap>
+struct PairStore {};
+
+template <int32_t Cap>
+struct PairStore<true, Cap> {
+  Vec3 contact_t2[Cap];
+  Vec3 contact_c2[Cap];
+  Vec3 friction_t2[Cap];
+  Vec3 friction_c2[Cap];
+};
+
+constexpr int32_t pair_capacity(int32_t max_bodies) {
+  if (max_bodies <= 1) return 0;
+  if (max_bodies == 2) return 1;
+  return (max_bodies - 1) * 3;
+}
 
 template <int32_t MaxB = kMaxBodies, int32_t MaxR = kMaxRows,
           int32_t MaxF = kMaxFrictions>
-struct SystemT {
+struct SystemT
+    : PairStore<(MaxB > 1),
+                (pair_capacity(MaxB) > 0 ? pair_capacity(MaxB) : 1)> {
   static constexpr bool kTwoBody = (MaxB > 1);
   static constexpr int32_t kMaxBodiesCap = MaxB;
   static constexpr int32_t kMaxRowsCap = MaxR;
   static constexpr int32_t kMaxFrictionsCap = MaxF;
+  static constexpr int32_t kMaxPairRowsCap =
+      pair_capacity(MaxB) > 0 ? pair_capacity(MaxB) : 0;
   Body bodies[MaxB];
-  RowT<kTwoBody> contacts[MaxR];
-  FrictionRowT<kTwoBody> frictions[MaxF];
+  Row contacts[MaxR];
+  FrictionRow frictions[MaxF];
   int32_t num_contacts = 0;
   int32_t num_frictions = 0;
+  int32_t num_pairs = 0;
   int32_t dropped = 0;
 };
 
@@ -135,11 +132,13 @@ RSC_HD inline Vec3 point_velocity(const Body& b, Vec3 rel) {
 }
 
 template <bool TwoBody, class RowType, class Sys>
-RSC_HD inline void set_sides(RowType& r, const Sys& s, Vec3 dir, Vec3 rel1,
-                             Vec3 rel2) {
+RSC_HD inline void set_sides(RowType& r, Vec3& t2, Vec3& c2, const Sys& s,
+                             Vec3 dir, Vec3 rel1, Vec3 rel2) {
   r.t1 = Vec3{};
   r.c1 = Vec3{};
   r.n1 = dir;
+  t2 = Vec3{};
+  c2 = Vec3{};
   float denom0 = 0.f;
   float denom1 = 0.f;
   if (r.a >= 0) {
@@ -149,30 +148,31 @@ RSC_HD inline void set_sides(RowType& r, const Sys& s, Vec3 dir, Vec3 rel1,
     denom0 = body.inv_mass + dot(dir, cross(r.c1, rel1));
   }
   if constexpr (TwoBody) {
-    r.t2 = Vec3{};
-    r.c2 = Vec3{};
     if (r.b >= 0) {
       const Body& body = s.bodies[r.b];
       const Vec3 torque = cross(rel2, dir);
-      r.c2 = apply(body.inv_inertia, -torque);
-      r.t2 = -torque;
-      denom1 = body.inv_mass + dot(dir, cross(-r.c2, rel2));
+      c2 = apply(body.inv_inertia, -torque);
+      t2 = -torque;
+      denom1 = body.inv_mass + dot(dir, cross(-c2, rel2));
     }
   }
   r.jac = 1.f / (denom0 + denom1 + 0.f);
 }
 
 template <class Sys>
-RSC_HD inline RowT<Sys::kTwoBody> make_contact(
-    const Sys& s, int32_t a, int32_t b, Vec3 n, Vec3 rel1, Vec3 rel2,
-    float dist, float combined_friction, float restitution, bool special) {
+RSC_HD inline RowWork make_contact(const Sys& s, int32_t a, int32_t b, Vec3 n,
+                                   Vec3 rel1, Vec3 rel2, float dist,
+                                   float combined_friction, float restitution,
+                                   bool special) {
   const float inv_dt = 1.f / ball::kDt;
-  RowT<Sys::kTwoBody> r{};
+  RowWork work{};
+  Row& r = work.row;
   r.a = static_cast<int8_t>(a);
   r.b = static_cast<int8_t>(b);
-  r.special = special;
+  r.pair_slot = -1;
+  r.flags = special ? kRowSpecial : 0u;
   r.friction = combined_friction;
-  set_sides<Sys::kTwoBody>(r, s, n, rel1, rel2);
+  set_sides<Sys::kTwoBody>(r, work.t2, work.c2, s, n, rel1, rel2);
 
   Vec3 vel1;
   Vec3 vel2;
@@ -197,14 +197,14 @@ RSC_HD inline RowT<Sys::kTwoBody> make_contact(
     if (b >= 0) {
       const Body& body = s.bodies[b];
       vel2_dot_n = dot(-r.n1, body.lin + body.ext_lin) +
-                   dot(r.t2, body.ang + body.ext_ang);
+                   dot(work.t2, body.ang + body.ext_ang);
     }
   }
   const float velocity_error = rest - (vel1_dot_n + vel2_dot_n);
   const float positional_error = dist > 0.f ? 0.f : -dist * kErp2 * inv_dt;
   r.rhs = velocity_error * r.jac;
   r.rhs_pen = positional_error * r.jac;
-  return r;
+  return work;
 }
 
 template <class Sys>
@@ -225,15 +225,16 @@ RSC_HD inline Vec3 friction_direction(const Sys& s, int8_t a, int8_t b, Vec3 n,
 }
 
 template <class Sys>
-RSC_HD inline FrictionRowT<Sys::kTwoBody> make_friction(
-    const Sys& s, const RowT<Sys::kTwoBody>& contact, int32_t contact_index,
-    Vec3 dir, Vec3 rel1, Vec3 rel2) {
-  FrictionRowT<Sys::kTwoBody> f{};
+RSC_HD inline FrictionWork make_friction(const Sys& s, const Row& contact,
+                                         int32_t contact_index, Vec3 dir,
+                                         Vec3 rel1, Vec3 rel2) {
+  FrictionWork work{};
+  FrictionRow& f = work.row;
   f.a = contact.a;
   f.b = contact.b;
   f.contact = static_cast<int16_t>(contact_index);
   f.friction = contact.friction;
-  set_sides<Sys::kTwoBody>(f, s, dir, rel1, rel2);
+  set_sides<Sys::kTwoBody>(f, work.t2, work.c2, s, dir, rel1, rel2);
   float vel1_dot_n = 0.f;
   float vel2_dot_n = 0.f;
   if (f.a >= 0) {
@@ -243,43 +244,67 @@ RSC_HD inline FrictionRowT<Sys::kTwoBody> make_friction(
   if constexpr (Sys::kTwoBody) {
     if (f.b >= 0) {
       const Body& body = s.bodies[f.b];
-      vel2_dot_n = dot(-f.n1, body.lin + body.ext_lin) + dot(f.t2, body.ang);
+      vel2_dot_n = dot(-f.n1, body.lin + body.ext_lin) + dot(work.t2, body.ang);
     }
   }
   f.rhs = (0.f - (vel1_dot_n + vel2_dot_n)) * f.jac;
-  return f;
+  return work;
 }
 
 template <class Sys>
-RSC_HD inline int32_t add_contact(Sys& s, const RowT<Sys::kTwoBody>& row,
-                                  Vec3 n, Vec3 rel1, Vec3 rel2,
-                                  bool with_friction) {
+RSC_HD inline int32_t add_contact(Sys& s, const RowWork& work, Vec3 n,
+                                  Vec3 rel1, Vec3 rel2, bool with_friction) {
   if (s.num_contacts >= Sys::kMaxRowsCap ||
       (with_friction && s.num_frictions >= Sys::kMaxFrictionsCap)) {
     ++s.dropped;
     return -1;
   }
+  int8_t pair_slot = -1;
+  if constexpr (Sys::kTwoBody) {
+    if (work.row.b >= 0) {
+      if (s.num_pairs >= Sys::kMaxPairRowsCap) {
+        ++s.dropped;
+        return -1;
+      }
+      pair_slot = static_cast<int8_t>(s.num_pairs++);
+      s.contact_t2[pair_slot] = work.t2;
+      s.contact_c2[pair_slot] = work.c2;
+    }
+  }
   const int32_t index = s.num_contacts++;
-  s.contacts[index] = row;
+  s.contacts[index] = work.row;
+  s.contacts[index].pair_slot = pair_slot;
   if (!with_friction) return index;
-  const Vec3 dir = friction_direction(s, row.a, row.b, n, rel1, rel2);
-  s.frictions[s.num_frictions++] =
-      make_friction(s, row, index, dir, rel1, rel2);
-  s.contacts[index].has_friction = true;
+  const Vec3 dir = friction_direction(s, work.row.a, work.row.b, n, rel1, rel2);
+  const FrictionWork fw =
+      make_friction(s, s.contacts[index], index, dir, rel1, rel2);
+  s.frictions[s.num_frictions++] = fw.row;
+  if constexpr (Sys::kTwoBody) {
+    if (pair_slot >= 0) {
+      s.friction_t2[pair_slot] = fw.t2;
+      s.friction_c2[pair_slot] = fw.c2;
+    }
+  }
+  s.contacts[index].flags |= kRowHasFriction;
   return index;
 }
 
 template <class Sys>
-RSC_HD inline float resolve_push(Sys& s, RowT<Sys::kTwoBody>& r) {
+RSC_HD inline float resolve_push(Sys& s, Row& r) {
   if (r.rhs_pen == 0.f) return 0.f;
   float delta = r.rhs_pen;
   float dv1 = 0.f;
   float dv2 = 0.f;
   if (r.a >= 0)
     dv1 = dot(r.n1, s.bodies[r.a].push) + dot(r.t1, s.bodies[r.a].turn);
+  Vec3 t2;
+  Vec3 c2;
   if constexpr (Sys::kTwoBody) {
-    if (r.b >= 0)
-      dv2 = dot(-r.n1, s.bodies[r.b].push) + dot(r.t2, s.bodies[r.b].turn);
+    if (r.b >= 0) {
+      t2 = s.contact_t2[r.pair_slot];
+      c2 = s.contact_c2[r.pair_slot];
+      dv2 = dot(-r.n1, s.bodies[r.b].push) + dot(t2, s.bodies[r.b].turn);
+    }
   }
   delta -= dv1 * r.jac;
   delta -= dv2 * r.jac;
@@ -297,15 +322,15 @@ RSC_HD inline float resolve_push(Sys& s, RowT<Sys::kTwoBody>& r) {
   if constexpr (Sys::kTwoBody) {
     if (r.b >= 0) {
       s.bodies[r.b].push += ((-r.n1) * s.bodies[r.b].inv_mass) * delta;
-      s.bodies[r.b].turn += r.c2 * delta;
+      s.bodies[r.b].turn += c2 * delta;
     }
   }
   return delta * (1.f / r.jac);
 }
 
 template <class Sys, class RowType>
-RSC_HD inline void resolve_row(Sys& s, RowType& r, float lower, float upper,
-                               bool clamp_upper) {
+RSC_HD inline void resolve_row(Sys& s, RowType& r, Vec3 t2, Vec3 c2,
+                               float lower, float upper, bool clamp_upper) {
   float delta = r.rhs;
   float dv1 = 0.f;
   float dv2 = 0.f;
@@ -313,7 +338,7 @@ RSC_HD inline void resolve_row(Sys& s, RowType& r, float lower, float upper,
     dv1 = dot(r.n1, s.bodies[r.a].dlin) + dot(r.t1, s.bodies[r.a].dang);
   if constexpr (Sys::kTwoBody) {
     if (r.b >= 0)
-      dv2 = dot(-r.n1, s.bodies[r.b].dlin) + dot(r.t2, s.bodies[r.b].dang);
+      dv2 = dot(-r.n1, s.bodies[r.b].dlin) + dot(t2, s.bodies[r.b].dang);
   }
   delta -= dv1 * r.jac;
   delta -= dv2 * r.jac;
@@ -334,7 +359,7 @@ RSC_HD inline void resolve_row(Sys& s, RowType& r, float lower, float upper,
   if constexpr (Sys::kTwoBody) {
     if (r.b >= 0) {
       s.bodies[r.b].dlin += ((-r.n1) * s.bodies[r.b].inv_mass) * delta;
-      s.bodies[r.b].dang += r.c2 * delta;
+      s.bodies[r.b].dang += c2 * delta;
     }
   }
 }
@@ -351,16 +376,33 @@ RSC_HD inline void solve(Sys& s) {
   }
   for (int32_t it = 0; it < kIterations; ++it) {
     for (int32_t i = 0; i < s.num_contacts; ++i) {
-      if (!s.contacts[i].special) {
-        resolve_row(s, s.contacts[i], 0.f, kUpperLimit, false);
+      Row& r = s.contacts[i];
+      if ((r.flags & kRowSpecial) != 0u) continue;
+      Vec3 t2;
+      Vec3 c2;
+      if constexpr (Sys::kTwoBody) {
+        if (r.b >= 0) {
+          t2 = s.contact_t2[r.pair_slot];
+          c2 = s.contact_c2[r.pair_slot];
+        }
       }
+      resolve_row(s, r, t2, c2, 0.f, kUpperLimit, false);
     }
     for (int32_t i = 0; i < s.num_frictions; ++i) {
-      FrictionRowT<Sys::kTwoBody>& f = s.frictions[i];
+      FrictionRow& f = s.frictions[i];
       const float total = s.contacts[f.contact].applied;
       if (total > 0.f) {
         const float limit = f.friction * total;
-        resolve_row(s, f, -limit, limit, true);
+        Vec3 t2;
+        Vec3 c2;
+        if constexpr (Sys::kTwoBody) {
+          if (f.b >= 0) {
+            const int8_t slot = s.contacts[f.contact].pair_slot;
+            t2 = s.friction_t2[slot];
+            c2 = s.friction_c2[slot];
+          }
+        }
+        resolve_row(s, f, t2, c2, -limit, limit, true);
       }
     }
   }

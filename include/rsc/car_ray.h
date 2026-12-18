@@ -150,23 +150,25 @@ RSC_HD inline bool ray_arena(const ArenaView& arena, Vec3 from, Vec3 to,
       found = true;
     }
   } else {
-    for (int32_t m = 0; m < arena.num_meshes; ++m) {
-      const MeshQuant& q = arena.meshes[m];
-      if (hi.x < q.lo.x || lo.x > q.hi.x || hi.y < q.lo.y || lo.y > q.hi.y ||
-          hi.z < q.lo.z || lo.z > q.hi.z) {
-        continue;
+    auto tri_cb = [&](int32_t tri) {
+      float f;
+      Vec3 n;
+      if (ray_triangle(arena.tris[tri], from, to, hit.fraction, f, n)) {
+        hit.fraction = f;
+        hit.normal = n;
+        found = true;
       }
-      walk_mesh_leaves(
-          arena.meshes[m], arena.subtrees, arena.leaves, lo, hi,
-          [&](int32_t tri) {
-            float f;
-            Vec3 n;
-            if (ray_triangle(arena.tris[tri], from, to, hit.fraction, f, n)) {
-              hit.fraction = f;
-              hit.normal = n;
-              found = true;
-            }
-          });
+    };
+    if (!for_grid_aabb_tris(arena.grid, lo, hi, tri_cb)) {
+      for (int32_t m = 0; m < arena.num_meshes; ++m) {
+        const MeshQuant& q = arena.meshes[m];
+        if (hi.x < q.lo.x || lo.x > q.hi.x || hi.y < q.lo.y || lo.y > q.hi.y ||
+            hi.z < q.lo.z || lo.z > q.hi.z) {
+          continue;
+        }
+        walk_mesh_leaves(arena.meshes[m], arena.subtrees, arena.leaves, lo, hi,
+                         tri_cb);
+      }
     }
     for (int32_t p = 0; p < kNumPlanes; ++p) {
       float f;

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include "rsc/grid_view.h"
 #include "rsc/hd.h"
 #include "rsc/qbvh.h"
 #include "rsc/vec3.h"
@@ -49,6 +50,7 @@ struct ArenaView {
   const MeshQuant* meshes = nullptr;
   int32_t num_meshes = 0;
   FlatFloor flat;
+  GridView grid;
 };
 
 RSC_HD inline bool boxes_overlap(Vec3 alo, Vec3 ahi, Vec3 blo, Vec3 bhi) {

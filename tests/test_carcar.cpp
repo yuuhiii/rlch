@@ -48,16 +48,20 @@ void init_car(rsc::car::State& c, const CarSample& s) {
   c.ang_vel = v3(s.ang);
   c.basis = basis_of(s.rot);
   c.boost = s.boost;
+  c.is_on_ground = (s.flags & 4u) != 0;
   c.is_supersonic = rsc::length(v3(s.vel)) >= 2200.f;
+  c.supersonic_time = c.is_supersonic ? 0.2f : 0.f;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: test_carcar <soccar dir> <oracle bin>\n");
+    std::fprintf(stderr,
+                 "usage: test_carcar <soccar dir> <oracle bin> [dump_idx]\n");
     return 2;
   }
+  const int dump_idx = argc >= 4 ? std::atoi(argv[3]) : -1;
   auto meshes = rsc::load_arena_meshes(argv[1]);
   if (!meshes) return 1;
   const rsc::ArenaGeom geom = rsc::build_arena_geom(*meshes);
@@ -89,6 +93,7 @@ int main(int argc, char** argv) {
 
     float traj_worst = 0.f;
     bool hit_demo = false;
+    int traj_demo_mismatch = 0;
     for (int t = 0; t < header[1]; ++t) {
       ControlPair cp;
       FrameSample want;
@@ -110,7 +115,10 @@ int main(int argc, char** argv) {
 
       for (int k = 0; k < 2; ++k) {
         const bool want_demo = (want.cars[k].flags & kDemoedBit) != 0;
-        if (want_demo != a.cars[k].is_demoed) ++demo_mismatch;
+        if (want_demo != a.cars[k].is_demoed) {
+          ++demo_mismatch;
+          ++traj_demo_mismatch;
+        }
         if (want_demo || a.cars[k].is_demoed) hit_demo = true;
         if ((want.cars[k].flags & kBumpedBit) != 0) ++bumps;
         if (a.demo[k] > 0) ++demos;
@@ -118,8 +126,39 @@ int main(int argc, char** argv) {
           const float err =
               rsc::length(a.cars[k].pos * rsc::kBtToUu - v3(want.cars[k].pos));
           traj_worst = std::max(traj_worst, err);
+          if (i == dump_idx && (t <= 15 || err > 1.f ||
+                                (want.cars[k].flags & kBumpedBit) != 0)) {
+            std::printf(
+                "t=%2d c=%d err=%5.2f pos=(%6.1f,%6.1f,%5.1f) "
+                "v=(%6.0f,%6.0f,%5.0f) "
+                "wpos=(%6.1f,%6.1f,%5.1f) wv=(%6.0f,%6.0f,%5.0f) g=%d/%d "
+                "b=%d/%d sup=%d d=%d/%d\n",
+                t, k, err, a.cars[k].pos.x * rsc::kBtToUu,
+                a.cars[k].pos.y * rsc::kBtToUu, a.cars[k].pos.z * rsc::kBtToUu,
+                a.cars[k].vel.x * rsc::kBtToUu, a.cars[k].vel.y * rsc::kBtToUu,
+                a.cars[k].vel.z * rsc::kBtToUu, want.cars[k].pos[0],
+                want.cars[k].pos[1], want.cars[k].pos[2], want.cars[k].vel[0],
+                want.cars[k].vel[1], want.cars[k].vel[2],
+                a.cars[k].is_on_ground, (want.cars[k].flags & 4u) != 0 ? 1 : 0,
+                a.bump[k], (want.cars[k].flags & kBumpedBit) != 0 ? 1 : 0,
+                a.cars[k].is_supersonic, a.cars[k].is_demoed,
+                want_demo ? 1 : 0);
+          }
+        } else if (i == dump_idx && t <= 16) {
+          std::printf(
+              "t=%2d c=%d DEMO got_d=%d want_d=%d got_b=%d want_b=%d sup=%d "
+              "v=(%.0f,%.0f,%.0f)\n",
+              t, k, a.cars[k].is_demoed ? 1 : 0, want_demo ? 1 : 0, a.bump[k],
+              (want.cars[k].flags & kBumpedBit) != 0 ? 1 : 0,
+              a.cars[k].is_supersonic, a.cars[k].vel.x * rsc::kBtToUu,
+              a.cars[k].vel.y * rsc::kBtToUu, a.cars[k].vel.z * rsc::kBtToUu);
         }
       }
+    }
+    if (dump_idx == -2 &&
+        (traj_worst >= kMaxCarErrorUu || traj_demo_mismatch > 0)) {
+      std::printf("FAIL traj=%d worst=%.2f demo_mm=%d\n", i, traj_worst,
+                  traj_demo_mismatch);
     }
     worst_pos = std::max(worst_pos, traj_worst);
     if (traj_worst < kMaxCarErrorUu) ++passed;

@@ -90,11 +90,13 @@ RSC_HD inline GatherBoxes gather_boxes(Vec3 pos) {
 RSC_HD inline void mesh_manifold(const ArenaView& arena, int32_t mesh, Vec3 pos,
                                  const GatherBoxes& g, float threshold,
                                  Manifold& m) {
-  walk_mesh_leaves(arena.meshes[mesh], arena.subtrees, arena.leaves, g.qlo,
-                   g.qhi, [&](int32_t tri) {
-                     collide_triangle(arena, tri, pos, g.qlo, g.qhi, threshold,
-                                      m);
-                   });
+  auto cb = [&](int32_t tri) {
+    collide_triangle(arena, tri, pos, g.qlo, g.qhi, threshold, m);
+  };
+  if (!for_grid_mesh_tris(arena.grid, mesh, g.qlo, g.qhi, cb)) {
+    walk_mesh_leaves(arena.meshes[mesh], arena.subtrees, arena.leaves, g.qlo,
+                     g.qhi, cb);
+  }
   if (m.count > 0) refresh_manifold(m, threshold);
 }
 
