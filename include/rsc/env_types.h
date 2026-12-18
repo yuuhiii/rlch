@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "rsc/arena_view.h"
 #include "rsc/ball_state.h"
@@ -73,23 +74,25 @@ RSC_HD inline Arena1v1 &raw_arena(Arena1v1Raw &raw) {
 
 template <class T>
 RSC_HD inline void load_soa(const SoaBuffer &soa, int32_t i, T &out) {
-  uint32_t *dst = reinterpret_cast<uint32_t *>(&out);
+  uint32_t tmp[kStructWords<T>];
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int32_t w = 0; w < kStructWords<T>; ++w) {
-    dst[w] = soa.words[w * soa.capacity + i];
+    tmp[w] = soa.words[w * soa.capacity + i];
   }
+  std::memcpy(&out, tmp, sizeof(T));
 }
 
 template <class T>
 RSC_HD inline void store_soa(const SoaBuffer &soa, int32_t i, const T &a) {
-  const uint32_t *src = reinterpret_cast<const uint32_t *>(&a);
+  uint32_t tmp[kStructWords<T>];
+  std::memcpy(tmp, &a, sizeof(T));
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int32_t w = 0; w < kStructWords<T>; ++w) {
-    soa.words[w * soa.capacity + i] = src[w];
+    soa.words[w * soa.capacity + i] = tmp[w];
   }
 }
 

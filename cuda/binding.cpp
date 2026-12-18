@@ -91,10 +91,9 @@ struct CompactionBuffers {
   void init(int64_t count, torch::Device device) {
     const auto i32 = torch::TensorOptions().dtype(torch::kInt32).device(device);
     const auto u8 = torch::TensorOptions().dtype(torch::kUInt8).device(device);
-    const int64_t scratch_n = count > 4096 ? count : 0;
-    active = torch::empty({scratch_n}, i32);
-    remaining = torch::empty({scratch_n}, u8);
-    active_count = torch::zeros({scratch_n > 0 ? 1 : 0}, i32);
+    active = torch::empty({count}, i32);
+    remaining = torch::empty({count}, u8);
+    active_count = torch::zeros({count > 0 ? 1 : 0}, i32);
   }
 
   rsc::env::StepScratch view() const {
@@ -242,7 +241,8 @@ public:
       a.car.basis = {{std::cos(yaw), std::sin(yaw), 0.f},
                      {-std::sin(yaw), std::cos(yaw), 0.f},
                      {0.f, 0.f, 1.f}};
-      const int32_t *src = reinterpret_cast<const int32_t *>(&a);
+      int32_t src[rsc::env::kArenaWords];
+      std::memcpy(src, &a, sizeof(a));
       for (int32_t w = 0; w < rsc::env::kArenaWords; ++w) {
         dst[static_cast<int64_t>(w) * count_ + i] = src[w];
       }

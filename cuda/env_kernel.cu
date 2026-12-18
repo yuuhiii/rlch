@@ -6,7 +6,6 @@ namespace rsc::env {
 namespace {
 
 constexpr int32_t kBlockSize = 64;
-constexpr int32_t kFusedMaxCount = 4096;
 
 __device__ inline void compact_push(bool need, int32_t idx,
                                     int32_t *active_count, int32_t *active) {
@@ -64,23 +63,6 @@ __device__ inline void accumulate_stats(const Arena1v1 &a,
   if (a.pickup[1] != 0)
     atomicAdd(stats + kStatPickupsOrange,
               static_cast<unsigned long long>(a.pickup[1]));
-}
-
-__global__ void __launch_bounds__(kBlockSize, 8)
-    step_1v0_fused_kernel(ArenaSoa state, const float *controls,
-                          const __grid_constant__ Shared shared, int32_t count,
-                          int32_t ticks) {
-  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count)
-    return;
-  ArenaRaw raw;
-  Arena &a = raw_arena(raw);
-  load_arena(state, i, a);
-  const car::Controls c = decode_controls(controls + i * kControlWidth);
-  const int32_t done = step_1v0_hot_progress(a, c, shared, ticks);
-  if (done < ticks)
-    step_arena(a, c, shared, ticks - done);
-  store_arena(state, i, a);
 }
 
 __global__ void __launch_bounds__(kBlockSize, 10)
@@ -202,27 +184,6 @@ __global__ void set_state_1v1_kernel(Arena1v1Soa state, const float *ball_in,
   store_arena1v1(state, i, a);
 }
 
-__global__ void __launch_bounds__(kBlockSize, 8)
-    step_1v1_fused_kernel(Arena1v1Soa state, const float *controls,
-                          const __grid_constant__ Shared shared,
-                          unsigned long long *stats, int32_t count,
-                          int32_t ticks) {
-  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count)
-    return;
-  Arena1v1Raw raw;
-  Arena1v1 &a = raw_arena(raw);
-  load_arena1v1(state, i, a);
-  const float *base = controls + i * (2 * kControlWidth);
-  const car::Controls ctrls[2] = {decode_controls(base),
-                                  decode_controls(base + kControlWidth)};
-  const int32_t done = step_1v1_hot_progress(a, ctrls, shared, ticks);
-  if (done < ticks)
-    step_1v1_ticks(a, ctrls, shared, ticks - done);
-  store_arena1v1(state, i, a);
-  accumulate_stats(a, stats);
-}
-
 __global__ void __launch_bounds__(kBlockSize, 10)
     step_1v1_hot_kernel(Arena1v1Soa state, const float *controls,
                         const __grid_constant__ Shared shared,
@@ -304,11 +265,6 @@ cudaError_t launch_step_1v0(ArenaSoa state, const float *controls,
   if (count <= 0)
     return cudaSuccess;
   const int32_t blocks = blocks_for(count);
-  if (count <= kFusedMaxCount) {
-    step_1v0_fused_kernel<<<blocks, kBlockSize, 0, stream>>>(
-        state, controls, shared, count, ticks);
-    return cudaGetLastError();
-  }
   cudaError_t err =
       cudaMemsetAsync(scratch.active_count, 0, sizeof(int32_t), stream);
   if (err != cudaSuccess)
@@ -362,11 +318,6 @@ cudaError_t launch_step_1v1(Arena1v1Soa state, const float *controls,
   if (count <= 0)
     return cudaSuccess;
   const int32_t blocks = blocks_for(count);
-  if (count <= kFusedMaxCount) {
-    step_1v1_fused_kernel<<<blocks, kBlockSize, 0, stream>>>(
-        state, controls, shared, stats, count, ticks);
-    return cudaGetLastError();
-  }
   cudaError_t err =
       cudaMemsetAsync(scratch.active_count, 0, sizeof(int32_t), stream);
   if (err != cudaSuccess)
