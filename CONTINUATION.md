@@ -179,3 +179,10 @@ Immediate next step: the car-vs-triangle narrowphase (the rest of M3c).
 - Update the memory file `rocketsim-cuda.md` and this document when you finish a milestone.
 
 - Ported helpers ready for the box-triangle work (header only, compile-checked, not yet wired): include/rsc/poly_clip.h and include/rsc/box_tri_sat.h (textbook SAT, NOT Bullet-exact; use akaAMAZING sweep for margins/speculative contacts).
+
+## Update (latest)
+
+- Git repo initialised on branch main (LF line endings pinned in .gitattributes); commits so far: initial import, line endings, sat_clip test. Commit messages end with the Co-Authored-By line.
+- ctest now has 6 tests: bvh, ball_oracle, car_air, car_ground, car_ball_hit, sat_clip. All pass.
+- The world scenario (`world_oracle.bin`) is still 1989/2000 and is deliberately NOT in ctest until the box-triangle contacts land.
+- Start the next session with: `git log --oneline`, build + ctest (section 4), then the box-triangle port in section 8.
