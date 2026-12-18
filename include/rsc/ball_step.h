@@ -31,17 +31,6 @@ RSC_HD inline bool is_scored(const BallState &s) {
   return (y < 0.f ? -y : y) > (kGoalThresholdY + kBallRadiusUu);
 }
 
-RSC_HD inline BallState from_uu(Vec3 pos, Vec3 vel, Vec3 ang_vel) {
-  return {pos * kUuToBt, vel * kUuToBt, ang_vel};
-}
-
-RSC_HD inline void to_uu(const BallState &s, Vec3 &pos, Vec3 &vel,
-                         Vec3 &ang_vel) {
-  pos = s.pos * kBtToUu;
-  vel = s.vel * kBtToUu;
-  ang_vel = s.ang_vel;
-}
-
 template <class Sys>
 RSC_HD inline void add_ball_world_rows(Sys &sys, const ContactList &list,
                                        Vec3 ball_pos) {
