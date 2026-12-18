@@ -87,6 +87,9 @@ RSC_HD inline void update_wheel_friction(State& s, const WheelFrames& fs,
   const CurvePoint lat_curve[] = {{0.f, 1.f}, {1.f, 0.2f}};
   const CurvePoint hb_long[] = {{0.f, 0.5f}, {1.f, 0.9f}};
   const CurvePoint sticky[] = {{0.f, 0.1f}, {0.7075f, 0.5f}, {1.f, 1.f}};
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
   for (int i = 0; i < 4; ++i) {
     Wheel& w = s.wheels[i];
     const WheelFrame& fr = fs.f[i];

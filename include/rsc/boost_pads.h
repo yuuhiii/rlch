@@ -95,6 +95,9 @@ RSC_HD inline bool pad_active(const PadState& st, int32_t i) {
 
 RSC_HD inline void pre_tick(PadState& st, PadLocks& locks, float dt) {
   locks = PadLocks{};
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
   for (int32_t i = 0; i < kNumPads; ++i) {
     if (st.cooldown[i] > 0.f) {
       const float next = st.cooldown[i] - dt;
@@ -163,6 +166,9 @@ RSC_HD inline void check_car(const PadLayout& l, const PadState& st,
 
 RSC_HD inline void post_tick(PadState& st, PadLocks& locks, const CarRef* cars,
                              int32_t num_cars) {
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
   for (int32_t i = 0; i < kNumPads; ++i) {
     const uint64_t bit = uint64_t{1} << i;
     uint32_t locked_id = 0;

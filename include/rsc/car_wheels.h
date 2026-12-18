@@ -155,6 +155,9 @@ RSC_HD inline void update_suspension(State& s, const Config& cfg,
                                      const WheelFrames& fs, float dt) {
   const Vec3 inertia = local_inertia(cfg);
   float force[4];
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
   for (int i = 0; i < 4; ++i) {
     const WheelFrame& fr = fs.f[i];
     force[i] = 0.f;
@@ -167,6 +170,9 @@ RSC_HD inline void update_suspension(State& s, const Config& cfg,
         (spring - damp * fr.relative_vel) * cfg.wheels.w[i].force_scale;
     force[i] = f < 0.f ? 0.f : f;
   }
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
   for (int i = 0; i < 4; ++i) {
     if (force[i] == 0.f) continue;
     const WheelFrame& fr = fs.f[i];
@@ -180,6 +186,9 @@ RSC_HD inline void apply_friction_impulses(State& s, const Config& cfg,
                                            const WheelFrames& fs, float dt) {
   const Vec3 inertia = local_inertia(cfg);
   const Vec3 up_dir = up(s);
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
   for (int i = 0; i < 4; ++i) {
     const WheelFrame& fr = fs.f[i];
     if (is_zero(fr.impulse)) continue;
@@ -194,13 +203,12 @@ RSC_HD inline void vehicle_first(State& s, const Config& cfg,
                                  const Vec3* ball_pos = nullptr,
                                  const State* other = nullptr) {
   const Vec3 inertia = local_inertia(cfg);
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
   for (int i = 0; i < 4; ++i) {
     wheel_frame(s, cfg.wheels.w[i], s.wheels[i], fs.f[i]);
-  }
-  for (int i = 0; i < 4; ++i) {
     raycast_wheel(s, cfg, i, arena, s.wheels[i], fs.f[i], ball_pos, other);
-  }
-  for (int i = 0; i < 4; ++i) {
     calc_friction_impulse(s, inertia, s.wheels[i], fs.f[i], other);
   }
 }
