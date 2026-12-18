@@ -118,7 +118,7 @@ __global__ void set_state_1v1_kernel(Arena1v1Soa state, const float* ball_in,
   store_arena1v1(state, i, a);
 }
 
-__global__ void __launch_bounds__(kBlockSize, 12)
+__global__ void __launch_bounds__(kBlockSize, 10)
     step_1v1_hot_kernel(Arena1v1Soa state, const float* controls,
                         const __grid_constant__ Shared shared,
                         unsigned long long* stats, int32_t* flags,
@@ -152,7 +152,7 @@ __global__ void scatter_active_kernel(const int32_t* flags,
   if (flags[i] != 0) active[offsets[i] - 1] = i;
 }
 
-__global__ void __launch_bounds__(kBlockSize, 10)
+__global__ void __launch_bounds__(kBlockSize, 8)
     step_1v1_cold_kernel(Arena1v1Soa state, const float* controls,
                          const __grid_constant__ Shared shared,
                          unsigned long long* stats, const int32_t* active,
