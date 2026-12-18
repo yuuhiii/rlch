@@ -94,8 +94,10 @@ RSC_HD inline void mesh_manifold(const ArenaView& arena, int32_t mesh, Vec3 pos,
     collide_triangle(arena, tri, pos, g.qlo, g.qhi, threshold, m);
   };
   if (!for_grid_mesh_tris(arena.grid, mesh, g.qlo, g.qhi, cb)) {
+#if !defined(__CUDACC__)
     walk_mesh_leaves(arena.meshes[mesh], arena.subtrees, arena.leaves, g.qlo,
                      g.qhi, cb);
+#endif
   }
   if (m.count > 0) refresh_manifold(m, threshold);
 }

@@ -84,6 +84,7 @@ struct Wheel {
 
 struct WheelFrame {
   bool contact = false;
+  bool hit_other = false;
   Vec3 hard_point;
   Vec3 contact_point;
   Vec3 contact_normal;

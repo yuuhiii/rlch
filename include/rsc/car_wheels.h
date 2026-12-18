@@ -68,6 +68,7 @@ RSC_HD inline void raycast_wheel(const State& s, const Config& cfg, int i,
   RayHit hit;
   fr.contact =
       ray_arena(arena, fr.hard_point, target, hit, ball_pos, other, &cfg);
+  fr.hit_other = fr.contact && hit.hit_other;
   fr.contact_point = fr.contact ? hit.point : target;
   if (!fr.contact) {
     fr.suspension_length = spec.rest_length + travel;
@@ -88,17 +89,28 @@ RSC_HD inline void raycast_wheel(const State& s, const Config& cfg, int i,
       dot(fr.contact_normal, velocity_at(s, fr.contact_point - s.pos));
   fr.relative_vel = denom > 0.1f ? proj * (1.f / denom) : 0.f;
   fr.clipped_inv = denom > 0.1f ? 1.f / denom : 10.f;
-  w.extra_pushback = extra_pushback(s, local_inertia(cfg), spec, w, fr);
+  w.extra_pushback =
+      hit.is_static ? extra_pushback(s, local_inertia(cfg), spec, w, fr) : 0.f;
+}
+
+RSC_HD inline float body_diag_inv(const State& s, Vec3 inertia, Vec3 rel,
+                                  Vec3 axis) {
+  const Vec3 aj = apply_transposed(s.basis, cross(rel, axis));
+  return kInvMass + aj.x * aj.x / inertia.x + aj.y * aj.y / inertia.y +
+         aj.z * aj.z / inertia.z;
 }
 
 RSC_HD inline float bilateral_impulse(const State& s, Vec3 inertia, Vec3 point,
-                                      Vec3 axis) {
-  const Vec3 rel = point - s.pos;
-  const float rel_vel = dot(axis, velocity_at(s, rel));
-  const Vec3 aj = apply_transposed(s.basis, cross(rel, axis));
-  const float diag = kInvMass + aj.x * aj.x / inertia.x +
-                     aj.y * aj.y / inertia.y + aj.z * aj.z / inertia.z;
-  return -kBilateralDamping * rel_vel * (1.f / diag);
+                                      Vec3 axis, const State* other = nullptr) {
+  const Vec3 rel1 = point - s.pos;
+  Vec3 v_rel = velocity_at(s, rel1);
+  float diag = body_diag_inv(s, inertia, rel1, axis);
+  if (other != nullptr) {
+    const Vec3 rel2 = point - other->pos;
+    v_rel = v_rel - velocity_at(*other, rel2);
+    diag += body_diag_inv(*other, inertia, rel2, axis);
+  }
+  return -kBilateralDamping * dot(axis, v_rel) * (1.f / diag);
 }
 
 RSC_HD inline Vec3 safe_normalized(Vec3 v) {
@@ -108,17 +120,21 @@ RSC_HD inline Vec3 safe_normalized(Vec3 v) {
 }
 
 RSC_HD inline float rolling_friction(const State& s, const Wheel& w,
-                                     const WheelFrame& fr, Vec3 forward_dir) {
+                                     const WheelFrame& fr, Vec3 forward_dir,
+                                     const State* other = nullptr) {
   if (w.engine_force != 0.f) return -w.engine_force / kFrictionScale;
   if (w.brake == 0.f) return 0.f;
-  const float rel_vel =
-      dot(velocity_at(s, fr.contact_point - s.pos), forward_dir);
+  const Vec3 rel = fr.contact_point - s.pos;
+  Vec3 v_rel = velocity_at(s, rel);
+  if (other != nullptr) v_rel = v_rel - velocity_at(*other, rel);
+  const float rel_vel = dot(v_rel, forward_dir);
   const float v = -rel_vel * kRollingFrictionScale;
   return v < -w.brake ? -w.brake : (v > w.brake ? w.brake : v);
 }
 
 RSC_HD inline void calc_friction_impulse(const State& s, Vec3 inertia,
-                                         const Wheel& w, WheelFrame& fr) {
+                                         const Wheel& w, WheelFrame& fr,
+                                         const State* other = nullptr) {
   if (!fr.contact) {
     fr.impulse = {};
     return;
@@ -127,8 +143,9 @@ RSC_HD inline void calc_friction_impulse(const State& s, Vec3 inertia,
   const Vec3 axle =
       safe_normalized(fr.lateral_dir - n * dot(fr.lateral_dir, n));
   const Vec3 forward_dir = safe_normalized(cross(n, axle));
-  const float side = bilateral_impulse(s, inertia, fr.contact_point, axle);
-  const float roll = rolling_friction(s, w, fr, forward_dir);
+  const State* dyn = fr.hit_other ? other : nullptr;
+  const float side = bilateral_impulse(s, inertia, fr.contact_point, axle, dyn);
+  const float roll = rolling_friction(s, w, fr, forward_dir, dyn);
   const Vec3 total =
       forward_dir * roll * w.long_friction + axle * side * w.lat_friction;
   fr.impulse = total * kFrictionScale;
@@ -184,7 +201,7 @@ RSC_HD inline void vehicle_first(State& s, const Config& cfg,
     raycast_wheel(s, cfg, i, arena, s.wheels[i], fs.f[i], ball_pos, other);
   }
   for (int i = 0; i < 4; ++i) {
-    calc_friction_impulse(s, inertia, s.wheels[i], fs.f[i]);
+    calc_friction_impulse(s, inertia, s.wheels[i], fs.f[i], other);
   }
 }
 

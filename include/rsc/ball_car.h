@@ -316,10 +316,10 @@ RSC_HD inline void step_coupled_1v1(
   }
   Vec3 car_cache[2];
   for (int32_t i = 0; i < cc.count; ++i) {
-    carcar::try_car_hit(cars[0], 0u, cars[1], 1u, true, cc.pts[i], car_cache[1],
-                        ev.bump[0], ev.demo[0]);
     carcar::try_car_hit(cars[1], 1u, cars[0], 0u, false, cc.pts[i],
                         car_cache[0], ev.bump[1], ev.demo[1]);
+    carcar::try_car_hit(cars[0], 0u, cars[1], 1u, true, cc.pts[i], car_cache[1],
+                        ev.bump[0], ev.demo[0]);
   }
   solve::SystemT<3, 32, 18> sys;
   if (ball_hit) ball::setup_body(sys.bodies[0], b, asleep);
@@ -386,23 +386,15 @@ RSC_HD inline void step_1v1(ball::BallState& b, car::State cars[2],
   carcar::Manifold cc;
   carcar::collide_cars(cars[0], cars[1], cfg,
                        world::car_breaking_threshold(cfg), cc);
-  if (cc.count > 0 || (hc[0].valid && hc[1].valid)) {
+  if (cc.count > 0 || hc[0].valid || hc[1].valid || wl[0].count > 0 ||
+      wl[1].count > 0) {
     step_coupled_1v1(b, cars, f, cfg, hc, cc, arena, bp, wl, tick, ev);
     return;
   }
-  bool ball_stepped = false;
   for (int32_t k = 0; k < 2; ++k) {
-    if (cars[k].is_demoed) continue;
-    if (hc[k].valid) {
-      step_1v1_with_hit(b, cars[k], f[k], cfg, hc[k], arena, bp, wl[k], tick);
-      ball_stepped = true;
-    } else if (wl[k].count > 0) {
-      step_car_world(cars[k], f[k], cfg, wl[k]);
-    } else {
-      car::integrate_free(cars[k], cfg, f[k], dt);
-    }
+    if (!cars[k].is_demoed) car::integrate_free(cars[k], cfg, f[k], dt);
   }
-  if (!ball_stepped) ball::step(b, arena, bp);
+  ball::step(b, arena, bp);
 }
 
 }  // namespace rsc::pair

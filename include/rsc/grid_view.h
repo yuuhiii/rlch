@@ -45,6 +45,53 @@ RSC_HD inline int32_t grid_cell_bounds(const GridView& g, Vec3 lo, Vec3 hi,
   return (c1[0] - c0[0] + 1) * (c1[1] - c0[1] + 1) * (c1[2] - c0[2] + 1);
 }
 
+template <typename Pred>
+RSC_HD inline bool for_grid_aabb_any(const GridView& g, Vec3 lo, Vec3 hi,
+                                     Pred&& pred, bool& hit) {
+  hit = false;
+  if (g.cell_offsets == nullptr) return false;
+  int32_t c0[3];
+  int32_t c1[3];
+  grid_cell_bounds(g, lo, hi, c0, c1);
+  for (int32_t z = c0[2]; z <= c1[2]; ++z) {
+    for (int32_t y = c0[1]; y <= c1[1]; ++y) {
+      for (int32_t x = c0[0]; x <= c1[0]; ++x) {
+        const int32_t c = grid_flat(g, x, y, z);
+        const uint32_t s = g.cell_offsets[c];
+        const uint32_t e = g.cell_offsets[c + 1];
+        for (uint32_t p = s; p < e; ++p) {
+          if (pred(static_cast<int32_t>(g.cell_tris[p]))) {
+            hit = true;
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+template <typename Fn>
+RSC_HD inline bool for_grid_aabb_unordered(const GridView& g, Vec3 lo, Vec3 hi,
+                                           Fn&& fn) {
+  if (g.cell_offsets == nullptr) return false;
+  int32_t c0[3];
+  int32_t c1[3];
+  grid_cell_bounds(g, lo, hi, c0, c1);
+  for (int32_t z = c0[2]; z <= c1[2]; ++z) {
+    for (int32_t y = c0[1]; y <= c1[1]; ++y) {
+      for (int32_t x = c0[0]; x <= c1[0]; ++x) {
+        const int32_t c = grid_flat(g, x, y, z);
+        const uint32_t s = g.cell_offsets[c];
+        const uint32_t e = g.cell_offsets[c + 1];
+        for (uint32_t p = s; p < e; ++p)
+          fn(static_cast<int32_t>(g.cell_tris[p]));
+      }
+    }
+  }
+  return true;
+}
+
 template <typename Fn>
 RSC_HD inline bool for_grid_aabb_tris(const GridView& g, Vec3 lo, Vec3 hi,
                                       Fn&& fn) {

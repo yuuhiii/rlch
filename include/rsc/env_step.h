@@ -235,21 +235,33 @@ RSC_HD inline void step_1v1_arena(Arena1v1& a, const car::Controls controls[2],
 RSC_HD inline bool ball_world_contact_free(const ball::BallState& b,
                                            const Shared& sh) {
   const float threshold = ball::breaking_threshold();
+  const float r = ball::kRadius + threshold;
+  const float kx = 4096.f * kUuToBt;
+  const float kz = 2048.f * kUuToBt;
+  if (b.pos.z <= r || b.pos.z >= kz - r || b.pos.x <= -kx + r ||
+      b.pos.x >= kx - r) {
+    return false;
+  }
   const ball::GatherBoxes g = ball::gather_boxes(b.pos);
+  const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
+  bool hit = false;
+  if (for_grid_aabb_any(
+          sh.arena.grid, g.qlo, g.qhi,
+          [&](int32_t tri_index) {
+            const Tri& t = sh.arena.tris[tri_index];
+            const Vec3 lo = vmin(vmin(t.a, t.b), t.c);
+            const Vec3 hi = vmax(vmax(t.a, t.b), t.c);
+            return boxes_overlap(lo, hi, g.qlo - eps, g.qhi + eps);
+          },
+          hit)) {
+    return !hit;
+  }
+#if !defined(__CUDACC__)
   uint8_t pairs[kMaxPairs];
   const int32_t num_pairs = find_pairs(sh.bp, g.bplo, g.bphi, pairs);
-  if (num_pairs == 0) return true;
   for (int32_t slot = 0; slot < num_pairs; ++slot) {
     const int32_t index = pairs[slot];
-    if (index >= sh.bp.num_meshes) {
-      ball::ContactPoint cp;
-      const int32_t plane = index - sh.bp.num_meshes;
-      if (ball::sphere_plane(b.pos, plane_point(plane), plane_normal(plane),
-                             threshold, cp)) {
-        return false;
-      }
-      continue;
-    }
+    if (index >= sh.bp.num_meshes) continue;
     bool touching = false;
     walk_mesh_leaves(sh.arena.meshes[index], sh.arena.subtrees, sh.arena.leaves,
                      g.qlo, g.qhi, [&](int32_t tri_index) {
@@ -257,12 +269,12 @@ RSC_HD inline bool ball_world_contact_free(const ball::BallState& b,
                        const Tri& t = sh.arena.tris[tri_index];
                        const Vec3 lo = vmin(vmin(t.a, t.b), t.c);
                        const Vec3 hi = vmax(vmax(t.a, t.b), t.c);
-                       const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
                        if (boxes_overlap(lo, hi, g.qlo - eps, g.qhi + eps))
                          touching = true;
                      });
     if (touching) return false;
   }
+#endif
   return true;
 }
 
@@ -276,18 +288,29 @@ RSC_HD inline bool car_world_contact_free(const car::State& s,
   const Vec3 pad = {threshold, threshold, threshold};
   lo = lo - pad;
   hi = hi + pad;
+  const float kx = 4096.f * kUuToBt;
+  const float kz = 2048.f * kUuToBt;
+  if (lo.z <= 0.f || hi.z >= kz || lo.x <= -kx || hi.x >= kx) return false;
+  const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
+  bool hit = false;
+  if (for_grid_aabb_any(
+          sh.arena.grid, lo, hi,
+          [&](int32_t tri_index) {
+            const Tri& t = sh.arena.tris[tri_index];
+            if (world::is_flat_plane_tri(t)) return false;
+            const Vec3 tlo = vmin(vmin(t.a, t.b), t.c);
+            const Vec3 thi = vmax(vmax(t.a, t.b), t.c);
+            return boxes_overlap(tlo, thi, lo - eps, hi + eps);
+          },
+          hit)) {
+    return !hit;
+  }
+#if !defined(__CUDACC__)
   uint8_t pairs[kMaxStatics];
   const int32_t num_pairs = find_pairs(sh.bp, lo, hi, pairs);
   for (int32_t slot = 0; slot < num_pairs; ++slot) {
     const int32_t index = pairs[slot];
-    if (index >= sh.bp.num_meshes) {
-      world::CarContact contact;
-      if (world::plane_contact(s, cfg, index - sh.bp.num_meshes, threshold,
-                               contact)) {
-        return false;
-      }
-      continue;
-    }
+    if (index >= sh.bp.num_meshes) continue;
     bool touching = false;
     walk_mesh_leaves(sh.arena.meshes[index], sh.arena.subtrees, sh.arena.leaves,
                      lo, hi, [&](int32_t tri_index) {
@@ -296,12 +319,12 @@ RSC_HD inline bool car_world_contact_free(const car::State& s,
                        if (world::is_flat_plane_tri(t)) return;
                        const Vec3 tlo = vmin(vmin(t.a, t.b), t.c);
                        const Vec3 thi = vmax(vmax(t.a, t.b), t.c);
-                       const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
                        if (boxes_overlap(tlo, thi, lo - eps, hi + eps))
                          touching = true;
                      });
     if (touching) return false;
   }
+#endif
   return true;
 }
 
@@ -309,7 +332,7 @@ RSC_HD inline bool hot_tick_eligible(const Arena1v1& a, const Shared& sh) {
   if (a.cars[0].is_demoed || a.cars[1].is_demoed) return false;
   const car::BoxDims dims = car::box_dims(sh.cfg);
   const float ball_reach = ball::kRadius + dims.margin + length(dims.core) +
-                           ball::breaking_threshold();
+                           ball::breaking_threshold() + 0.4f;
   const Vec3 car_offset = sh.cfg.hitbox_offset * kUuToBt;
 #if defined(__CUDACC__)
 #pragma unroll 1
@@ -325,7 +348,7 @@ RSC_HD inline bool hot_tick_eligible(const Arena1v1& a, const Shared& sh) {
   Vec3 bhi;
   car::aabb(a.cars[0], sh.cfg, alo, ahi);
   car::aabb(a.cars[1], sh.cfg, blo, bhi);
-  const Vec3 pad = {0.01f, 0.01f, 0.01f};
+  const Vec3 pad = {0.4f, 0.4f, 0.4f};
   if (boxes_overlap(alo - pad, ahi + pad, blo - pad, bhi + pad)) return false;
   if (!ball::is_asleep(a.ball) && !ball_world_contact_free(a.ball, sh)) {
     return false;
@@ -342,20 +365,14 @@ RSC_HD inline bool step_1v1_tick_hot(Arena1v1& a,
   pads::pre_tick(a.pads, locks, kDt);
   const float pre_boost[2] = {a.cars[0].boost, a.cars[1].boost};
   a.rng_state = xorshift32(a.rng_state);
-  car::Forces f[2];
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int32_t k = 0; k < 2; ++k) {
-    const car::State* other = &a.cars[1 - k];
-    car::pre_tick(a.cars[k], controls[k], sh.cfg, sh.arena, dt, f[k],
-                  &a.ball.pos, other);
-  }
-#if defined(__CUDACC__)
-#pragma unroll 1
-#endif
-  for (int32_t k = 0; k < 2; ++k) {
-    car::integrate_free(a.cars[k], sh.cfg, f[k], dt);
+    car::Forces f;
+    car::pre_tick(a.cars[k], controls[k], sh.cfg, sh.arena, dt, f, nullptr,
+                  nullptr);
+    car::integrate_free(a.cars[k], sh.cfg, f, dt);
   }
   if (!ball::is_asleep(a.ball)) {
     ball::apply_drag(a.ball);
