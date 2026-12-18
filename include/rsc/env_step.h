@@ -48,41 +48,41 @@ struct Arena1v1 {
 
 constexpr int32_t kArena1v1Words =
     static_cast<int32_t>(sizeof(Arena1v1) / sizeof(uint32_t));
+static_assert(sizeof(Arena1v1) == static_cast<size_t>(kArena1v1Words) * 4);
+static_assert(alignof(Arena1v1) >= alignof(uint32_t));
 
 struct Arena1v1Soa {
   uint32_t* words = nullptr;
   int32_t capacity = 0;
 };
 
+struct alignas(Arena1v1) Arena1v1Raw {
+  uint32_t words[kArena1v1Words];
+};
+
+RSC_HD inline Arena1v1& raw_arena(Arena1v1Raw& raw) {
+  return *reinterpret_cast<Arena1v1*>(raw.words);
+}
+
 RSC_HD inline void load_arena1v1(const Arena1v1Soa& soa, int32_t i,
                                  Arena1v1& out) {
-  unsigned char* dst = reinterpret_cast<unsigned char*>(&out);
+  uint32_t* dst = reinterpret_cast<uint32_t*>(&out);
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int32_t w = 0; w < kArena1v1Words; ++w) {
-    const uint32_t word = soa.words[w * soa.capacity + i];
-    unsigned char* p = dst + w * 4;
-    p[0] = static_cast<unsigned char>(word);
-    p[1] = static_cast<unsigned char>(word >> 8);
-    p[2] = static_cast<unsigned char>(word >> 16);
-    p[3] = static_cast<unsigned char>(word >> 24);
+    dst[w] = soa.words[w * soa.capacity + i];
   }
 }
 
 RSC_HD inline void store_arena1v1(const Arena1v1Soa& soa, int32_t i,
                                   const Arena1v1& a) {
-  const unsigned char* src = reinterpret_cast<const unsigned char*>(&a);
+  const uint32_t* src = reinterpret_cast<const uint32_t*>(&a);
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int32_t w = 0; w < kArena1v1Words; ++w) {
-    const unsigned char* p = src + w * 4;
-    const uint32_t word = static_cast<uint32_t>(p[0]) |
-                          (static_cast<uint32_t>(p[1]) << 8) |
-                          (static_cast<uint32_t>(p[2]) << 16) |
-                          (static_cast<uint32_t>(p[3]) << 24);
-    soa.words[w * soa.capacity + i] = word;
+    soa.words[w * soa.capacity + i] = src[w];
   }
 }
 
@@ -221,10 +221,15 @@ RSC_HD inline void step_1v1_tick(Arena1v1& a, const car::Controls controls[2],
   ++a.tick;
 }
 
+RSC_HD inline void step_1v1_ticks(Arena1v1& a, const car::Controls controls[2],
+                                  const Shared& sh, int32_t ticks) {
+  for (int32_t i = 0; i < ticks; ++i) step_1v1_tick(a, controls, sh);
+}
+
 RSC_HD inline void step_1v1_arena(Arena1v1& a, const car::Controls controls[2],
                                   const Shared& sh, int32_t ticks) {
   clear_1v1_events(a);
-  for (int32_t i = 0; i < ticks; ++i) step_1v1_tick(a, controls, sh);
+  step_1v1_ticks(a, controls, sh, ticks);
 }
 
 RSC_HD inline bool ball_world_contact_free(const ball::BallState& b,
@@ -300,25 +305,15 @@ RSC_HD inline bool car_world_contact_free(const car::State& s,
   return true;
 }
 
-RSC_HD inline bool step_1v1_tick_hot(Arena1v1& a,
-                                     const car::Controls controls[2],
-                                     const Shared& sh) {
-  constexpr float dt = 1.f / 120.f;
+RSC_HD inline bool hot_tick_eligible(const Arena1v1& a, const Shared& sh) {
   if (a.cars[0].is_demoed || a.cars[1].is_demoed) return false;
-  pads::PadLocks locks;
-  pads::pre_tick(a.pads, locks, kDt);
-  const float pre_boost[2] = {a.cars[0].boost, a.cars[1].boost};
-  a.rng_state = xorshift32(a.rng_state);
-  car::Forces f[2];
-  for (int32_t k = 0; k < 2; ++k) {
-    const car::State* other = &a.cars[1 - k];
-    car::pre_tick(a.cars[k], controls[k], sh.cfg, sh.arena, dt, f[k],
-                  &a.ball.pos, other);
-  }
   const car::BoxDims dims = car::box_dims(sh.cfg);
   const float ball_reach = ball::kRadius + dims.margin + length(dims.core) +
                            ball::breaking_threshold();
   const Vec3 car_offset = sh.cfg.hitbox_offset * kUuToBt;
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
   for (int32_t k = 0; k < 2; ++k) {
     const Vec3 center = a.cars[k].pos + car::apply(a.cars[k].basis, car_offset);
     if (length2(a.ball.pos - center) <= ball_reach * ball_reach) return false;
@@ -332,12 +327,38 @@ RSC_HD inline bool step_1v1_tick_hot(Arena1v1& a,
   car::aabb(a.cars[1], sh.cfg, blo, bhi);
   const Vec3 pad = {0.01f, 0.01f, 0.01f};
   if (boxes_overlap(alo - pad, ahi + pad, blo - pad, bhi + pad)) return false;
+  if (!ball::is_asleep(a.ball) && !ball_world_contact_free(a.ball, sh)) {
+    return false;
+  }
+  return true;
+}
+
+RSC_HD inline bool step_1v1_tick_hot(Arena1v1& a,
+                                     const car::Controls controls[2],
+                                     const Shared& sh) {
+  constexpr float dt = 1.f / 120.f;
+  if (!hot_tick_eligible(a, sh)) return false;
+  pads::PadLocks locks;
+  pads::pre_tick(a.pads, locks, kDt);
+  const float pre_boost[2] = {a.cars[0].boost, a.cars[1].boost};
+  a.rng_state = xorshift32(a.rng_state);
+  car::Forces f[2];
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
+  for (int32_t k = 0; k < 2; ++k) {
+    const car::State* other = &a.cars[1 - k];
+    car::pre_tick(a.cars[k], controls[k], sh.cfg, sh.arena, dt, f[k],
+                  &a.ball.pos, other);
+  }
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
   for (int32_t k = 0; k < 2; ++k) {
     car::integrate_free(a.cars[k], sh.cfg, f[k], dt);
   }
   if (!ball::is_asleep(a.ball)) {
     ball::apply_drag(a.ball);
-    if (!ball_world_contact_free(a.ball, sh)) return false;
     a.ball.vel.z += ball::kGravityZ * kUuToBt * ball::kDt;
     a.ball.pos = a.ball.pos + a.ball.vel * ball::kDt;
     ball::finish_tick(a.ball);
@@ -346,6 +367,9 @@ RSC_HD inline bool step_1v1_tick_hot(Arena1v1& a,
   pads::check_car(*sh.layout, a.pads, locks, 0, refs[0], sh.cfg);
   pads::check_car(*sh.layout, a.pads, locks, 1, refs[1], sh.cfg);
   pads::post_tick(a.pads, locks, refs, 2);
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
   for (int32_t k = 0; k < 2; ++k) {
     a.pickup[k] += a.cars[k].boost > pre_boost[k] ? 1 : 0;
   }
@@ -355,13 +379,20 @@ RSC_HD inline bool step_1v1_tick_hot(Arena1v1& a,
   return true;
 }
 
+RSC_HD inline int32_t step_1v1_hot_progress(Arena1v1& a,
+                                            const car::Controls controls[2],
+                                            const Shared& sh, int32_t ticks) {
+  clear_1v1_events(a);
+  if (ticks > 255) return 0;
+  for (int32_t i = 0; i < ticks; ++i) {
+    if (!step_1v1_tick_hot(a, controls, sh)) return i;
+  }
+  return ticks;
+}
+
 RSC_HD inline bool step_1v1_hot(Arena1v1& a, const car::Controls controls[2],
                                 const Shared& sh, int32_t ticks) {
-  clear_1v1_events(a);
-  for (int32_t i = 0; i < ticks; ++i) {
-    if (!step_1v1_tick_hot(a, controls, sh)) return false;
-  }
-  return true;
+  return step_1v1_hot_progress(a, controls, sh, ticks) == ticks;
 }
 
 RSC_HD inline int32_t encode_car_flags(const car::State& c) {

@@ -73,7 +73,8 @@ __global__ void set_state_1v1_kernel(Arena1v1Soa state, const float* ball_in,
   const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
   if (mask != nullptr && mask[i] == 0) return;
-  Arena1v1 a;
+  Arena1v1Raw raw;
+  Arena1v1& a = raw_arena(raw);
   load_arena1v1(state, i, a);
   const float* b = ball_in + i * kExport1v1BallWidth;
   a.ball =
@@ -120,20 +121,26 @@ __global__ void set_state_1v1_kernel(Arena1v1Soa state, const float* ball_in,
 __global__ void step_1v1_hot_kernel(Arena1v1Soa state, const float* controls,
                                     const __grid_constant__ Shared shared,
                                     unsigned long long* stats, int32_t* flags,
-                                    int32_t count, int32_t ticks) {
+                                    uint8_t* remaining, int32_t count,
+                                    int32_t ticks) {
   const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
-  Arena1v1 a;
+  Arena1v1Raw raw;
+  Arena1v1& a = raw_arena(raw);
   load_arena1v1(state, i, a);
   const float* base = controls + i * (2 * kControlWidth);
   const car::Controls ctrls[2] = {decode_controls(base),
                                   decode_controls(base + kControlWidth)};
-  if (step_1v1_hot(a, ctrls, shared, ticks)) {
+  const int32_t done = step_1v1_hot_progress(a, ctrls, shared, ticks);
+  if (done == ticks) {
     store_arena1v1(state, i, a);
     flags[i] = 0;
     accumulate_stats(a, stats);
   } else {
+    store_arena1v1(state, i, a);
     flags[i] = 1;
+    const int32_t left = ticks - done;
+    remaining[i] = left > 255 ? 0 : static_cast<uint8_t>(left);
   }
 }
 
@@ -149,18 +156,22 @@ __global__ void step_1v1_cold_kernel(Arena1v1Soa state, const float* controls,
                                      const __grid_constant__ Shared shared,
                                      unsigned long long* stats,
                                      const int32_t* active,
-                                     const int32_t* offsets, int32_t count,
+                                     const int32_t* offsets,
+                                     const uint8_t* remaining, int32_t count,
                                      int32_t ticks) {
   const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
   if (i >= offsets[count - 1]) return;
   const int32_t idx = active[i];
-  Arena1v1 a;
+  Arena1v1Raw raw;
+  Arena1v1& a = raw_arena(raw);
   load_arena1v1(state, idx, a);
   const float* base = controls + idx * (2 * kControlWidth);
   const car::Controls ctrls[2] = {decode_controls(base),
                                   decode_controls(base + kControlWidth)};
-  step_1v1_arena(a, ctrls, shared, ticks);
+  const uint8_t saved = remaining[idx];
+  const int32_t rem = saved == 0 ? ticks : static_cast<int32_t>(saved);
+  step_1v1_ticks(a, ctrls, shared, rem);
   store_arena1v1(state, idx, a);
   accumulate_stats(a, stats);
 }
@@ -171,7 +182,8 @@ __global__ void export_1v1_kernel(Arena1v1Soa state, float* ball_out,
                                   int32_t count) {
   const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
-  Arena1v1 a;
+  Arena1v1Raw raw;
+  Arena1v1& a = raw_arena(raw);
   load_arena1v1(state, i, a);
   export_1v1_state(a, ball_out + i * kExport1v1BallWidth,
                    cars_out + i * 2 * kExport1v1CarWidth, flags_out + i * 2,
@@ -234,7 +246,8 @@ cudaError_t launch_step_1v1(Arena1v1Soa state, const float* controls,
   if (count <= 0) return cudaSuccess;
   const int32_t blocks = blocks_for(count);
   step_1v1_hot_kernel<<<blocks, kBlockSize, 0, stream>>>(
-      state, controls, shared, stats, scratch.flags, count, ticks);
+      state, controls, shared, stats, scratch.flags, scratch.remaining, count,
+      ticks);
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return err;
   size_t temp_bytes = scratch.scan_temp_bytes;
@@ -247,8 +260,8 @@ cudaError_t launch_step_1v1(Arena1v1Soa state, const float* controls,
   err = cudaGetLastError();
   if (err != cudaSuccess) return err;
   step_1v1_cold_kernel<<<blocks, kBlockSize, 0, stream>>>(
-      state, controls, shared, stats, scratch.active, scratch.offsets, count,
-      ticks);
+      state, controls, shared, stats, scratch.active, scratch.offsets,
+      scratch.remaining, count, ticks);
   return cudaGetLastError();
 }
 

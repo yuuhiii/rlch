@@ -93,6 +93,8 @@ int main(int argc, char** argv) {
   const rsc::ArenaView av = geom.view();
   const rsc::BroadphaseView bv = bp.view();
   const rsc::GridView gv = grid.view();
+  rsc::ArenaView av_grid = av;
+  av_grid.grid = gv;
 
   std::printf("grid cells=%zu entries=%zu max_cell=",
               grid.cell_offsets.size() - 1, grid.cell_tris.size());
@@ -170,9 +172,55 @@ int main(int argc, char** argv) {
     }
   }
 
+  int gather_mm = 0;
+  const rsc::car::Config cfg;
+  std::uniform_real_distribution<float> uang(-3.14159f, 3.14159f);
+  for (int i = 0; i < 5000; ++i) {
+    const rsc::Vec3 pos = rsc::Vec3{ux(rng), uy(rng), uz(rng)} * rsc::kUuToBt;
+    rsc::ball::ContactList bl_q, bl_g;
+    rsc::ball::gather_contacts(av, bv, pos, bl_q);
+    rsc::ball::gather_contacts(av_grid, bv, pos, bl_g);
+    if (bl_q.count != bl_g.count || bl_q.overflow != bl_g.overflow) {
+      ++gather_mm;
+    } else {
+      for (int c = 0; c < bl_q.count; ++c) {
+        if (rsc::length2(bl_q.pts[c].normal - bl_g.pts[c].normal) > 0.f ||
+            rsc::length2(bl_q.pts[c].world_a - bl_g.pts[c].world_a) > 0.f ||
+            bl_q.pts[c].dist != bl_g.pts[c].dist) {
+          ++gather_mm;
+          break;
+        }
+      }
+    }
+    rsc::car::State cs;
+    cs.pos = pos;
+    const float yaw = uang(rng);
+    const float ch = std::cos(yaw);
+    const float sh = std::sin(yaw);
+    cs.basis = {{ch, sh, 0.f}, {-sh, ch, 0.f}, {0.f, 0.f, 1.f}};
+    rsc::world::CarContacts wc_q, wc_g;
+    rsc::world::gather_car_world(cs, cfg, av, bv, wc_q);
+    rsc::world::gather_car_world(cs, cfg, av_grid, bv, wc_g);
+    if (wc_q.count != wc_g.count || wc_q.overflow != wc_g.overflow) {
+      ++gather_mm;
+    } else {
+      for (int c = 0; c < wc_q.count; ++c) {
+        if (rsc::length2(wc_q.pts[c].normal - wc_g.pts[c].normal) > 0.f ||
+            rsc::length2(wc_q.pts[c].point - wc_g.pts[c].point) > 0.f ||
+            wc_q.pts[c].depth != wc_g.pts[c].depth) {
+          ++gather_mm;
+          break;
+        }
+      }
+    }
+  }
+
   std::printf(
       "max_ncells=%d aabb_mismatches=%d/5000 mesh_mm=%d "
-      "ray_mismatches=%d/10000\n",
-      max_ncells, mismatches, mesh_mismatches, ray_mm);
-  return (mismatches == 0 && mesh_mismatches == 0 && ray_mm == 0) ? 0 : 1;
+      "ray_mismatches=%d/10000 gather_mm=%d/10000\n",
+      max_ncells, mismatches, mesh_mismatches, ray_mm, gather_mm);
+  return (mismatches == 0 && mesh_mismatches == 0 && ray_mm == 0 &&
+          gather_mm == 0)
+             ? 0
+             : 1;
 }
