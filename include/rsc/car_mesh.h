@@ -348,10 +348,11 @@ RSC_HD inline void closest_segments(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2,
   c2 = p2 + d2 * t;
 }
 
-RSC_HD RSC_NOINLINE inline void add_separated_contact(
-    CarTriManifold& m, const car::State& s, Vec3 box_center, Vec3 core,
-    float margin, const Vec3 q[3], const Tri& tri, const EdgeInfo& edge,
-    float threshold) {
+RSC_HD inline void add_separated_contact(CarTriManifold& m, const car::State& s,
+                                         Vec3 box_center, Vec3 core,
+                                         float margin, const Vec3 q[3],
+                                         const Tri& tri, const EdgeInfo& edge,
+                                         float threshold) {
   Vec3 best_box;
   Vec3 best_tri;
   float best_d2 = FLT_MAX;
@@ -401,10 +402,10 @@ RSC_HD RSC_NOINLINE inline void add_separated_contact(
                      threshold);
 }
 
-RSC_HD RSC_NOINLINE inline void collide_car_mesh(
-    const car::State& s, const ArenaView& arena, int32_t mesh_index,
-    Vec3 box_center, Vec3 core, float margin, Vec3 lo, Vec3 hi, float threshold,
-    CarContacts& list) {
+RSC_HD inline void collide_car_mesh(const car::State& s, const ArenaView& arena,
+                                    int32_t mesh_index, Vec3 box_center,
+                                    Vec3 core, float margin, Vec3 lo, Vec3 hi,
+                                    float threshold, CarContacts& list) {
   CarTriManifold manifold;
   const float max_gap = margin + threshold;
   walk_mesh_leaves(arena.meshes[mesh_index], arena.subtrees, arena.leaves, lo,
@@ -435,11 +436,10 @@ RSC_HD RSC_NOINLINE inline void collide_car_mesh(
   }
 }
 
-RSC_HD RSC_NOINLINE inline void gather_car_world(const car::State& s,
-                                                 const car::Config& cfg,
-                                                 const ArenaView& arena,
-                                                 const BroadphaseView& bp,
-                                                 CarContacts& list) {
+RSC_HD inline void gather_car_world(const car::State& s, const car::Config& cfg,
+                                    const ArenaView& arena,
+                                    const BroadphaseView& bp,
+                                    CarContacts& list) {
   list.count = 0;
   list.overflow = 0;
   const float threshold = car_breaking_threshold(cfg);

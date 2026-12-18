@@ -117,8 +117,7 @@ RSC_HD inline void write_back(BallState& s, solve::Body& body,
   finish_tick(s, velocity_cache);
 }
 
-RSC_HD RSC_NOINLINE inline int32_t solve_ball_world(BallState& s,
-                                                    const ContactList& list) {
+RSC_HD inline int32_t solve_ball_world(BallState& s, const ContactList& list) {
   solve::SystemT<1, 17, 1> sys;
   setup_body(sys.bodies[0], s, false);
   add_ball_world_rows(sys, list, s.pos);
@@ -128,9 +127,8 @@ RSC_HD RSC_NOINLINE inline int32_t solve_ball_world(BallState& s,
   return dropped;
 }
 
-RSC_HD RSC_NOINLINE inline StepStats step(BallState& s, const ArenaView& arena,
-                                          const BroadphaseView& bp,
-                                          ContactList& list) {
+RSC_HD inline StepStats step(BallState& s, const ArenaView& arena,
+                             const BroadphaseView& bp, ContactList& list) {
   StepStats stats;
   if (is_asleep(s)) return stats;
   apply_drag(s);

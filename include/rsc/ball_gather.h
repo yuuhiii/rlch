@@ -108,9 +108,9 @@ RSC_HD inline void plane_manifold(int32_t plane, Vec3 pos, float threshold,
   }
 }
 
-RSC_HD RSC_NOINLINE inline void gather_contacts(const ArenaView& arena,
-                                                const BroadphaseView& bp,
-                                                Vec3 pos, ContactList& list) {
+RSC_HD inline void gather_contacts(const ArenaView& arena,
+                                   const BroadphaseView& bp, Vec3 pos,
+                                   ContactList& list) {
   const float threshold = breaking_threshold();
   list.count = 0;
   list.overflow = 0;
