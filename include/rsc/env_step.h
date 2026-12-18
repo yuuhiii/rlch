@@ -260,25 +260,88 @@ RSC_HD inline bool car_world_contact_free(const car::State &s,
                                      sh);
 }
 
-RSC_HD inline bool hot_tick_eligible(const Arena1v1 &a, const Shared &sh) {
-  if (a.cars[0].is_demoed || a.cars[1].is_demoed)
+RSC_HD inline bool hot_car_eligible(const car::State &c,
+                                    const ball::BallState &b, float ball_reach,
+                                    float car_thresh, const car::Config &cfg,
+                                    const Shared &sh, Vec3 &lo, Vec3 &hi) {
+  if (c.is_demoed)
     return false;
+  const Vec3 center = c.pos + car::apply(c.basis, cfg.hitbox_offset * kUuToBt);
+  if (length2(b.pos - center) <= ball_reach * ball_reach)
+    return false;
+  car::aabb(c, cfg, lo, hi);
+  return car_aabb_world_contact_free(lo, hi, car_thresh, sh);
+}
+
+RSC_HD inline bool hot_ball_free(const ball::BallState &b, const Shared &sh) {
+  return ball::is_asleep(b) || ball_world_contact_free(b, sh);
+}
+
+RSC_HD inline void hot_ball_step(ball::BallState &b) {
+  if (!ball::is_asleep(b)) {
+    ball::apply_drag(b);
+    b.vel.z += ball::kGravityZ * kUuToBt * ball::kDt;
+    b.pos = b.pos + b.vel * ball::kDt;
+    ball::finish_tick(b);
+  }
+}
+
+RSC_HD inline bool hot_tick_eligible_1v0(const Arena &a, const Shared &sh) {
   const car::BoxDims dims = car::box_dims(sh.cfg);
   const float car_thresh = dims.margin + 0.04f;
   const float ball_reach = ball::kRadius + dims.margin + length(dims.core) +
                            ball::breaking_threshold() + 0.4f;
-  const Vec3 car_offset = sh.cfg.hitbox_offset * kUuToBt;
+  Vec3 lo;
+  Vec3 hi;
+  if (!hot_car_eligible(a.car, a.ball, ball_reach, car_thresh, sh.cfg, sh, lo,
+                        hi)) {
+    return false;
+  }
+  return hot_ball_free(a.ball, sh);
+}
+
+RSC_HD inline bool step_1v0_tick_hot(Arena &a, const car::Controls &c,
+                                     const Shared &sh) {
+  constexpr float dt = 1.f / 120.f;
+  if (!hot_tick_eligible_1v0(a, sh))
+    return false;
+  pads::PadLocks locks;
+  pads::pre_tick(a.pads, locks, kDt);
+  car::Forces f;
+  car::pre_tick(a.car, c, sh.cfg, sh.arena, dt, f, nullptr, nullptr);
+  car::integrate_free(a.car, sh.cfg, f, dt);
+  hot_ball_step(a.ball);
+  pads::CarRef ref = {&a.car, kCarId, false};
+  pads::check_car(*sh.layout, a.pads, locks, 0, ref, sh.cfg);
+  pads::post_tick(a.pads, locks, &ref, 1);
+  ++a.tick;
+  return true;
+}
+
+RSC_HD inline int32_t step_1v0_hot_progress(Arena &a, const car::Controls &c,
+                                            const Shared &sh, int32_t ticks) {
+  if (ticks > 255)
+    return 0;
+  for (int32_t i = 0; i < ticks; ++i) {
+    if (!step_1v0_tick_hot(a, c, sh))
+      return i;
+  }
+  return ticks;
+}
+
+RSC_HD inline bool hot_tick_eligible(const Arena1v1 &a, const Shared &sh) {
+  const car::BoxDims dims = car::box_dims(sh.cfg);
+  const float car_thresh = dims.margin + 0.04f;
+  const float ball_reach = ball::kRadius + dims.margin + length(dims.core) +
+                           ball::breaking_threshold() + 0.4f;
   Vec3 clo[2];
   Vec3 chi[2];
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int32_t k = 0; k < 2; ++k) {
-    const Vec3 center = a.cars[k].pos + car::apply(a.cars[k].basis, car_offset);
-    if (length2(a.ball.pos - center) <= ball_reach * ball_reach)
-      return false;
-    car::aabb(a.cars[k], sh.cfg, clo[k], chi[k]);
-    if (!car_aabb_world_contact_free(clo[k], chi[k], car_thresh, sh)) {
+    if (!hot_car_eligible(a.cars[k], a.ball, ball_reach, car_thresh, sh.cfg, sh,
+                          clo[k], chi[k])) {
       return false;
     }
   }
@@ -286,10 +349,7 @@ RSC_HD inline bool hot_tick_eligible(const Arena1v1 &a, const Shared &sh) {
   if (boxes_overlap(clo[0] - pad, chi[0] + pad, clo[1] - pad, chi[1] + pad)) {
     return false;
   }
-  if (!ball::is_asleep(a.ball) && !ball_world_contact_free(a.ball, sh)) {
-    return false;
-  }
-  return true;
+  return hot_ball_free(a.ball, sh);
 }
 
 RSC_HD inline bool step_1v1_tick_hot(Arena1v1 &a,
@@ -311,12 +371,7 @@ RSC_HD inline bool step_1v1_tick_hot(Arena1v1 &a,
                   nullptr);
     car::integrate_free(a.cars[k], sh.cfg, f, dt);
   }
-  if (!ball::is_asleep(a.ball)) {
-    ball::apply_drag(a.ball);
-    a.ball.vel.z += ball::kGravityZ * kUuToBt * ball::kDt;
-    a.ball.pos = a.ball.pos + a.ball.vel * ball::kDt;
-    ball::finish_tick(a.ball);
-  }
+  hot_ball_step(a.ball);
   pads::CarRef refs[2] = {{&a.cars[0], 1u, false}, {&a.cars[1], 2u, false}};
   pads::check_car(*sh.layout, a.pads, locks, 0, refs[0], sh.cfg);
   pads::check_car(*sh.layout, a.pads, locks, 1, refs[1], sh.cfg);

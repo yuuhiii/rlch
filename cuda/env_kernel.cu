@@ -1,5 +1,3 @@
-#include <cub/cub.cuh>
-
 #include "env_kernel.h"
 #include "rsc/env_step.h"
 
@@ -8,6 +6,31 @@ namespace rsc::env {
 namespace {
 
 constexpr int32_t kBlockSize = 64;
+constexpr int32_t kFusedMaxCount = 4096;
+
+__device__ inline void compact_push(bool need, int32_t idx,
+                                    int32_t *active_count, int32_t *active) {
+  const unsigned mask = __activemask();
+  const unsigned cold_mask = __ballot_sync(mask, need);
+  if (cold_mask == 0u)
+    return;
+  const int32_t leader = __ffs(static_cast<int32_t>(cold_mask)) - 1;
+  const int32_t total = __popc(cold_mask);
+  int32_t base = 0;
+  if (static_cast<int32_t>(threadIdx.x & 31) == leader) {
+    base = atomicAdd(active_count, total);
+  }
+  base = __shfl_sync(mask, base, leader);
+  if (need) {
+    const unsigned lane = static_cast<unsigned>(threadIdx.x & 31);
+    const unsigned prefix = cold_mask & ((1u << lane) - 1u);
+    active[base + __popc(prefix)] = idx;
+  }
+}
+
+__device__ inline uint8_t encode_remaining(int32_t left) {
+  return left > 255 ? 0 : static_cast<uint8_t>(left);
+}
 
 __device__ inline void accumulate_stats(const Arena1v1 &a,
                                         unsigned long long *stats) {
@@ -43,21 +66,72 @@ __device__ inline void accumulate_stats(const Arena1v1 &a,
               static_cast<unsigned long long>(a.pickup[1]));
 }
 
-__global__ void step_kernel(Arena *arenas, const float *controls,
-                            const __grid_constant__ Shared shared,
-                            int32_t count, int32_t ticks) {
+__global__ void __launch_bounds__(kBlockSize, 8)
+    step_1v0_fused_kernel(ArenaSoa state, const float *controls,
+                          const __grid_constant__ Shared shared, int32_t count,
+                          int32_t ticks) {
   const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count)
     return;
+  ArenaRaw raw;
+  Arena &a = raw_arena(raw);
+  load_arena(state, i, a);
   const car::Controls c = decode_controls(controls + i * kControlWidth);
-  step_arena(arenas[i], c, shared, ticks);
+  const int32_t done = step_1v0_hot_progress(a, c, shared, ticks);
+  if (done < ticks)
+    step_arena(a, c, shared, ticks - done);
+  store_arena(state, i, a);
 }
 
-__global__ void export_kernel(const Arena *arenas, float *out, int32_t count) {
+__global__ void __launch_bounds__(kBlockSize, 10)
+    step_1v0_hot_kernel(ArenaSoa state, const float *controls,
+                        const __grid_constant__ Shared shared,
+                        int32_t *active_count, int32_t *active,
+                        uint8_t *remaining, int32_t count, int32_t ticks) {
   const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count)
     return;
-  export_state(arenas[i], out + i * kExportWidth);
+  ArenaRaw raw;
+  Arena &a = raw_arena(raw);
+  load_arena(state, i, a);
+  const car::Controls c = decode_controls(controls + i * kControlWidth);
+  const int32_t done = step_1v0_hot_progress(a, c, shared, ticks);
+  const bool need_cold = (done < ticks);
+  if (done == ticks || done > 0)
+    store_arena(state, i, a);
+  if (need_cold)
+    remaining[i] = encode_remaining(ticks - done);
+  compact_push(need_cold, i, active_count, active);
+}
+
+__global__ void __launch_bounds__(kBlockSize, 8)
+    step_1v0_cold_kernel(ArenaSoa state, const float *controls,
+                         const __grid_constant__ Shared shared,
+                         const int32_t *active_count, const int32_t *active,
+                         const uint8_t *remaining, int32_t ticks) {
+  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= *active_count)
+    return;
+  const int32_t idx = active[i];
+  ArenaRaw raw;
+  Arena &a = raw_arena(raw);
+  load_arena(state, idx, a);
+  const car::Controls c = decode_controls(controls + idx * kControlWidth);
+  const uint8_t saved = remaining[idx];
+  const int32_t rem = saved == 0 ? ticks : static_cast<int32_t>(saved);
+  step_arena(a, c, shared, rem);
+  store_arena(state, idx, a);
+}
+
+__global__ void export_1v0_kernel(const ArenaSoa state, float *out,
+                                  int32_t count) {
+  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  ArenaRaw raw;
+  Arena &a = raw_arena(raw);
+  load_arena(state, i, a);
+  export_state(a, out + i * kExportWidth);
 }
 
 __global__ void reset_1v1_kernel(Arena1v1Soa state, const uint8_t *mask,
@@ -128,11 +202,11 @@ __global__ void set_state_1v1_kernel(Arena1v1Soa state, const float *ball_in,
   store_arena1v1(state, i, a);
 }
 
-__global__ void __launch_bounds__(kBlockSize, 10)
-    step_1v1_hot_kernel(Arena1v1Soa state, const float *controls,
-                        const __grid_constant__ Shared shared,
-                        unsigned long long *stats, int32_t *flags,
-                        uint8_t *remaining, int32_t count, int32_t ticks) {
+__global__ void __launch_bounds__(kBlockSize, 8)
+    step_1v1_fused_kernel(Arena1v1Soa state, const float *controls,
+                          const __grid_constant__ Shared shared,
+                          unsigned long long *stats, int32_t count,
+                          int32_t ticks) {
   const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count)
     return;
@@ -143,38 +217,48 @@ __global__ void __launch_bounds__(kBlockSize, 10)
   const car::Controls ctrls[2] = {decode_controls(base),
                                   decode_controls(base + kControlWidth)};
   const int32_t done = step_1v1_hot_progress(a, ctrls, shared, ticks);
-  if (done == ticks) {
-    store_arena1v1(state, i, a);
-    flags[i] = 0;
-    accumulate_stats(a, stats);
-  } else {
-    store_arena1v1(state, i, a);
-    flags[i] = 1;
-    const int32_t left = ticks - done;
-    remaining[i] = left > 255 ? 0 : static_cast<uint8_t>(left);
-  }
+  if (done < ticks)
+    step_1v1_ticks(a, ctrls, shared, ticks - done);
+  store_arena1v1(state, i, a);
+  accumulate_stats(a, stats);
 }
 
-__global__ void scatter_active_kernel(const int32_t *flags,
-                                      const int32_t *offsets, int32_t *active,
-                                      int32_t count) {
+__global__ void __launch_bounds__(kBlockSize, 10)
+    step_1v1_hot_kernel(Arena1v1Soa state, const float *controls,
+                        const __grid_constant__ Shared shared,
+                        unsigned long long *stats, int32_t *active_count,
+                        int32_t *active, uint8_t *remaining, int32_t count,
+                        int32_t ticks) {
   const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count)
     return;
-  if (flags[i] != 0)
-    active[offsets[i] - 1] = i;
+  Arena1v1Raw raw;
+  Arena1v1 &a = raw_arena(raw);
+  load_arena1v1(state, i, a);
+  const float *base = controls + i * (2 * kControlWidth);
+  const car::Controls ctrls[2] = {decode_controls(base),
+                                  decode_controls(base + kControlWidth)};
+  const int32_t done = step_1v1_hot_progress(a, ctrls, shared, ticks);
+  const bool need_cold = (done < ticks);
+  if (done == ticks) {
+    store_arena1v1(state, i, a);
+    accumulate_stats(a, stats);
+  } else {
+    if (done > 0)
+      store_arena1v1(state, i, a);
+    remaining[i] = encode_remaining(ticks - done);
+  }
+  compact_push(need_cold, i, active_count, active);
 }
 
 __global__ void __launch_bounds__(kBlockSize, 8)
     step_1v1_cold_kernel(Arena1v1Soa state, const float *controls,
                          const __grid_constant__ Shared shared,
-                         unsigned long long *stats, const int32_t *active,
-                         const int32_t *offsets, const uint8_t *remaining,
-                         int32_t count, int32_t ticks) {
+                         unsigned long long *stats, const int32_t *active_count,
+                         const int32_t *active, const uint8_t *remaining,
+                         int32_t ticks) {
   const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count)
-    return;
-  if (i >= offsets[count - 1])
+  if (i >= *active_count)
     return;
   const int32_t idx = active[i];
   Arena1v1Raw raw;
@@ -185,6 +269,8 @@ __global__ void __launch_bounds__(kBlockSize, 8)
                                   decode_controls(base + kControlWidth)};
   const uint8_t saved = remaining[idx];
   const int32_t rem = saved == 0 ? ticks : static_cast<int32_t>(saved);
+  if (rem == ticks)
+    clear_1v1_events(a);
   step_1v1_ticks(a, ctrls, shared, rem);
   store_arena1v1(state, idx, a);
   accumulate_stats(a, stats);
@@ -212,28 +298,40 @@ int32_t blocks_for(int32_t count) {
 
 } // namespace
 
-cudaError_t launch_step(Arena *arenas, const float *controls,
-                        const Shared &shared, int32_t count, int32_t ticks,
-                        cudaStream_t stream) {
-  step_kernel<<<blocks_for(count), kBlockSize, 0, stream>>>(
-      arenas, controls, shared, count, ticks);
-  return cudaGetLastError();
-}
-
-cudaError_t launch_export(const Arena *arenas, float *out, int32_t count,
-                          cudaStream_t stream) {
-  export_kernel<<<blocks_for(count), kBlockSize, 0, stream>>>(arenas, out,
-                                                              count);
-  return cudaGetLastError();
-}
-
-size_t scan_workspace_bytes(int32_t count) {
+cudaError_t launch_step_1v0(ArenaSoa state, const float *controls,
+                            const Shared &shared, const StepScratch &scratch,
+                            int32_t count, int32_t ticks, cudaStream_t stream) {
   if (count <= 0)
-    return 0;
-  size_t bytes = 0;
-  int32_t *dummy = nullptr;
-  cub::DeviceScan::InclusiveSum(nullptr, bytes, dummy, dummy, count);
-  return bytes;
+    return cudaSuccess;
+  const int32_t blocks = blocks_for(count);
+  if (count <= kFusedMaxCount) {
+    step_1v0_fused_kernel<<<blocks, kBlockSize, 0, stream>>>(
+        state, controls, shared, count, ticks);
+    return cudaGetLastError();
+  }
+  cudaError_t err =
+      cudaMemsetAsync(scratch.active_count, 0, sizeof(int32_t), stream);
+  if (err != cudaSuccess)
+    return err;
+  step_1v0_hot_kernel<<<blocks, kBlockSize, 0, stream>>>(
+      state, controls, shared, scratch.active_count, scratch.active,
+      scratch.remaining, count, ticks);
+  err = cudaGetLastError();
+  if (err != cudaSuccess)
+    return err;
+  step_1v0_cold_kernel<<<blocks, kBlockSize, 0, stream>>>(
+      state, controls, shared, scratch.active_count, scratch.active,
+      scratch.remaining, ticks);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_export_1v0(const ArenaSoa state, float *out, int32_t count,
+                              cudaStream_t stream) {
+  if (count <= 0)
+    return cudaSuccess;
+  export_1v0_kernel<<<blocks_for(count), kBlockSize, 0, stream>>>(state, out,
+                                                                  count);
+  return cudaGetLastError();
 }
 
 cudaError_t launch_reset_1v1(Arena1v1Soa state, const uint8_t *mask,
@@ -259,31 +357,29 @@ cudaError_t launch_set_state_1v1(Arena1v1Soa state, const float *ball_in,
 
 cudaError_t launch_step_1v1(Arena1v1Soa state, const float *controls,
                             const Shared &shared, unsigned long long *stats,
-                            const Step1v1Scratch &scratch, int32_t count,
+                            const StepScratch &scratch, int32_t count,
                             int32_t ticks, cudaStream_t stream) {
   if (count <= 0)
     return cudaSuccess;
   const int32_t blocks = blocks_for(count);
+  if (count <= kFusedMaxCount) {
+    step_1v1_fused_kernel<<<blocks, kBlockSize, 0, stream>>>(
+        state, controls, shared, stats, count, ticks);
+    return cudaGetLastError();
+  }
+  cudaError_t err =
+      cudaMemsetAsync(scratch.active_count, 0, sizeof(int32_t), stream);
+  if (err != cudaSuccess)
+    return err;
   step_1v1_hot_kernel<<<blocks, kBlockSize, 0, stream>>>(
-      state, controls, shared, stats, scratch.flags, scratch.remaining, count,
-      ticks);
-  cudaError_t err = cudaGetLastError();
-  if (err != cudaSuccess)
-    return err;
-  size_t temp_bytes = scratch.scan_temp_bytes;
-  err = cub::DeviceScan::InclusiveSum(scratch.scan_temp, temp_bytes,
-                                      scratch.flags, scratch.offsets, count,
-                                      stream);
-  if (err != cudaSuccess)
-    return err;
-  scatter_active_kernel<<<blocks, kBlockSize, 0, stream>>>(
-      scratch.flags, scratch.offsets, scratch.active, count);
+      state, controls, shared, stats, scratch.active_count, scratch.active,
+      scratch.remaining, count, ticks);
   err = cudaGetLastError();
   if (err != cudaSuccess)
     return err;
   step_1v1_cold_kernel<<<blocks, kBlockSize, 0, stream>>>(
-      state, controls, shared, stats, scratch.active, scratch.offsets,
-      scratch.remaining, count, ticks);
+      state, controls, shared, stats, scratch.active_count, scratch.active,
+      scratch.remaining, ticks);
   return cudaGetLastError();
 }
 

@@ -47,15 +47,21 @@ struct Arena1v1 {
   int32_t pickup[2] = {0, 0};
 };
 
-constexpr int32_t kArena1v1Words =
-    static_cast<int32_t>(sizeof(Arena1v1) / sizeof(uint32_t));
+template <class T>
+constexpr int32_t kStructWords =
+    static_cast<int32_t>(sizeof(T) / sizeof(uint32_t));
+
+constexpr int32_t kArena1v1Words = kStructWords<Arena1v1>;
 static_assert(sizeof(Arena1v1) == static_cast<size_t>(kArena1v1Words) * 4);
 static_assert(alignof(Arena1v1) >= alignof(uint32_t));
 
-struct Arena1v1Soa {
+struct SoaBuffer {
   uint32_t *words = nullptr;
   int32_t capacity = 0;
 };
+
+using Arena1v1Soa = SoaBuffer;
+using ArenaSoa = SoaBuffer;
 
 struct alignas(Arena1v1) Arena1v1Raw {
   uint32_t words[kArena1v1Words];
@@ -65,26 +71,36 @@ RSC_HD inline Arena1v1 &raw_arena(Arena1v1Raw &raw) {
   return *reinterpret_cast<Arena1v1 *>(raw.words);
 }
 
-RSC_HD inline void load_arena1v1(const Arena1v1Soa &soa, int32_t i,
-                                 Arena1v1 &out) {
+template <class T>
+RSC_HD inline void load_soa(const SoaBuffer &soa, int32_t i, T &out) {
   uint32_t *dst = reinterpret_cast<uint32_t *>(&out);
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
-  for (int32_t w = 0; w < kArena1v1Words; ++w) {
+  for (int32_t w = 0; w < kStructWords<T>; ++w) {
     dst[w] = soa.words[w * soa.capacity + i];
   }
 }
 
-RSC_HD inline void store_arena1v1(const Arena1v1Soa &soa, int32_t i,
-                                  const Arena1v1 &a) {
+template <class T>
+RSC_HD inline void store_soa(const SoaBuffer &soa, int32_t i, const T &a) {
   const uint32_t *src = reinterpret_cast<const uint32_t *>(&a);
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
-  for (int32_t w = 0; w < kArena1v1Words; ++w) {
+  for (int32_t w = 0; w < kStructWords<T>; ++w) {
     soa.words[w * soa.capacity + i] = src[w];
   }
+}
+
+RSC_HD inline void load_arena1v1(const Arena1v1Soa &soa, int32_t i,
+                                 Arena1v1 &out) {
+  load_soa(soa, i, out);
+}
+
+RSC_HD inline void store_arena1v1(const Arena1v1Soa &soa, int32_t i,
+                                  const Arena1v1 &a) {
+  store_soa(soa, i, a);
 }
 
 struct Arena {
@@ -93,6 +109,26 @@ struct Arena {
   pads::PadState pads;
   uint32_t tick = 2;
 };
+
+constexpr int32_t kArenaWords = kStructWords<Arena>;
+static_assert(sizeof(Arena) == static_cast<size_t>(kArenaWords) * 4);
+static_assert(alignof(Arena) >= alignof(uint32_t));
+
+struct alignas(Arena) ArenaRaw {
+  uint32_t words[kArenaWords];
+};
+
+RSC_HD inline Arena &raw_arena(ArenaRaw &raw) {
+  return *reinterpret_cast<Arena *>(raw.words);
+}
+
+RSC_HD inline void load_arena(const ArenaSoa &soa, int32_t i, Arena &out) {
+  load_soa(soa, i, out);
+}
+
+RSC_HD inline void store_arena(const ArenaSoa &soa, int32_t i, const Arena &a) {
+  store_soa(soa, i, a);
+}
 
 struct Shared {
   ArenaView arena;

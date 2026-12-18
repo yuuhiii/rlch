@@ -2,7 +2,6 @@
 
 #include <cuda_runtime.h>
 
-#include <cstddef>
 #include <cstdint>
 
 #include "rsc/env_types.h"
@@ -21,23 +20,18 @@ constexpr int32_t kStatPickupsBlue = 8;
 constexpr int32_t kStatPickupsOrange = 9;
 constexpr int32_t kNumDeviceStats = 10;
 
-struct Step1v1Scratch {
-  int32_t *flags = nullptr;
-  int32_t *offsets = nullptr;
+struct StepScratch {
   int32_t *active = nullptr;
   uint8_t *remaining = nullptr;
-  void *scan_temp = nullptr;
-  size_t scan_temp_bytes = 0;
+  int32_t *active_count = nullptr;
 };
 
-cudaError_t launch_step(Arena *arenas, const float *controls,
-                        const Shared &shared, int32_t count, int32_t ticks,
-                        cudaStream_t stream);
+cudaError_t launch_step_1v0(ArenaSoa state, const float *controls,
+                            const Shared &shared, const StepScratch &scratch,
+                            int32_t count, int32_t ticks, cudaStream_t stream);
 
-cudaError_t launch_export(const Arena *arenas, float *out, int32_t count,
-                          cudaStream_t stream);
-
-size_t scan_workspace_bytes(int32_t count);
+cudaError_t launch_export_1v0(const ArenaSoa state, float *out, int32_t count,
+                              cudaStream_t stream);
 
 cudaError_t launch_reset_1v1(Arena1v1Soa state, const uint8_t *mask,
                              uint32_t seed, int32_t count, cudaStream_t stream);
@@ -49,7 +43,7 @@ cudaError_t launch_set_state_1v1(Arena1v1Soa state, const float *ball_in,
 
 cudaError_t launch_step_1v1(Arena1v1Soa state, const float *controls,
                             const Shared &shared, unsigned long long *stats,
-                            const Step1v1Scratch &scratch, int32_t count,
+                            const StepScratch &scratch, int32_t count,
                             int32_t ticks, cudaStream_t stream);
 
 cudaError_t launch_export_1v1(const Arena1v1Soa state, float *ball_out,
