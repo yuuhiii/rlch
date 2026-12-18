@@ -47,6 +47,10 @@ add_test(NAME car_ground COMMAND test_car ${RSC_MESH_DIR} ${RSC_CAR_GROUND_ORACL
 add_executable(test_hit tests/test_hit.cpp)
 target_link_libraries(test_hit PRIVATE rsc_core)
 add_test(NAME car_ball_hit COMMAND test_hit ${RSC_MESH_DIR} ${RSC_HIT_ORACLE})
+add_executable(test_sat_clip tests/test_sat_clip.cpp)
+target_link_libraries(test_sat_clip PRIVATE rsc_core)
+add_test(NAME sat_clip COMMAND test_sat_clip)
+
 add_executable(test_bullet_order tests/test_bullet_order.cpp)
 target_link_libraries(test_bullet_order PRIVATE rsc_core)
 add_executable(trace_ball_oracle tests/test_ball_oracle.cpp)
