@@ -205,12 +205,14 @@ RSC_HD inline Controls clamp_controls(Controls c) {
 }
 
 RSC_HD inline void pre_tick(State& s, Controls in, const Config& cfg,
-                            const ArenaView& arena, float dt, Forces& f) {
+                            const ArenaView& arena, float dt, Forces& f,
+                            const Vec3* ball_pos = nullptr,
+                            const State* other = nullptr) {
   const Controls c = clamp_controls(in);
   const Vec3 inertia = local_inertia(cfg);
   const bool pressed = c.jump && !s.last_jump;
   WheelFrames fs;
-  vehicle_first(s, cfg, arena, fs);
+  vehicle_first(s, cfg, arena, fs, ball_pos, other);
   const int contacts = count_contacts(fs);
   s.is_on_ground = contacts >= 3;
   const float fwd_uu = dot(s.vel, forward(s)) * kBtToUu;
@@ -231,11 +233,15 @@ RSC_HD inline void pre_tick(State& s, Controls in, const Config& cfg,
   update_suspension(s, cfg, fs, dt);
   apply_friction_impulses(s, cfg, fs, dt);
   update_boost(s, c, dt, f);
+  if (s.car_contact_cooldown > 0.f) {
+    s.car_contact_cooldown =
+        s.car_contact_cooldown > dt ? s.car_contact_cooldown - dt : 0.f;
+  }
   s.last_jump = c.jump;
 }
 
 RSC_HD inline void integrate_free(State& s, const Config& cfg, Forces& f,
-                                  float dt) {
+                                  float dt, Vec3 velocity_cache = Vec3{}) {
   f.force += Vec3{0.f, 0.f, kGravityZ} * kUuToBt * kMass;
   s.vel += f.force * (kInvMass * dt);
   s.ang_vel +=
@@ -243,6 +249,7 @@ RSC_HD inline void integrate_free(State& s, const Config& cfg, Forces& f,
   const float ang = length(s.ang_vel);
   if (ang * dt > kHalfPi) s.ang_vel = s.ang_vel * ((kHalfPi / dt) / ang);
   integrate_transform(s, dt);
+  if (!is_zero(velocity_cache)) s.vel += velocity_cache;
   finish_tick(s);
 }
 

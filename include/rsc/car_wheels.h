@@ -57,7 +57,8 @@ RSC_HD inline void wheel_frame(const State& s, const WheelSpec& spec,
 
 RSC_HD inline void raycast_wheel(const State& s, const Config& cfg, int i,
                                  const ArenaView& arena, Wheel& w,
-                                 WheelFrame& fr) {
+                                 WheelFrame& fr, const Vec3* ball_pos = nullptr,
+                                 const State* other = nullptr) {
   const WheelSpec& spec = cfg.wheels.w[i];
   const Vec3 dir = -up(s);
   const float travel = kMaxSuspensionTravel;
@@ -65,7 +66,8 @@ RSC_HD inline void raycast_wheel(const State& s, const Config& cfg, int i,
       spec.rest_length + travel + spec.radius - kSuspensionSubtraction;
   const Vec3 target = fr.hard_point + dir * length;
   RayHit hit;
-  fr.contact = ray_arena(arena, fr.hard_point, target, hit);
+  fr.contact =
+      ray_arena(arena, fr.hard_point, target, hit, ball_pos, other, &cfg);
   fr.contact_point = fr.contact ? hit.point : target;
   if (!fr.contact) {
     fr.suspension_length = spec.rest_length + travel;
@@ -171,13 +173,15 @@ RSC_HD inline void apply_friction_impulses(State& s, const Config& cfg,
 }
 
 RSC_HD inline void vehicle_first(State& s, const Config& cfg,
-                                 const ArenaView& arena, WheelFrames& fs) {
+                                 const ArenaView& arena, WheelFrames& fs,
+                                 const Vec3* ball_pos = nullptr,
+                                 const State* other = nullptr) {
   const Vec3 inertia = local_inertia(cfg);
   for (int i = 0; i < 4; ++i) {
     wheel_frame(s, cfg.wheels.w[i], s.wheels[i], fs.f[i]);
   }
   for (int i = 0; i < 4; ++i) {
-    raycast_wheel(s, cfg, i, arena, s.wheels[i], fs.f[i]);
+    raycast_wheel(s, cfg, i, arena, s.wheels[i], fs.f[i], ball_pos, other);
   }
   for (int i = 0; i < 4; ++i) {
     calc_friction_impulse(s, inertia, s.wheels[i], fs.f[i]);
