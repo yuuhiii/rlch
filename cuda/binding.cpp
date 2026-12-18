@@ -174,6 +174,7 @@ class Stepper1v1 {
     flags_ = torch::empty({count}, i32);
     offsets_ = torch::empty({count}, i32);
     active_ = torch::empty({count}, i32);
+    remaining_ = torch::empty({count}, u8);
     scan_bytes_ = rsc::env::scan_workspace_bytes(static_cast<int32_t>(count));
     scan_temp_ = torch::empty(
         {static_cast<int64_t>(scan_bytes_ > 0 ? scan_bytes_ : 1)}, u8);
@@ -187,7 +188,7 @@ class Stepper1v1 {
     reset(py::none(), py::none());
   }
 
-  ~Stepper1v1() { release_graph(); }
+  ~Stepper1v1() { release_graphs(); }
 
   Stepper1v1(const Stepper1v1&) = delete;
   Stepper1v1& operator=(const Stepper1v1&) = delete;
@@ -272,20 +273,33 @@ class Stepper1v1 {
     TORCH_CHECK(controls.is_cuda() && controls.is_contiguous() &&
                     controls.scalar_type() == torch::kFloat32 && ok_shape,
                 "controls must be cuda float32 [N,2,8] or [2N,8]");
-    controls_.copy_(controls.view({count_, 2, rsc::env::kControlWidth}));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     cudaError_t err = cudaSuccess;
-    if (ticks == 8 && !graph_disabled_) {
-      if (!graph_ready_) {
-        if (!try_capture_graph()) graph_disabled_ = true;
+    const size_t copy_bytes = static_cast<size_t>(count_) * 2 *
+                              static_cast<size_t>(rsc::env::kControlWidth) *
+                              sizeof(float);
+    if (copy_bytes > 0) {
+      err = cudaMemcpyAsync(controls_.data_ptr<float>(),
+                            controls.data_ptr<float>(), copy_bytes,
+                            cudaMemcpyDeviceToDevice, stream);
+    }
+    cudaGraphExec_t exec = nullptr;
+    const int32_t tick_arg = static_cast<int32_t>(ticks);
+    if (err == cudaSuccess && !graph_disabled_ && ticks >= 0 &&
+        ticks <= INT32_MAX) {
+      exec = find_graph(tick_arg);
+      if (exec == nullptr) {
+        GraphEntry entry;
+        if (try_capture_graph(tick_arg, entry)) {
+          graphs_.push_back(entry);
+          exec = entry.exec;
+        } else {
+          graph_disabled_ = true;
+        }
       }
-      if (graph_ready_) {
-        err = cudaGraphLaunch(graph_exec_, stream);
-      } else {
-        err = launch(static_cast<int32_t>(ticks));
-      }
-    } else {
-      err = launch(static_cast<int32_t>(ticks));
+    }
+    if (err == cudaSuccess) {
+      err = exec != nullptr ? cudaGraphLaunch(exec, stream) : launch(tick_arg);
     }
     if (err != cudaSuccess) cudaGetLastError();
     TORCH_CHECK(err == cudaSuccess,
@@ -348,6 +362,7 @@ class Stepper1v1 {
     s.flags = flags_.data_ptr<int32_t>();
     s.offsets = offsets_.data_ptr<int32_t>();
     s.active = active_.data_ptr<int32_t>();
+    s.remaining = remaining_.data_ptr<uint8_t>();
     s.scan_temp = scan_temp_.data_ptr<uint8_t>();
     s.scan_temp_bytes = scan_bytes_;
     return s;
@@ -360,7 +375,20 @@ class Stepper1v1 {
                                      at::cuda::getCurrentCUDAStream());
   }
 
-  bool try_capture_graph() {
+  struct GraphEntry {
+    int32_t ticks = 0;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+  };
+
+  cudaGraphExec_t find_graph(int32_t ticks) const {
+    for (const GraphEntry& entry : graphs_) {
+      if (entry.ticks == ticks) return entry.exec;
+    }
+    return nullptr;
+  }
+
+  bool try_capture_graph(int32_t ticks, GraphEntry& out) {
     cudaStream_t cap_stream = nullptr;
     if (cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking) !=
         cudaSuccess) {
@@ -375,7 +403,7 @@ class Stepper1v1 {
     }
     cudaError_t err = rsc::env::launch_step_1v1(
         state_view(), controls_.data_ptr<float>(), geom_.shared, stats_ptr(),
-        scratch_view(), static_cast<int32_t>(count_), 8, cap_stream);
+        scratch_view(), static_cast<int32_t>(count_), ticks, cap_stream);
     cudaGraph_t graph = nullptr;
     const cudaError_t end_err = cudaStreamEndCapture(cap_stream, &graph);
     cudaStreamDestroy(cap_stream);
@@ -392,22 +420,24 @@ class Stepper1v1 {
       cudaGetLastError();
       return false;
     }
-    graph_ = graph;
-    graph_exec_ = exec;
-    graph_ready_ = true;
+    out.ticks = ticks;
+    out.graph = graph;
+    out.exec = exec;
     return true;
   }
 
-  void release_graph() {
-    if (graph_exec_ != nullptr) {
-      cudaGraphExecDestroy(graph_exec_);
-      graph_exec_ = nullptr;
+  void release_graphs() {
+    for (GraphEntry& entry : graphs_) {
+      if (entry.exec != nullptr) {
+        cudaGraphExecDestroy(entry.exec);
+        entry.exec = nullptr;
+      }
+      if (entry.graph != nullptr) {
+        cudaGraphDestroy(entry.graph);
+        entry.graph = nullptr;
+      }
     }
-    if (graph_ != nullptr) {
-      cudaGraphDestroy(graph_);
-      graph_ = nullptr;
-    }
-    graph_ready_ = false;
+    graphs_.clear();
   }
 
   int64_t count_;
@@ -417,11 +447,10 @@ class Stepper1v1 {
   size_t scan_bytes_ = 0;
   torch::Device device_;
   GeometryBuffers geom_;
-  torch::Tensor state_, flags_, offsets_, active_, scan_temp_, controls_;
+  torch::Tensor state_, flags_, offsets_, active_, remaining_, scan_temp_;
+  torch::Tensor controls_;
   torch::Tensor ball_, cars_, car_flags_, pads_, events_, stats_;
-  cudaGraph_t graph_ = nullptr;
-  cudaGraphExec_t graph_exec_ = nullptr;
-  bool graph_ready_ = false;
+  std::vector<GraphEntry> graphs_;
   bool graph_disabled_ = false;
 };
 

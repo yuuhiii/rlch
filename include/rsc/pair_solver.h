@@ -34,6 +34,21 @@ RSC_HD inline Tensor diagonal(float v) {
   return {{v, 0.f, 0.f}, {0.f, v, 0.f}, {0.f, 0.f, v}};
 }
 
+struct RawVec3 {
+  float x;
+  float y;
+  float z;
+
+  RSC_HD operator Vec3() const { return {x, y, z}; }
+
+  RSC_HD RawVec3& operator=(Vec3 v) {
+    x = v.x;
+    y = v.y;
+    z = v.z;
+    return *this;
+  }
+};
+
 struct Body {
   Vec3 lin;
   Vec3 ang;
@@ -52,9 +67,9 @@ struct Row {
   int8_t b;
   int8_t pair_slot;
   uint8_t flags;
-  Vec3 n1;
-  Vec3 t1;
-  Vec3 c1;
+  RawVec3 n1;
+  RawVec3 t1;
+  RawVec3 c1;
   float jac;
   float rhs;
   float rhs_pen;
@@ -67,9 +82,9 @@ struct FrictionRow {
   int8_t a;
   int8_t b;
   int16_t contact;
-  Vec3 n1;
-  Vec3 t1;
-  Vec3 c1;
+  RawVec3 n1;
+  RawVec3 t1;
+  RawVec3 c1;
   float jac;
   float rhs;
   float applied;
@@ -93,10 +108,10 @@ struct PairStore {};
 
 template <int32_t Cap>
 struct PairStore<true, Cap> {
-  Vec3 contact_t2[Cap];
-  Vec3 contact_c2[Cap];
-  Vec3 friction_t2[Cap];
-  Vec3 friction_c2[Cap];
+  RawVec3 contact_t2[Cap];
+  RawVec3 contact_c2[Cap];
+  RawVec3 friction_t2[Cap];
+  RawVec3 friction_c2[Cap];
 };
 
 constexpr int32_t pair_capacity(int32_t max_bodies) {
@@ -165,7 +180,7 @@ RSC_HD inline RowWork make_contact(const Sys& s, int32_t a, int32_t b, Vec3 n,
                                    float combined_friction, float restitution,
                                    bool special) {
   const float inv_dt = 1.f / ball::kDt;
-  RowWork work{};
+  RowWork work;
   Row& r = work.row;
   r.a = static_cast<int8_t>(a);
   r.b = static_cast<int8_t>(b);
@@ -204,6 +219,8 @@ RSC_HD inline RowWork make_contact(const Sys& s, int32_t a, int32_t b, Vec3 n,
   const float positional_error = dist > 0.f ? 0.f : -dist * kErp2 * inv_dt;
   r.rhs = velocity_error * r.jac;
   r.rhs_pen = positional_error * r.jac;
+  r.applied = 0.f;
+  r.applied_push = 0.f;
   return work;
 }
 
@@ -228,7 +245,7 @@ template <class Sys>
 RSC_HD inline FrictionWork make_friction(const Sys& s, const Row& contact,
                                          int32_t contact_index, Vec3 dir,
                                          Vec3 rel1, Vec3 rel2) {
-  FrictionWork work{};
+  FrictionWork work;
   FrictionRow& f = work.row;
   f.a = contact.a;
   f.b = contact.b;
@@ -248,6 +265,7 @@ RSC_HD inline FrictionWork make_friction(const Sys& s, const Row& contact,
     }
   }
   f.rhs = (0.f - (vel1_dot_n + vel2_dot_n)) * f.jac;
+  f.applied = 0.f;
   return work;
 }
 

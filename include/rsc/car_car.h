@@ -60,40 +60,57 @@ RSC_HD inline Box make_box(const car::State& s, const car::Config& cfg) {
           d.core + Vec3{d.margin, d.margin, d.margin}};
 }
 
-RSC_HD inline void test_cross_axis(Vec3 axis, const Box& a, const Box& b,
-                                   int32_t index, Sat& res) {
-  const float len2 = length2(axis);
-  if (len2 < 1e-12f) return;
-  axis = axis * (1.f / std::sqrt(len2));
-  const Vec3 la = car::apply_transposed(a.basis, axis);
-  const Vec3 lb = car::apply_transposed(b.basis, axis);
-  const float ra = a.half.x * std::fabs(la.x) + a.half.y * std::fabs(la.y) +
-                   a.half.z * std::fabs(la.z);
-  const float rb = b.half.x * std::fabs(lb.x) + b.half.y * std::fabs(lb.y) +
-                   b.half.z * std::fabs(lb.z);
-  const float ca = dot(a.center, axis);
-  const float cb = dot(b.center, axis);
-  const float d_ab = (ca + ra) - (cb - rb);
-  const float d_ba = (cb + rb) - (ca - ra);
-  if (d_ab < 0.f || d_ba < 0.f) {
-    res.overlap = false;
-    return;
+RSC_HD inline bool test_cross_axes(const Box& a, const Box& b, Vec3 pp,
+                                   const float r[3][3], float q[3][3],
+                                   Sat& res) {
+  constexpr float kFudge2 = 1e-5f;
+  for (int32_t i = 0; i < 3; ++i) {
+    for (int32_t j = 0; j < 3; ++j) q[i][j] += kFudge2;
   }
-  const float depth = fminf(d_ab, d_ba);
-  if (depth * 1.05f >= res.min_depth) return;
-  res.min_depth = depth;
-  res.min_axis = d_ab < d_ba ? -axis : axis;
-  res.axis_index = index;
+  const float p_arr[3] = {pp.x, pp.y, pp.z};
+  for (int32_t i = 0; i < 3; ++i) {
+    const int32_t i1 = (i + 1) % 3;
+    const int32_t i2 = (i + 2) % 3;
+    for (int32_t j = 0; j < 3; ++j) {
+      const int32_t j1 = (j + 1) % 3;
+      const int32_t j2 = (j + 2) % 3;
+      const float expr1 = p_arr[i2] * r[i1][j] - p_arr[i1] * r[i2][j];
+      const float expr2 =
+          half_at(a.half, i1) * q[i2][j] + half_at(a.half, i2) * q[i1][j] +
+          half_at(b.half, j1) * q[i][j2] + half_at(b.half, j2) * q[i][j1];
+      const float s2 = std::fabs(expr1) - expr2;
+      if (s2 > FLT_EPSILON) return false;
+      float n_loc[3] = {0.f, 0.f, 0.f};
+      n_loc[i1] = -r[i2][j];
+      n_loc[i2] = r[i1][j];
+      const float len = std::sqrt(n_loc[0] * n_loc[0] + n_loc[1] * n_loc[1] +
+                                  n_loc[2] * n_loc[2]);
+      if (len > FLT_EPSILON) {
+        const float depth = -s2 / len;
+        if (depth * 1.05f < res.min_depth) {
+          res.min_depth = depth;
+          const Vec3 axis = car::apply(
+              a.basis, Vec3{n_loc[0] / len, n_loc[1] / len, n_loc[2] / len});
+          res.min_axis = expr1 > 0.f ? -axis : axis;
+          res.axis_index = 6 + 3 * i + j;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 RSC_HD inline Sat sat_box_box(const Box& a, const Box& b) {
   Sat res;
   const Vec3 delta = b.center - a.center;
+  const Vec3 pp = car::apply_transposed(a.basis, delta);
+  float r[3][3];
   float align[3][3];
   for (int32_t i = 0; i < 3; ++i) {
     const Vec3 ai = box_axis(a.basis, i);
     for (int32_t j = 0; j < 3; ++j) {
-      align[i][j] = std::fabs(dot(ai, box_axis(b.basis, j)));
+      r[i][j] = dot(ai, box_axis(b.basis, j));
+      align[i][j] = std::fabs(r[i][j]);
     }
   }
   for (int32_t i = 0; i < 3; ++i) {
@@ -128,12 +145,8 @@ RSC_HD inline Sat sat_box_box(const Box& a, const Box& b) {
       res.axis_index = 3 + i;
     }
   }
-  for (int32_t i = 0; i < 3; ++i) {
-    for (int32_t j = 0; j < 3; ++j) {
-      test_cross_axis(cross(box_axis(a.basis, i), box_axis(b.basis, j)), a, b,
-                      6 + 3 * i + j, res);
-      if (!res.overlap) return res;
-    }
+  if (!test_cross_axes(a, b, pp, r, align, res)) {
+    res.overlap = false;
   }
   return res;
 }
@@ -193,20 +206,55 @@ RSC_HD inline void clip_edge_edge(const Sat& sat, const Box& a, const Box& b,
   out.max_pen = sat.min_depth;
 }
 
-RSC_HD inline void collide_cars(const car::State& a, const car::State& b,
-                                const car::Config& cfg, float threshold,
-                                Manifold& out) {
-  out.count = 0;
-  out.max_pen = 0.f;
-  if (a.is_demoed || b.is_demoed) return;
-  const Box ba = make_box(a, cfg);
-  const Box bb = make_box(b, cfg);
-  const Sat sat = sat_box_box(ba, bb);
-  if (!sat.overlap) return;
-  if (sat.axis_index >= 6) {
-    clip_edge_edge(sat, ba, bb, out);
-    return;
+RSC_HD inline void cull_quad_points(const float px[8], const float py[8],
+                                    int32_t n, int32_t i0, int32_t out[4]) {
+  float a = 0.f;
+  float cx = 0.f;
+  float cy = 0.f;
+  for (int32_t i = 0; i < n; ++i) {
+    const int32_t j = (i + 1) < n ? (i + 1) : 0;
+    const float q = px[i] * py[j] - px[j] * py[i];
+    a += q;
+    cx += q * (px[i] + px[j]);
+    cy += q * (py[i] + py[j]);
   }
+  if (std::fabs(a) > 1e-6f) {
+    const float inv = 1.f / (3.f * a);
+    cx *= inv;
+    cy *= inv;
+  } else {
+    cx = px[0];
+    cy = py[0];
+  }
+  float ang[8];
+  bool avail[8];
+  for (int32_t i = 0; i < n; ++i) {
+    ang[i] = std::atan2(py[i] - cy, px[i] - cx);
+    avail[i] = true;
+  }
+  avail[i0] = false;
+  out[0] = i0;
+  for (int32_t j = 1; j < 4; ++j) {
+    float target = static_cast<float>(j) * (0.5f * kPi) + ang[i0];
+    if (target > kPi) target -= 2.f * kPi;
+    float best_diff = 1e9f;
+    int32_t best = i0;
+    for (int32_t i = 0; i < n; ++i) {
+      if (!avail[i]) continue;
+      float diff = std::fabs(ang[i] - target);
+      if (diff > kPi) diff = 2.f * kPi - diff;
+      if (diff < best_diff) {
+        best_diff = diff;
+        best = i;
+      }
+    }
+    avail[best] = false;
+    out[j] = best;
+  }
+}
+
+RSC_HD inline void clip_face_face(const Sat& sat, const Box& ba, const Box& bb,
+                                  Manifold& out) {
   const bool ref_is_a = sat.axis_index < 3;
   const Box& ref = ref_is_a ? ba : bb;
   const Box& inc = ref_is_a ? bb : ba;
@@ -236,33 +284,64 @@ RSC_HD inline void collide_cars(const car::State& a, const car::State& b,
   }
 
   const Vec3 ref_center = ref.center + ref_normal * half_at(ref.half, ref_axis);
-  int32_t deepest_idx = -1;
+  const Vec3 ax_u = box_axis(ref.basis, (ref_axis + 1) % 3);
+  const Vec3 ax_v = box_axis(ref.basis, (ref_axis + 2) % 3);
+  Contact cand[8];
+  float px[8];
+  float py[8];
+  int32_t n = 0;
+  int32_t deepest_idx = 0;
   float deepest_val = -1.f;
-  for (int32_t i = 0; i < in_poly->count; ++i) {
+  for (int32_t i = 0; i < in_poly->count && n < 8; ++i) {
     const float depth = dot(ref_center - in_poly->v[i], ref_normal);
-    if (depth > deepest_val) {
-      deepest_val = depth;
-      deepest_idx = i;
-    }
-  }
-  for (int32_t i = 0; i < in_poly->count; ++i) {
-    const float depth = dot(ref_center - in_poly->v[i], ref_normal);
-    if (!(depth > 0.f)) continue;
+    if (depth < 0.f) continue;
     const Vec3 on_ref = in_poly->v[i] + ref_normal * depth;
     const Vec3 pa = ref_is_a ? on_ref : in_poly->v[i];
     const Vec3 pb = ref_is_a ? in_poly->v[i] : on_ref;
-    if (out.count < 4) {
-      out.pts[out.count++] = {pa, pb, sat.min_axis, -depth};
-    } else if (i == deepest_idx) {
-      out.pts[0] = {pa, pb, sat.min_axis, -depth};
+    cand[n] = {pa, pb, sat.min_axis, -depth};
+    const Vec3 rel = in_poly->v[i] - ref_center;
+    px[n] = dot(rel, ax_u);
+    py[n] = dot(rel, ax_v);
+    if (depth > deepest_val) {
+      deepest_val = depth;
+      deepest_idx = n;
     }
     if (depth > out.max_pen) out.max_pen = depth;
+    ++n;
   }
-  if (out.count == 0) {
+  if (n == 0) {
     out.pts[0] = {ref_center, ref_center, sat.min_axis, -sat.min_depth};
     out.count = 1;
     out.max_pen = sat.min_depth;
+    return;
   }
+  if (n <= 4) {
+    for (int32_t i = 0; i < n; ++i) out.pts[i] = cand[i];
+    out.count = n;
+    return;
+  }
+  int32_t kept[4];
+  cull_quad_points(px, py, n, deepest_idx, kept);
+  for (int32_t i = 0; i < 4; ++i) out.pts[i] = cand[kept[i]];
+  out.count = 4;
+}
+
+RSC_HD inline void collide_cars(const car::State& a, const car::State& b,
+                                const car::Config& cfg, float threshold,
+                                Manifold& out) {
+  (void)threshold;
+  out.count = 0;
+  out.max_pen = 0.f;
+  if (a.is_demoed || b.is_demoed) return;
+  const Box ba = make_box(a, cfg);
+  const Box bb = make_box(b, cfg);
+  const Sat sat = sat_box_box(ba, bb);
+  if (!sat.overlap) return;
+  if (sat.axis_index >= 6) {
+    clip_edge_edge(sat, ba, bb, out);
+    return;
+  }
+  clip_face_face(sat, ba, bb, out);
 }
 
 RSC_HD inline float bump_ground_curve(float speed_uu) {

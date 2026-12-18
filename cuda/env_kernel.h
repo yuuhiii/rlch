@@ -25,6 +25,7 @@ struct Step1v1Scratch {
   int32_t* flags = nullptr;
   int32_t* offsets = nullptr;
   int32_t* active = nullptr;
+  uint8_t* remaining = nullptr;
   void* scan_temp = nullptr;
   size_t scan_temp_bytes = 0;
 };
