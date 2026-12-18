@@ -408,25 +408,27 @@ RSC_HD inline void collide_car_mesh(const car::State& s, const ArenaView& arena,
                                     float threshold, CarContacts& list) {
   CarTriManifold manifold;
   const float max_gap = margin + threshold;
-  walk_mesh_leaves(arena.meshes[mesh_index], arena.subtrees, arena.leaves, lo,
-                   hi, [&](int32_t tri_idx) {
-                     const Tri& tri = arena.tris[tri_idx];
-                     if (is_flat_plane_tri(tri)) return;
-                     const Vec3 q[3] = {
-                         car::apply_transposed(s.basis, tri.a - box_center),
-                         car::apply_transposed(s.basis, tri.b - box_center),
-                         car::apply_transposed(s.basis, tri.c - box_center)};
-                     const SatResult sat = sat_box_triangle(core, q, max_gap);
-                     if (!sat.overlap) return;
-                     const EdgeInfo& edge = arena.edges[tri_idx];
-                     if (sat.separated) {
-                       add_separated_contact(manifold, s, box_center, core,
-                                             margin, q, tri, edge, threshold);
-                     } else {
-                       add_pen_contact(manifold, s, box_center, core, margin, q,
-                                       tri, edge, sat, threshold);
-                     }
-                   });
+  auto cb = [&](int32_t tri_idx) {
+    const Tri& tri = arena.tris[tri_idx];
+    if (is_flat_plane_tri(tri)) return;
+    const Vec3 q[3] = {car::apply_transposed(s.basis, tri.a - box_center),
+                       car::apply_transposed(s.basis, tri.b - box_center),
+                       car::apply_transposed(s.basis, tri.c - box_center)};
+    const SatResult sat = sat_box_triangle(core, q, max_gap);
+    if (!sat.overlap) return;
+    const EdgeInfo& edge = arena.edges[tri_idx];
+    if (sat.separated) {
+      add_separated_contact(manifold, s, box_center, core, margin, q, tri, edge,
+                            threshold);
+    } else {
+      add_pen_contact(manifold, s, box_center, core, margin, q, tri, edge, sat,
+                      threshold);
+    }
+  };
+  if (!for_grid_mesh_tris(arena.grid, mesh_index, lo, hi, cb)) {
+    walk_mesh_leaves(arena.meshes[mesh_index], arena.subtrees, arena.leaves, lo,
+                     hi, cb);
+  }
   for (int32_t i = 0; i < manifold.count; ++i) {
     if (list.count < kMaxCarContacts) {
       list.pts[list.count++] = manifold.pts[i];

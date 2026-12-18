@@ -13,6 +13,7 @@
 #include "rsc/boost_pads.h"
 #include "rsc/broadphase.h"
 #include "rsc/cmf.h"
+#include "rsc/grid_bp.h"
 
 namespace {
 
@@ -36,6 +37,7 @@ struct GeometryBuffers {
   rsc::env::Shared shared;
   torch::Tensor tris, edges, tri_local, leaves, subtrees, meshes;
   torch::Tensor cell_mask, static_lo, static_hi, perm, layout;
+  torch::Tensor grid_offsets, grid_tris, grid_mesh_offsets;
 
   void init(const std::string& soccar_dir, const torch::Device& device) {
     auto meshes_cpu = rsc::load_arena_meshes(soccar_dir);
@@ -43,6 +45,7 @@ struct GeometryBuffers {
                 soccar_dir);
     const rsc::ArenaGeom geom = rsc::build_arena_geom(*meshes_cpu);
     const rsc::Broadphase bp = rsc::build_broadphase(*meshes_cpu);
+    const rsc::ArenaGrid grid = rsc::build_arena_grid(geom);
     tris = upload(geom.tris, device);
     edges = upload(geom.edges, device);
     tri_local = upload(geom.tri_local, device);
@@ -56,6 +59,9 @@ struct GeometryBuffers {
     layout =
         upload(std::vector<rsc::pads::PadLayout>{rsc::pads::make_pad_layout()},
                device);
+    grid_offsets = upload(grid.cell_offsets, device);
+    grid_tris = upload(grid.cell_tris, device);
+    grid_mesh_offsets = upload(grid.mesh_tri_offsets, device);
     rsc::ArenaView& v = shared.arena;
     v.tris = device_ptr<rsc::Tri>(tris);
     v.edges = device_ptr<rsc::EdgeInfo>(edges);
@@ -65,6 +71,10 @@ struct GeometryBuffers {
     v.meshes = device_ptr<rsc::MeshQuant>(meshes);
     v.num_meshes = static_cast<int32_t>(geom.meshes.size());
     v.flat = geom.flat;
+    v.grid = grid.view();
+    v.grid.cell_offsets = device_ptr<uint32_t>(grid_offsets);
+    v.grid.cell_tris = device_ptr<uint16_t>(grid_tris);
+    v.grid.mesh_tri_offsets = device_ptr<int32_t>(grid_mesh_offsets);
     shared.bp = bp.params;
     shared.bp.cell_mask = device_ptr<uint32_t>(cell_mask);
     shared.bp.static_lo = device_ptr<rsc::Vec3>(static_lo);
@@ -159,16 +169,28 @@ class Stepper1v1 {
     const auto u8 = torch::TensorOptions().dtype(torch::kUInt8).device(device_);
     const auto i64 =
         torch::TensorOptions().dtype(torch::kInt64).device(device_);
-    arenas_ = torch::empty(
-        {count * static_cast<int64_t>(sizeof(rsc::env::Arena1v1))}, u8);
+    state_ = torch::empty(
+        {static_cast<int64_t>(rsc::env::kArena1v1Words), count}, i32);
+    flags_ = torch::empty({count}, i32);
+    offsets_ = torch::empty({count}, i32);
+    active_ = torch::empty({count}, i32);
+    scan_bytes_ = rsc::env::scan_workspace_bytes(static_cast<int32_t>(count));
+    scan_temp_ = torch::empty(
+        {static_cast<int64_t>(scan_bytes_ > 0 ? scan_bytes_ : 1)}, u8);
+    controls_ = torch::empty({count, 2, rsc::env::kControlWidth}, f32);
     ball_ = torch::zeros({count, rsc::env::kExport1v1BallWidth}, f32);
     cars_ = torch::zeros({count, 2, rsc::env::kExport1v1CarWidth}, f32);
-    flags_ = torch::zeros({count, 2}, i32);
+    car_flags_ = torch::zeros({count, 2}, i32);
     pads_ = torch::zeros({count, rsc::pads::kNumPads}, f32);
     events_ = torch::zeros({count, rsc::env::kExport1v1EventWidth}, i32);
     stats_ = torch::zeros({rsc::env::kNumDeviceStats}, i64);
     reset(py::none(), py::none());
   }
+
+  ~Stepper1v1() { release_graph(); }
+
+  Stepper1v1(const Stepper1v1&) = delete;
+  Stepper1v1& operator=(const Stepper1v1&) = delete;
 
   void reset(py::object mask_obj, py::object seed_obj) {
     const uint8_t* mask_ptr = nullptr;
@@ -183,8 +205,7 @@ class Stepper1v1 {
     const uint32_t use_seed =
         seed_obj.is_none() ? ++seed_ : seed_obj.cast<uint32_t>();
     const cudaError_t err = rsc::env::launch_reset_1v1(
-        reinterpret_cast<rsc::env::Arena1v1*>(arenas_.data_ptr()), mask_ptr,
-        use_seed, static_cast<int32_t>(count_),
+        state_view(), mask_ptr, use_seed, static_cast<int32_t>(count_),
         at::cuda::getCurrentCUDAStream());
     TORCH_CHECK(err == cudaSuccess,
                 "reset_1v1 failed: ", cudaGetErrorString(err));
@@ -235,9 +256,8 @@ class Stepper1v1 {
       mask_ptr = mask_u8.data_ptr<uint8_t>();
     }
     const cudaError_t err = rsc::env::launch_set_state_1v1(
-        reinterpret_cast<rsc::env::Arena1v1*>(arenas_.data_ptr()),
-        ball.data_ptr<float>(), cars.data_ptr<float>(), flags_ptr, pads_ptr,
-        mask_ptr, static_cast<int32_t>(count_),
+        state_view(), ball.data_ptr<float>(), cars.data_ptr<float>(), flags_ptr,
+        pads_ptr, mask_ptr, static_cast<int32_t>(count_),
         at::cuda::getCurrentCUDAStream());
     TORCH_CHECK(err == cudaSuccess,
                 "set_state failed: ", cudaGetErrorString(err));
@@ -252,12 +272,22 @@ class Stepper1v1 {
     TORCH_CHECK(controls.is_cuda() && controls.is_contiguous() &&
                     controls.scalar_type() == torch::kFloat32 && ok_shape,
                 "controls must be cuda float32 [N,2,8] or [2N,8]");
-    const cudaError_t err = rsc::env::launch_step_1v1(
-        reinterpret_cast<rsc::env::Arena1v1*>(arenas_.data_ptr()),
-        controls.data_ptr<float>(), geom_.shared,
-        reinterpret_cast<unsigned long long*>(stats_.data_ptr<int64_t>()),
-        static_cast<int32_t>(count_), static_cast<int32_t>(ticks),
-        at::cuda::getCurrentCUDAStream());
+    controls_.copy_(controls.view({count_, 2, rsc::env::kControlWidth}));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaError_t err = cudaSuccess;
+    if (ticks == 8 && !graph_disabled_) {
+      if (!graph_ready_) {
+        if (!try_capture_graph()) graph_disabled_ = true;
+      }
+      if (graph_ready_) {
+        err = cudaGraphLaunch(graph_exec_, stream);
+      } else {
+        err = launch(static_cast<int32_t>(ticks));
+      }
+    } else {
+      err = launch(static_cast<int32_t>(ticks));
+    }
+    if (err != cudaSuccess) cudaGetLastError();
     TORCH_CHECK(err == cudaSuccess,
                 "step_1v1 failed: ", cudaGetErrorString(err));
     ++steps_;
@@ -266,9 +296,8 @@ class Stepper1v1 {
 
   py::dict state(bool copy) {
     const cudaError_t err = rsc::env::launch_export_1v1(
-        reinterpret_cast<const rsc::env::Arena1v1*>(arenas_.data_ptr()),
-        ball_.data_ptr<float>(), cars_.data_ptr<float>(),
-        flags_.data_ptr<int32_t>(), pads_.data_ptr<float>(),
+        state_view(), ball_.data_ptr<float>(), cars_.data_ptr<float>(),
+        car_flags_.data_ptr<int32_t>(), pads_.data_ptr<float>(),
         events_.data_ptr<int32_t>(), static_cast<int32_t>(count_),
         at::cuda::getCurrentCUDAStream());
     TORCH_CHECK(err == cudaSuccess,
@@ -276,7 +305,7 @@ class Stepper1v1 {
     py::dict d;
     d["ball"] = copy ? ball_.clone() : ball_;
     d["cars"] = copy ? cars_.clone() : cars_;
-    d["car_flags"] = copy ? flags_.clone() : flags_;
+    d["car_flags"] = copy ? car_flags_.clone() : car_flags_;
     d["pads"] = copy ? pads_.clone() : pads_;
     d["events"] = copy ? events_.clone() : events_;
     return d;
@@ -305,13 +334,95 @@ class Stepper1v1 {
   }
 
  private:
+  rsc::env::Arena1v1Soa state_view() {
+    return {reinterpret_cast<uint32_t*>(state_.data_ptr<int32_t>()),
+            static_cast<int32_t>(count_)};
+  }
+
+  unsigned long long* stats_ptr() {
+    return reinterpret_cast<unsigned long long*>(stats_.data_ptr<int64_t>());
+  }
+
+  rsc::env::Step1v1Scratch scratch_view() {
+    rsc::env::Step1v1Scratch s;
+    s.flags = flags_.data_ptr<int32_t>();
+    s.offsets = offsets_.data_ptr<int32_t>();
+    s.active = active_.data_ptr<int32_t>();
+    s.scan_temp = scan_temp_.data_ptr<uint8_t>();
+    s.scan_temp_bytes = scan_bytes_;
+    return s;
+  }
+
+  cudaError_t launch(int32_t ticks) {
+    return rsc::env::launch_step_1v1(state_view(), controls_.data_ptr<float>(),
+                                     geom_.shared, stats_ptr(), scratch_view(),
+                                     static_cast<int32_t>(count_), ticks,
+                                     at::cuda::getCurrentCUDAStream());
+  }
+
+  bool try_capture_graph() {
+    cudaStream_t cap_stream = nullptr;
+    if (cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking) !=
+        cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    if (cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal) !=
+        cudaSuccess) {
+      cudaGetLastError();
+      cudaStreamDestroy(cap_stream);
+      return false;
+    }
+    cudaError_t err = rsc::env::launch_step_1v1(
+        state_view(), controls_.data_ptr<float>(), geom_.shared, stats_ptr(),
+        scratch_view(), static_cast<int32_t>(count_), 8, cap_stream);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t end_err = cudaStreamEndCapture(cap_stream, &graph);
+    cudaStreamDestroy(cap_stream);
+    if (err != cudaSuccess || end_err != cudaSuccess || graph == nullptr) {
+      if (graph != nullptr) cudaGraphDestroy(graph);
+      cudaGetLastError();
+      return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    err = cudaGraphInstantiate(&exec, graph, 0);
+    if (err != cudaSuccess || exec == nullptr) {
+      if (exec != nullptr) cudaGraphExecDestroy(exec);
+      cudaGraphDestroy(graph);
+      cudaGetLastError();
+      return false;
+    }
+    graph_ = graph;
+    graph_exec_ = exec;
+    graph_ready_ = true;
+    return true;
+  }
+
+  void release_graph() {
+    if (graph_exec_ != nullptr) {
+      cudaGraphExecDestroy(graph_exec_);
+      graph_exec_ = nullptr;
+    }
+    if (graph_ != nullptr) {
+      cudaGraphDestroy(graph_);
+      graph_ = nullptr;
+    }
+    graph_ready_ = false;
+  }
+
   int64_t count_;
   uint32_t seed_;
   int64_t steps_ = 0;
   int64_t physics_ticks_ = 0;
+  size_t scan_bytes_ = 0;
   torch::Device device_;
   GeometryBuffers geom_;
-  torch::Tensor arenas_, ball_, cars_, flags_, pads_, events_, stats_;
+  torch::Tensor state_, flags_, offsets_, active_, scan_temp_, controls_;
+  torch::Tensor ball_, cars_, car_flags_, pads_, events_, stats_;
+  cudaGraph_t graph_ = nullptr;
+  cudaGraphExec_t graph_exec_ = nullptr;
+  bool graph_ready_ = false;
+  bool graph_disabled_ = false;
 };
 
 }  // namespace
