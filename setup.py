@@ -4,6 +4,7 @@ import torch
 from setuptools import setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
+ROOT = os.path.dirname(os.path.abspath(__file__))
 if "MAX_JOBS" not in os.environ:
     os.environ["MAX_JOBS"] = str(os.cpu_count() or 4)
 if "TORCH_CUDA_ARCH_LIST" not in os.environ and torch.cuda.is_available():
@@ -27,7 +28,7 @@ setup(
         CUDAExtension(
             "rocketsim_cuda_ext",
             sources,
-            include_dirs=["include", "cuda"],
+            include_dirs=[os.path.join(ROOT, "include"), os.path.join(ROOT, "cuda")],
             extra_compile_args={
                 "cxx": ["-O3", "-std=c++23"],
                 "nvcc": [
