@@ -20,14 +20,18 @@ struct SatResult {
   Vec3 axis;
 };
 
-RSC_HD inline void sat_test_axis(Vec3 axis, const Vec3* q, Vec3 half,
+RSC_HD inline void sat_test_axis(Vec3 axis, const Vec3 *q, Vec3 half,
                                  Vec3 to_box, int32_t index, bool normalize,
-                                 float max_gap, SatResult& res) {
-  if (!res.overlap) return;
+                                 float max_gap, SatResult &res) {
+  if (!res.overlap)
+    return;
   const float len2 = length2(axis);
-  if (len2 < kSatMinAxisLength2) return;
-  if (normalize) axis = axis * (1.f / std::sqrt(len2));
-  if (dot(axis, to_box) < 0.f) axis = -axis;
+  if (len2 < kSatMinAxisLength2)
+    return;
+  if (normalize)
+    axis = axis * (1.f / std::sqrt(len2));
+  if (dot(axis, to_box) < 0.f)
+    axis = -axis;
   const float r = half.x * std::fabs(axis.x) + half.y * std::fabs(axis.y) +
                   half.z * std::fabs(axis.z);
   const float d0 = dot(q[0], axis);
@@ -59,18 +63,23 @@ RSC_HD inline SatResult sat_box_triangle(Vec3 half, const Vec3 q[3],
   const Vec3 center = (q[0] + q[1] + q[2]) / 3.f;
   const Vec3 to_box = -center;
   sat_test_axis(cross(e[0], e[1]), q, half, to_box, 0, true, max_gap, res);
-  if (!res.overlap) return res;
+  if (!res.overlap)
+    return res;
   const Vec3 unit[3] = {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}};
   for (int32_t i = 0; i < 3; ++i) {
     sat_test_axis(unit[i], q, half, to_box, 1 + i, false, max_gap, res);
+    if (!res.overlap)
+      return res;
   }
   for (int32_t i = 0; i < 3; ++i) {
     for (int32_t j = 0; j < 3; ++j) {
       sat_test_axis(cross(e[j], unit[i]), q, half, to_box, 4 + 3 * i + j, true,
                     max_gap, res);
+      if (!res.overlap)
+        return res;
     }
   }
   return res;
 }
 
-}  // namespace rsc
+} // namespace rsc
