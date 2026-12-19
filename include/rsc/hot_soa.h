@@ -97,7 +97,7 @@ struct HotSpan {
   bool load;
 };
 
-constexpr int32_t kHotSpanCount = 17;
+constexpr int32_t kHotSpanCount = 7;
 
 struct HotSpanTable {
   HotSpan s[kHotSpanCount];
@@ -111,56 +111,23 @@ RSC_HD constexpr uint32_t car_wheel_off(int32_t i, size_t field) {
 
 RSC_HD constexpr HotSpanTable hot_spans() {
   using S = car::State;
-  using W = car::Wheel;
-  constexpr uint32_t kWheelTail =
-      offsetof(W, extra_pushback) + sizeof(float) - offsetof(W, lat_friction);
-  constexpr uint32_t kTailOff = offsetof(W, lat_friction);
-  constexpr uint32_t kHead = offsetof(W, lat_friction);
   return {{
       {offsetof(S, pos), sizeof(Vec3), kHotAlways, false},
       {offsetof(S, vel), offsetof(S, basis) - offsetof(S, vel), kHotAlways,
        true},
       {offsetof(S, basis), sizeof(car::Mat3), kHotAlways, false},
-      {offsetof(S, is_on_ground),
-       offsetof(S, world_normal) - offsetof(S, is_on_ground), kHotAlways, true},
-      {offsetof(S, world_normal), sizeof(Vec3), kHotWorldContact, true},
-      {offsetof(S, auto_flip_timer),
-       offsetof(S, last_jump) - offsetof(S, auto_flip_timer), kHotAutoFlip,
-       true},
-      {offsetof(S, last_jump),
-       offsetof(S, flip_rel_torque) - offsetof(S, last_jump), kHotAlways, true},
-      {offsetof(S, flip_rel_torque), sizeof(Vec3), kHotFlipping, true},
       {offsetof(S, jump_time),
-       offsetof(S, last_extra_tick) - offsetof(S, jump_time), kHotAlways, true},
-      {offsetof(S, car_contact_cooldown), sizeof(float), kHotAlways, true},
-      {car_wheel_off(0, 0), sizeof(W), kHotAlways, true},
-      {car_wheel_off(1, kTailOff), kWheelTail, kHotAlways, true},
-      {car_wheel_off(2, kTailOff), kWheelTail, kHotAlways, true},
-      {car_wheel_off(3, kTailOff), kWheelTail, kHotAlways, true},
-      {car_wheel_off(1, 0), kHead, kHotAlways, false},
-      {car_wheel_off(2, 0), kHead, kHotAlways, false},
-      {car_wheel_off(3, 0), kHead, kHotAlways, false},
+       offsetof(S, world_normal) - offsetof(S, jump_time), kHotAlways, true},
+      {offsetof(S, world_normal), sizeof(Vec3), kHotWorldContact, true},
+      {offsetof(S, flip_rel_torque), sizeof(Vec3), kHotFlipping, true},
+      {offsetof(S, auto_flip_timer), sizeof(float), kHotAutoFlip, true},
   }};
 }
 
 RSC_HD inline uint32_t hot_cond_bits(const car::State &c) {
   return (1u << kHotAlways) | (c.world_contact ? 1u << kHotWorldContact : 0u) |
-         (c.is_auto_flipping ? 1u << kHotAutoFlip : 0u) |
+         (c.is_auto_flipping() ? 1u << kHotAutoFlip : 0u) |
          (c.is_flipping ? 1u << kHotFlipping : 0u);
-}
-
-// The drive code always writes the same steer to both front wheels, zero to
-// the rear and one engine/brake value to all four, so the hot path loads
-// only wheel 0's copy. The commit still stores all four: the cold path reads
-// each wheel's brake before the drive code rewrites it.
-RSC_HD inline void sync_car_wheel_dups(car::State &c) {
-  c.wheels[1].steer_angle = c.wheels[0].steer_angle;
-  c.wheels[2].steer_angle = 0.f;
-  c.wheels[3].steer_angle = 0.f;
-  for (int32_t i = 1; i < 4; ++i) {
-    c.wheels[i].engine_force = c.wheels[0].engine_force;
-    c.wheels[i].brake = c.wheels[0].brake;
-  }
 }
 
 template <int32_t C> RSC_HD constexpr size_t soa_car_base(int32_t k) {
@@ -208,17 +175,14 @@ RSC_HD inline uint32_t load_soa_car_hot(const SoaBuffer &s, int32_t idx,
   const uint32_t conds = hot_cond_bits(out);
   if (!out.world_contact)
     out.world_normal = {};
-  if (!out.is_auto_flipping) {
+  if (!out.is_auto_flipping())
     out.auto_flip_timer = 0.f;
-    out.auto_flip_torque_scale = 0.f;
-  }
   if (!out.is_flipping)
     out.flip_rel_torque = {};
   for (int32_t i = 0; i < kHotSpanCount; ++i) {
     if (t.s[i].cond != kHotAlways && ((conds >> t.s[i].cond) & 1u) != 0u)
       load_hot_span(s, idx, base, t.s[i], out);
   }
-  sync_car_wheel_dups(out);
   return conds;
 }
 

@@ -113,7 +113,7 @@ RSC_HD inline void update_air_torque(State& s, const Controls& c, Vec3 inertia,
   } else {
     air_control = true;
   }
-  air_control = air_control && !s.is_auto_flipping && update_control;
+  air_control = air_control && !s.is_auto_flipping() && update_control;
   if (air_control) apply_air_control(s, c, inertia, f);
   if (c.throttle != 0.f) {
     f.force += forward(s) * c.throttle * kThrottleAirAccel * kUuToBt * kMass;
@@ -184,7 +184,7 @@ RSC_HD inline void update_double_jump_or_flip(State& s, const Controls& c,
                                               const Config& cfg, bool pressed,
                                               float fwd_speed_uu, float dt) {
   if (s.is_on_ground) {
-    s.has_double_jumped = false;
+    s.set_double_jumped(false);
     s.has_flipped = false;
     s.air_time = 0.f;
     s.air_time_since_jump = 0.f;
@@ -196,12 +196,12 @@ RSC_HD inline void update_double_jump_or_flip(State& s, const Controls& c,
     if (pressed && s.air_time_since_jump < kDoubleJumpMaxDelay) {
       const float input = abs_f(c.yaw) + abs_f(c.pitch) + abs_f(c.roll);
       const bool can_use =
-          !s.has_double_jumped && !s.has_flipped && !s.is_auto_flipping;
+          !s.has_double_jumped() && !s.has_flipped && !s.is_auto_flipping();
       if (can_use && input >= cfg.dodge_deadzone) {
         begin_flip(s, c, fwd_speed_uu);
       } else if (can_use) {
         s.vel += up(s) * kJumpImmediateForce * kUuToBt * kMass * kInvMass;
-        s.has_double_jumped = true;
+        s.set_double_jumped(true);
       }
     }
   }
@@ -220,16 +220,16 @@ RSC_HD inline void update_double_jump_or_flip(State& s, const Controls& c,
 RSC_HD inline void update_boost(State& s, const Controls& c, float dt,
                                 Forces& f) {
   if (s.boost > 0.f) {
-    if (s.is_boosting) {
-      s.is_boosting = c.boost || s.boosting_time < kBoostMinTime;
+    if (s.is_boosting()) {
+      s.set_boosting(c.boost || s.boosting_time < kBoostMinTime);
     } else if (c.boost) {
-      s.is_boosting = true;
+      s.set_boosting(true);
     }
   } else {
-    s.is_boosting = false;
+    s.set_boosting(false);
   }
-  s.boosting_time = s.is_boosting ? s.boosting_time + dt : 0.f;
-  if (s.is_boosting) {
+  s.boosting_time = s.is_boosting() ? s.boosting_time + dt : 0.f;
+  if (s.is_boosting()) {
     const float used = s.boost - kBoostUsedPerSecond * dt;
     s.boost = used > 0.f ? used : 0.f;
     const float accel = s.is_on_ground ? kBoostAccelGround : kBoostAccelAir;

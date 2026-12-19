@@ -7,9 +7,9 @@
 
 namespace rsc {
 
-constexpr int32_t kGridX = 48;
-constexpr int32_t kGridY = 48;
-constexpr int32_t kGridZ = 10;
+constexpr int32_t kGridX = 44;
+constexpr int32_t kGridY = 64;
+constexpr int32_t kGridZ = 11;
 constexpr int32_t kMaxMergeCells = 8;
 
 struct GridView {

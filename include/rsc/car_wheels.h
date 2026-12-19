@@ -54,9 +54,10 @@ RSC_HD inline void wheel_frame(const State &s, const WheelSpec &spec, float c,
   fr.lateral_dir = s.basis.c1 * c - s.basis.c0 * sn;
 }
 
-RSC_HD inline void wheel_frame(const State &s, const WheelSpec &spec,
-                               const Wheel &w, WheelFrame &fr) {
-  wheel_frame(s, spec, std::cos(w.steer_angle), std::sin(w.steer_angle), fr);
+RSC_HD inline void wheel_frame(const State &s, const WheelSpec &spec, int i,
+                               WheelFrame &fr) {
+  const float a = i < 2 ? s.steer_angle : 0.f;
+  wheel_frame(s, spec, std::cos(a), std::sin(a), fr);
 }
 
 RSC_HD inline void raycast_wheel(const State &s, const Config &cfg, int i,
@@ -127,12 +128,12 @@ RSC_HD inline Vec3 safe_normalized(Vec3 v) {
                                          : Vec3{1.f, 0.f, 0.f};
 }
 
-RSC_HD inline float rolling_friction(const State &s, const Wheel &w,
-                                     const WheelFrame &fr, Vec3 forward_dir,
+RSC_HD inline float rolling_friction(const State &s, const WheelFrame &fr,
+                                     Vec3 forward_dir,
                                      const State *other = nullptr) {
-  if (w.engine_force != 0.f)
-    return -w.engine_force / kFrictionScale;
-  if (w.brake == 0.f)
+  if (s.engine_force != 0.f)
+    return -s.engine_force / kFrictionScale;
+  if (s.brake == 0.f)
     return 0.f;
   const Vec3 rel = fr.contact_point - s.pos;
   Vec3 v_rel = velocity_at(s, rel);
@@ -140,7 +141,7 @@ RSC_HD inline float rolling_friction(const State &s, const Wheel &w,
     v_rel = v_rel - velocity_at(*other, rel);
   const float rel_vel = dot(v_rel, forward_dir);
   const float v = -rel_vel * kRollingFrictionScale;
-  return v < -w.brake ? -w.brake : (v > w.brake ? w.brake : v);
+  return v < -s.brake ? -s.brake : (v > s.brake ? s.brake : v);
 }
 
 RSC_HD inline void calc_friction_impulse(const State &s, Vec3 inertia,
@@ -156,7 +157,7 @@ RSC_HD inline void calc_friction_impulse(const State &s, Vec3 inertia,
   const Vec3 forward_dir = safe_normalized(cross(n, axle));
   const State *dyn = fr.hit_other ? other : nullptr;
   const float side = bilateral_impulse(s, inertia, fr.contact_point, axle, dyn);
-  const float roll = rolling_friction(s, w, fr, forward_dir, dyn);
+  const float roll = rolling_friction(s, fr, forward_dir, dyn);
   const Vec3 total =
       forward_dir * roll * w.long_friction + axle * side * w.lat_friction;
   fr.impulse = total * kFrictionScale;
@@ -218,8 +219,8 @@ RSC_HD inline void vehicle_first(State &s, const Config &cfg,
                                  const State *cars = nullptr,
                                  int32_t self_idx = -1, int32_t num_cars = 0) {
   const Vec3 inertia = local_inertia(cfg);
-  const float front_c = std::cos(s.wheels[0].steer_angle);
-  const float front_s = std::sin(s.wheels[0].steer_angle);
+  const float front_c = std::cos(s.steer_angle);
+  const float front_s = std::sin(s.steer_angle);
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif

@@ -129,7 +129,7 @@ warp_vehicle_wheels(ArenaScratch<C> &ws, const Shared &shared, int32_t num_cars,
   const Vec3 inertia = car::local_inertia(shared.cfg);
   car::Wheel &w = cs.wheels[wi];
   car::WheelFrame &fr = wheel_frames(ws)[k].f[wi];
-  car::wheel_frame(cs, shared.cfg.wheels.w[wi], w, fr);
+  car::wheel_frame(cs, shared.cfg.wheels.w[wi], wi, fr);
   int8_t hit_car = -1;
   const Vec3 *bp = with_ball_and_cars ? &ws.a.ball.pos : nullptr;
   const car::State *others = with_ball_and_cars ? ws.a.cars : nullptr;
@@ -416,8 +416,6 @@ cold_warp_arena(ArenaScratch<C> &ws, SoaBuffer state, const float *controls,
   }
   const int32_t rem = __shfl_sync(0xffffffffu, rem0, 0);
   __syncwarp();
-  if (lane < num_cars)
-    sync_car_wheel_dups(ws.a.cars[lane]);
   if (lane == 0 && rem == ticks)
     clear_match_events<C>(ws.a, num_cars);
   __syncwarp();

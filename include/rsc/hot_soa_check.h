@@ -33,21 +33,6 @@ constexpr HotField kHotCarFields[] = {
     RSC_HOT_FIELD(vel, kHotSpan, kHotAlways),
     RSC_HOT_FIELD(ang_vel, kHotSpan, kHotAlways),
     RSC_HOT_FIELD(basis, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(is_on_ground, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(has_jumped, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(has_double_jumped, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(has_flipped, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(is_flipping, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(is_jumping, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(is_boosting, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(is_supersonic, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(is_auto_flipping, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(world_contact, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(world_normal, kHotSpan, kHotWorldContact),
-    RSC_HOT_FIELD(auto_flip_timer, kHotSpan, kHotAutoFlip),
-    RSC_HOT_FIELD(auto_flip_torque_scale, kHotSpan, kHotAutoFlip),
-    RSC_HOT_FIELD(last_jump, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(flip_rel_torque, kHotSpan, kHotFlipping),
     RSC_HOT_FIELD(jump_time, kHotSpan, kHotAlways),
     RSC_HOT_FIELD(flip_time, kHotSpan, kHotAlways),
     RSC_HOT_FIELD(air_time, kHotSpan, kHotAlways),
@@ -57,12 +42,26 @@ constexpr HotField kHotCarFields[] = {
     RSC_HOT_FIELD(boosting_time, kHotSpan, kHotAlways),
     RSC_HOT_FIELD(supersonic_time, kHotSpan, kHotAlways),
     RSC_HOT_FIELD(handbrake_val, kHotSpan, kHotAlways),
-    RSC_HOT_FIELD(last_extra_tick, kHotKeep, kHotAlways),
-    RSC_HOT_FIELD(is_demoed, kHotKeep, kHotAlways),
-    RSC_HOT_FIELD(demo_respawn_timer, kHotKeep, kHotAlways),
-    RSC_HOT_FIELD(car_contact_id, kHotKeep, kHotAlways),
     RSC_HOT_FIELD(car_contact_cooldown, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(steer_angle, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(engine_force, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(brake, kHotSpan, kHotAlways),
     RSC_HOT_FIELD(wheels, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(is_on_ground, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(has_jumped, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(has_flipped, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(is_flipping, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(is_jumping, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(is_supersonic, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(world_contact, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(aux_flags, kHotSpan, kHotAlways),
+    RSC_HOT_FIELD(world_normal, kHotSpan, kHotWorldContact),
+    RSC_HOT_FIELD(flip_rel_torque, kHotSpan, kHotFlipping),
+    RSC_HOT_FIELD(auto_flip_timer, kHotSpan, kHotAutoFlip),
+    RSC_HOT_FIELD(last_extra_tick, kHotKeep, kHotAlways),
+    RSC_HOT_FIELD(demo_respawn_timer, kHotKeep, kHotAlways),
+    RSC_HOT_FIELD(is_demoed, kHotKeep, kHotAlways),
+    RSC_HOT_FIELD(car_contact_id, kHotKeep, kHotAlways),
 };
 
 #undef RSC_HOT_FIELD
@@ -74,14 +73,12 @@ constexpr HotField kHotCarFields[] = {
   }
 
 constexpr HotField kHotWheelFields[] = {
-    RSC_HOT_WHEEL_FIELD(steer_angle),   RSC_HOT_WHEEL_FIELD(engine_force),
-    RSC_HOT_WHEEL_FIELD(brake),         RSC_HOT_WHEEL_FIELD(lat_friction),
-    RSC_HOT_WHEEL_FIELD(long_friction), RSC_HOT_WHEEL_FIELD(extra_pushback),
+    RSC_HOT_WHEEL_FIELD(lat_friction),
+    RSC_HOT_WHEEL_FIELD(long_friction),
+    RSC_HOT_WHEEL_FIELD(extra_pushback),
 };
 
 #undef RSC_HOT_WHEEL_FIELD
-
-constexpr int32_t kHotWheelDerivedFields = 3;
 
 constexpr uint32_t hot_align_up(uint32_t v, uint32_t a) {
   return (v + a - 1) / a * a;
@@ -125,10 +122,6 @@ constexpr bool hot_field_ok(uint32_t off, uint32_t size, HotFieldKind kind,
          hot_span_holds(off, size, cond, kind == kHotDerived);
 }
 
-constexpr HotFieldKind hot_wheel_kind(int32_t wheel, int32_t field) {
-  return wheel > 0 && field < kHotWheelDerivedFields ? kHotDerived : kHotSpan;
-}
-
 constexpr bool hot_spans_valid() {
   const HotSpanTable t = hot_spans();
   for (const HotSpan &sp : t.s) {
@@ -144,10 +137,9 @@ constexpr bool hot_spans_valid() {
       return false;
   }
   for (int32_t w = 0; w < 4; ++w) {
-    for (int32_t i = 0; i < 6; ++i) {
+    for (int32_t i = 0; i < 3; ++i) {
       const HotField &f = kHotWheelFields[i];
-      if (!hot_field_ok(car_wheel_off(w, f.off), f.size, hot_wheel_kind(w, i),
-                        f.cond))
+      if (!hot_field_ok(car_wheel_off(w, f.off), f.size, f.kind, f.cond))
         return false;
     }
   }
