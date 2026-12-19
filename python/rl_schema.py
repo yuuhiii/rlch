@@ -64,7 +64,7 @@ the same ``validate_*``/lowering/upload path as profiles.  With a custom
 ``action_spec``, the table is still supplied via ``action_table``:
 ``Continuous8`` requires ``action_table=None`` and ``DiscreteLookup`` requires
 a CUDA float32 contiguous ``[rows, 8]`` table whose row count equals
-``action_spec["rows"]`` (in ``[1, 512]``); ``action_profile`` is ignored.
+``action_spec["rows"]`` (in ``[1, 1024]``); ``action_profile`` is ignored.
 
 Example: custom obs and reward from generic builders
 ----------------------------------------------------

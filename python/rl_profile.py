@@ -68,6 +68,7 @@ __all__ = [
 ]
 
 ACTION_WIDTH = 8
+MAX_ACTION_TABLE_ROWS = 1024  # rsc::rl::kMaxActionTableRows
 _MAX_FLOAT32 = 3.4028234663852886e38
 _RESET_WEIGHT_MAX = 1.0e6
 _MISSING = object()
@@ -382,8 +383,8 @@ def _canonical_env(raw: dict[str, Any]) -> dict[str, Any]:
 def _canonical_table(value: Any, path: str) -> list[list[float]]:
     if not isinstance(value, (list, tuple)):
         raise _type_error(path, "list of action rows", value)
-    if not 1 <= len(value) <= 512:
-        _fail(path, f"expected 1..512 rows, got {len(value)}")
+    if not 1 <= len(value) <= MAX_ACTION_TABLE_ROWS:
+        _fail(path, f"expected 1..{MAX_ACTION_TABLE_ROWS} rows, got {len(value)}")
     rows: list[list[float]] = []
     for r, row in enumerate(value):
         rpath = f"{path}[{r}]"
@@ -453,9 +454,9 @@ def _canonical_action(raw: dict[str, Any]) -> dict[str, Any]:
                 rows = 27
             else:
                 rows = _int(rows_raw, f"{path}.table_rows")
-            if not 1 <= rows <= 512:
+            if not 1 <= rows <= MAX_ACTION_TABLE_ROWS:
                 _fail(f"{path}.table_rows",
-                      f"must be in [1, 512], got {rows}")
+                      f"must be in [1, {MAX_ACTION_TABLE_ROWS}], got {rows}")
     out["table_rows"] = rows
     out["table"] = table
     out["tolerances"] = _canonical_tolerances(
