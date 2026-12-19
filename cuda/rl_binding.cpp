@@ -956,8 +956,9 @@ ObsSpec select_obs_spec(const std::string& profile,
   if (custom.has_value()) return *custom;
   if (profile == "raw_flat") return rsc::rl::make_raw_flat_obs_spec();
   if (profile == "nexto") return rsc::rl::make_nexto_obs_spec();
+  if (profile == "nexto_packed") return rsc::rl::make_nexto_packed_obs_spec();
   TORCH_CHECK(false, "unknown obs_profile '", profile,
-              "' (expected raw_flat or nexto)");
+              "' (expected raw_flat, nexto or nexto_packed)");
   return ObsSpec{};
 }
 

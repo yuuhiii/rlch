@@ -51,5 +51,6 @@ void fill_obs_snapshot_soa(const env::Arena1v1Soa& soa,
                            rsc::obs::ObsSnapshot& out);
 ObsSpec make_raw_flat_obs_spec();
 ObsSpec make_nexto_obs_spec();
+ObsSpec make_nexto_packed_obs_spec();
 
 }
