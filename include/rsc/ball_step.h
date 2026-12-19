@@ -32,12 +32,12 @@ RSC_HD inline bool is_scored(const BallState &s) {
 }
 
 template <class Sys>
-RSC_HD inline void add_ball_world_rows(Sys &sys, const ContactList &list,
-                                       Vec3 ball_pos) {
+RSC_HD inline void add_ball_world_rows(Sys &sys, const ListPoint *pts,
+                                       int32_t num_pts, Vec3 ball_pos) {
   Vec3 total_n;
   float total_dist = 0.f;
-  for (int32_t i = 0; i < list.count; ++i) {
-    const ListPoint &cp = list.pts[i];
+  for (int32_t i = 0; i < num_pts; ++i) {
+    const ListPoint &cp = pts[i];
     const Vec3 rel_pos = cp.world_a - ball_pos;
     const auto row =
         solve::make_contact(sys, 0, -1, cp.normal, rel_pos, Vec3{}, cp.dist,
@@ -46,15 +46,21 @@ RSC_HD inline void add_ball_world_rows(Sys &sys, const ContactList &list,
     total_n += cp.normal;
     total_dist += length(rel_pos);
   }
-  if (list.count == 0)
+  if (num_pts == 0)
     return;
-  const float count = static_cast<float>(list.count);
+  const float count = static_cast<float>(num_pts);
   const float dist = total_dist / count;
   const Vec3 n = total_n / count;
   const Vec3 rel_pos = n * -dist;
   const auto row = solve::make_contact(sys, 0, -1, n, rel_pos, Vec3{}, dist,
                                        kFriction, kRestitution, false);
   solve::add_contact(sys, row, n, rel_pos, Vec3{}, true);
+}
+
+template <class Sys>
+RSC_HD inline void add_ball_world_rows(Sys &sys, const ContactList &list,
+                                       Vec3 ball_pos) {
+  add_ball_world_rows(sys, list.pts, list.count, ball_pos);
 }
 
 RSC_HD inline bool is_asleep(const BallState &s) {
@@ -104,15 +110,22 @@ RSC_HD inline void write_back(BallState &s, solve::Body &body,
 }
 
 template <class Sys>
-RSC_HD inline int32_t
-solve_ball_world_into_sys(BallState &s, const ContactList &list, Sys &sys) {
+RSC_HD inline int32_t solve_ball_world_points(BallState &s,
+                                              const ListPoint *pts,
+                                              int32_t num_pts, Sys &sys) {
   sys = Sys{};
   setup_body(sys.bodies[0], s, false);
-  add_ball_world_rows(sys, list, s.pos);
+  add_ball_world_rows(sys, pts, num_pts, s.pos);
   const int32_t dropped = sys.dropped;
   solve::solve(sys);
   write_back(s, sys.bodies[0]);
   return dropped;
+}
+
+template <class Sys>
+RSC_HD inline int32_t
+solve_ball_world_into_sys(BallState &s, const ContactList &list, Sys &sys) {
+  return solve_ball_world_points(s, list.pts, list.count, sys);
 }
 
 RSC_HD inline int32_t solve_ball_world_into(BallState &s,
