@@ -173,9 +173,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--warmup",
-        type=nonnegative_int,
+        type=positive_int,
         default=20,
-        help="warmup step iterations before each timed path (default: 20)",
+        help="warmup step iterations >= 1 before each timed path (default: 20)",
     )
     parser.add_argument(
         "--rollout-steps",
@@ -1195,6 +1195,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             torch.cuda.empty_cache()
             continue
         results.append(result)
+    if not results:
+        raise BenchError(
+            "no requested observation profile was available; all were skipped"
+        )
     report = {
         "schema": "engine_squeeze_bench_v1",
         "environment": env,

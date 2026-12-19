@@ -899,7 +899,7 @@ def flatten_obs(
             )
         n = q.shape[0]
         flat = torch.cat([q, kv.reshape(n, _SEATS, _NEXTO_KV_FLAT)], dim=-1)
-    else:
+    elif mode == "nexto_packed":
         missing = [k for k in ("q", "kvp") if k not in obs_dict]
         if missing:
             raise KeyError(

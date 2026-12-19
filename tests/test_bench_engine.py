@@ -70,7 +70,7 @@ class ArgsTests(unittest.TestCase):
                 "--iters",
                 "7",
                 "--warmup",
-                "0",
+                "3",
                 "--rollout-steps",
                 "16",
                 "--reward-profile",
@@ -93,7 +93,7 @@ class ArgsTests(unittest.TestCase):
         self.assertEqual(args.count, 4096)
         self.assertEqual(args.ticks, 4)
         self.assertEqual(args.iters, 7)
-        self.assertEqual(args.warmup, 0)
+        self.assertEqual(args.warmup, 3)
         self.assertEqual(args.rollout_steps, 16)
         self.assertEqual(args.reward_profile, "zero")
         self.assertEqual(args.reset_profile, "none")
