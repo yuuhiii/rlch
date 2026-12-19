@@ -21,16 +21,19 @@ struct CurvePoint {
 
 template <int N>
 RSC_HD inline float eval_curve(const CurvePoint (&pts)[N], float input) {
-  if (input <= pts[0].x)
-    return pts[0].y;
-  for (int i = 1; i < N; ++i) {
-    if (pts[i].x > input) {
-      const float range = pts[i].x - pts[i - 1].x;
-      const float diff = pts[i].y - pts[i - 1].y;
-      return pts[i - 1].y + diff * ((input - pts[i - 1].x) / range);
-    }
+  CurvePoint a = pts[N - 2];
+  CurvePoint b = pts[N - 1];
+#if defined(__CUDACC__)
+#pragma unroll
+#endif
+  for (int i = N - 2; i >= 1; --i) {
+    const bool below = input < pts[i].x;
+    a = below ? pts[i - 1] : a;
+    b = below ? pts[i] : b;
   }
-  return pts[N - 1].y;
+  const float seg = a.y + (b.y - a.y) * ((input - a.x) / (b.x - a.x));
+  const float tail = input < pts[N - 1].x ? seg : pts[N - 1].y;
+  return input <= pts[0].x ? pts[0].y : tail;
 }
 
 RSC_HD inline float steer_angle(float speed) {
