@@ -534,7 +534,7 @@ RSC_HD inline void lanes_apply(const RowType &r, Vec3 c2, float delta,
 template <class Sys>
 RSC_HD inline void solve_lanes_push(Sys &s, const Mass3 &im) {
   constexpr bool kThree = Sys::kMaxBodiesCap > 2;
-  constexpr int32_t kLast = Sys::kMaxBodiesCap - 1;
+  constexpr int32_t kLast = kThree ? 2 : 1;
   Lanes3 push = {s.bodies[0].push, s.bodies[1].push,
                  kThree ? s.bodies[kLast].push : Vec3{}};
   Lanes3 turn = {s.bodies[0].turn, s.bodies[1].turn,
@@ -630,7 +630,7 @@ RSC_HD inline void solve_lanes_iteration(Sys &s, const Mass3 &im, Lanes3 &lin,
 
 template <class Sys> RSC_HD inline void solve_lanes(Sys &s) {
   constexpr bool kThree = Sys::kMaxBodiesCap > 2;
-  constexpr int32_t kLast = Sys::kMaxBodiesCap - 1;
+  constexpr int32_t kLast = kThree ? 2 : 1;
   const Mass3 im = {s.bodies[0].inv_mass, s.bodies[1].inv_mass,
                     kThree ? s.bodies[kLast].inv_mass : 0.f};
   if (s.has_pen)
@@ -651,6 +651,17 @@ template <class Sys> RSC_HD inline void solve_lanes(Sys &s) {
   }
 }
 
+RSC_HD inline int32_t max_i32(int32_t x, int32_t y) { return x > y ? x : y; }
+
+template <class Sys> RSC_HD inline int32_t max_row_body(const Sys &s) {
+  int32_t top = 0;
+  for (int32_t i = 0; i < s.num_contacts; ++i)
+    top = max_i32(top, max_i32(s.contacts[i].a, s.contacts[i].b));
+  for (int32_t i = 0; i < s.num_frictions; ++i)
+    top = max_i32(top, max_i32(s.frictions[i].a, s.frictions[i].b));
+  return top;
+}
+
 template <class Sys> RSC_HD inline void solve(Sys &s) {
   if constexpr (Sys::kMaxBodiesCap == 1) {
     solve_one_body(s);
@@ -658,6 +669,11 @@ template <class Sys> RSC_HD inline void solve(Sys &s) {
   } else if constexpr (Sys::kMaxBodiesCap <= 3) {
     solve_lanes(s);
     return;
+  } else {
+    if (max_row_body(s) < 3) {
+      solve_lanes(s);
+      return;
+    }
   }
   if (s.has_pen) {
     for (int32_t it = 0; it < kIterations; ++it) {
