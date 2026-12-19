@@ -274,10 +274,8 @@ __global__ void export_match_kernel(const SoaBuffer state, int32_t num_cars,
 }
 
 template <int32_t C>
-__device__ inline void fill_obs_row(const SoaBuffer &state, int32_t i,
-                                    int32_t num_cars, float *dst) {
-  static_assert(sizeof(Vec3) == 12);
-  static_assert(sizeof(car::Mat3) == 36);
+__device__ inline void fill_obs_ball(const SoaBuffer &state, int32_t i,
+                                     float *dst) {
   const size_t ball_off = offsetof(ArenaMatch<C>, ball);
   copy_soa_vec3_scaled(state, i, ball_off + offsetof(ball::BallState, pos),
                        kBtToUu, dst);
@@ -285,68 +283,95 @@ __device__ inline void fill_obs_row(const SoaBuffer &state, int32_t i,
                        kBtToUu, dst + 3);
   copy_soa_vec3_scaled(state, i, ball_off + offsetof(ball::BallState, ang_vel),
                        1.f, dst + 6);
-  dst += kExport1v1BallWidth;
-  const size_t cars_off = offsetof(ArenaMatch<C>, cars);
-  for (int32_t k = 0; k < num_cars; ++k) {
-    const size_t car_off =
-        cars_off + static_cast<size_t>(k) * sizeof(car::State);
-    copy_soa_vec3_scaled(state, i, car_off + offsetof(car::State, pos), kBtToUu,
-                         dst);
-    copy_soa_vec3_scaled(state, i, car_off + offsetof(car::State, vel), kBtToUu,
-                         dst + 3);
-    copy_soa_vec3_scaled(state, i, car_off + offsetof(car::State, ang_vel), 1.f,
-                         dst + 6);
-    const size_t basis_off = car_off + offsetof(car::State, basis);
-    for (int32_t j = 0; j < 9; ++j)
-      dst[9 + j] =
-          load_soa_f32(state, i, basis_off + static_cast<size_t>(j) * 4);
-    dst[18] = load_soa_f32(state, i, car_off + offsetof(car::State, boost));
-    dst += kExportObsCarWidth;
-  }
+}
+
+template <int32_t C>
+__device__ inline void fill_obs_car(const SoaBuffer &state, int32_t i,
+                                    int32_t k, float *dst) {
+  static_assert(sizeof(Vec3) == 12);
+  static_assert(sizeof(car::Mat3) == 36);
+  const size_t car_off = offsetof(ArenaMatch<C>, cars) +
+                         static_cast<size_t>(k) * sizeof(car::State);
+  copy_soa_vec3_scaled(state, i, car_off + offsetof(car::State, pos), kBtToUu,
+                       dst);
+  copy_soa_vec3_scaled(state, i, car_off + offsetof(car::State, vel), kBtToUu,
+                       dst + 3);
+  copy_soa_vec3_scaled(state, i, car_off + offsetof(car::State, ang_vel), 1.f,
+                       dst + 6);
+  const size_t basis_off = car_off + offsetof(car::State, basis);
+  for (int32_t j = 0; j < 9; ++j)
+    dst[9 + j] = load_soa_f32(state, i, basis_off + static_cast<size_t>(j) * 4);
+  dst[18] = load_soa_f32(state, i, car_off + offsetof(car::State, boost));
+}
+
+template <int32_t C>
+__device__ inline void fill_obs_pads(const SoaBuffer &state, int32_t i,
+                                     float *dst) {
   const size_t pads_off =
       offsetof(ArenaMatch<C>, pads) + offsetof(pads::PadState, cooldown);
   for (int32_t p = 0; p < pads::kNumPads; ++p)
     dst[p] = load_soa_f32(state, i, pads_off + static_cast<size_t>(p) * 4);
 }
 
-__device__ inline void flush_obs_tile(const float *rows, float *out,
-                                      bool aligned, int32_t total,
-                                      int32_t lane) {
-  int32_t t = lane;
-  if (aligned) {
-    const int32_t total4 = total >> 2;
-    for (int32_t v = lane; v < total4; v += 32) {
-      reinterpret_cast<float4 *>(out)[v] =
-          reinterpret_cast<const float4 *>(rows)[v];
-    }
-    t = (total4 << 2) + lane;
-  }
-  for (; t < total; t += 32)
-    out[t] = rows[t];
-}
-
 template <int32_t C>
 __global__ void __launch_bounds__(kObsBlockSize)
     export_obs_kernel(const SoaBuffer state, int32_t num_cars, float *obs_out,
                       int32_t count) {
-  constexpr int32_t kTileFloats =
-      32 * (kExport1v1BallWidth + C * kExportObsCarWidth + pads::kNumPads);
-  __shared__ __align__(16) float tile[kObsWarpsPerBlock][kTileFloats];
-  const int32_t lane = threadIdx.x & 31;
-  const int32_t warp = threadIdx.x >> 5;
-  const int32_t first = blockIdx.x * kObsBlockSize + warp * 32;
-  const int32_t i = first + lane;
-  const int32_t width = match_obs_width(num_cars);
-  float *rows = tile[warp];
-  if (i < count)
-    fill_obs_row<C>(state, i, num_cars, rows + lane * width);
+  const int32_t i = blockIdx.x * kObsBlockSize + threadIdx.x;
+  if (i >= count)
+    return;
+  float *dst = obs_out + static_cast<size_t>(i) * match_obs_width(num_cars);
+  fill_obs_ball<C>(state, i, dst);
+  dst += kExport1v1BallWidth;
+  for (int32_t k = 0; k < num_cars; ++k) {
+    fill_obs_car<C>(state, i, k, dst);
+    dst += kExportObsCarWidth;
+  }
+  fill_obs_pads<C>(state, i, dst);
+}
+
+template <int32_t SegWidth>
+__device__ inline void flush_obs_segment(const float *rows, float *out,
+                                         int32_t width, int32_t n_rows,
+                                         int32_t lane) {
   __syncwarp();
-  const int32_t n_rows = (count - first) < 32 ? (count - first) : 32;
+  for (int32_t t = lane; t < n_rows * SegWidth; t += 32) {
+    const int32_t r = t / SegWidth;
+    out[static_cast<size_t>(r) * width + (t - r * SegWidth)] = rows[t];
+  }
+  __syncwarp();
+}
+
+template <int32_t C>
+__global__ void __launch_bounds__(kObsBlockSize)
+    export_obs_staged_kernel(const SoaBuffer state, int32_t num_cars,
+                             float *obs_out, int32_t count) {
+  static_assert(pads::kNumPads >= kExportObsCarWidth &&
+                pads::kNumPads >= kExport1v1BallWidth);
+  __shared__ float tile[kObsWarpsPerBlock][32 * pads::kNumPads];
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t first = blockIdx.x * kObsBlockSize + (threadIdx.x & ~31);
+  const int32_t n_rows = min(count - first, 32);
   if (n_rows <= 0)
     return;
-  const bool aligned = (reinterpret_cast<uintptr_t>(obs_out) & 15u) == 0u;
-  flush_obs_tile(rows, obs_out + static_cast<size_t>(first) * width, aligned,
-                 n_rows * width, lane);
+  const int32_t i = first + lane;
+  const bool live = lane < n_rows;
+  const int32_t width = match_obs_width(num_cars);
+  float *rows = tile[threadIdx.x >> 5];
+  float *out = obs_out + static_cast<size_t>(first) * width;
+  if (live)
+    fill_obs_ball<C>(state, i, rows + lane * kExport1v1BallWidth);
+  flush_obs_segment<kExport1v1BallWidth>(rows, out, width, n_rows, lane);
+  out += kExport1v1BallWidth;
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if (live)
+      fill_obs_car<C>(state, i, k, rows + lane * kExportObsCarWidth);
+    flush_obs_segment<kExportObsCarWidth>(rows, out, width, n_rows, lane);
+    out += kExportObsCarWidth;
+  }
+  if (live)
+    fill_obs_pads<C>(state, i, rows + lane * pads::kNumPads);
+  flush_obs_segment<pads::kNumPads>(rows, out, width, n_rows, lane);
 }
 
 inline int32_t match_blocks_for(int32_t count) {
@@ -442,9 +467,14 @@ cudaError_t launch_match_obs_t(const SoaBuffer state, int32_t num_cars,
                                cudaStream_t stream) {
   if (count <= 0)
     return cudaSuccess;
-  export_obs_kernel<C>
-      <<<match_obs_blocks_for(count), kObsBlockSize, 0, stream>>>(
-          state, num_cars, obs_out, count);
+  const int32_t blocks = match_obs_blocks_for(count);
+  if (obs_staged()) {
+    export_obs_staged_kernel<C>
+        <<<blocks, kObsBlockSize, 0, stream>>>(state, num_cars, obs_out, count);
+  } else {
+    export_obs_kernel<C>
+        <<<blocks, kObsBlockSize, 0, stream>>>(state, num_cars, obs_out, count);
+  }
   return cudaGetLastError();
 }
 

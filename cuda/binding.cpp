@@ -542,6 +542,10 @@ PYBIND11_MODULE(rocketsim_cuda_ext, m) {
       py::arg("count"));
   m.def("get_warp_cold_max_count",
         []() { return rsc::env::warp_cold_max_count(); });
+  m.def(
+      "set_obs_staged", [](bool staged) { rsc::env::obs_staged() = staged; },
+      py::arg("staged"));
+  m.def("get_obs_staged", []() { return rsc::env::obs_staged(); });
   py::class_<Stepper>(m, "Stepper")
       .def(py::init<const std::string &, int64_t, int64_t>(),
            py::arg("soccar_dir"), py::arg("num_envs"), py::arg("device") = 0)
