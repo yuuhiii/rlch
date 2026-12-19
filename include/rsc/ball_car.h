@@ -401,9 +401,9 @@ step_coupled_match(ball::BallState &b, car::State cars[MaxC],
       if (!demoed_before[k])
         write_back_car(cars[k], sys.bodies[1 + k], car_cache[k]);
     }
+    if (!ball_hit)
+      ball::step_into_sys(b, arena, bp, list, sys);
   }
-  if (!ball_hit)
-    ball::step(b, arena, bp, list);
 }
 
 template <int32_t MaxC>

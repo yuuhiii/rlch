@@ -7,15 +7,15 @@
 
 namespace rsc {
 
-constexpr int32_t kMaxClipVertices = 16;
+constexpr int32_t kMaxClipVertices = 10;
 
 struct ClipPolygon {
   Vec3 v[kMaxClipVertices];
   int32_t count = 0;
 };
 
-RSC_HD inline void clip_polygon_plane(const ClipPolygon& in, Vec3 plane_normal,
-                                      float plane_dist, ClipPolygon& out) {
+RSC_HD inline void clip_polygon_plane(const ClipPolygon &in, Vec3 plane_normal,
+                                      float plane_dist, ClipPolygon &out) {
   out.count = 0;
   for (int32_t i = 0; i < in.count; ++i) {
     const Vec3 current = in.v[i];
@@ -34,4 +34,4 @@ RSC_HD inline void clip_polygon_plane(const ClipPolygon& in, Vec3 plane_normal,
   }
 }
 
-}  // namespace rsc
+} // namespace rsc
