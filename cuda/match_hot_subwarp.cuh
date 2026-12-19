@@ -81,10 +81,10 @@ template <int32_t C>
 __device__ inline bool
 subwarp_hot_eligible(const car::State &my_car, const ball::BallState &ball,
                      const Shared &sh, int32_t num_cars, int32_t sub_lane,
-                     int32_t sub_base, unsigned sub_mask) {
+                     int32_t sub_base, unsigned sub_mask,
+                     bool &car_world_free) {
   const Vec3 ball_pos = shfl_vec3(sub_mask, ball.pos, sub_base);
   const car::BoxDims dims = car::box_dims(sh.cfg);
-  const float car_thresh = dims.margin + 0.04f;
   const float ball_reach = ball::kRadius + dims.margin + length(dims.core) +
                            ball::breaking_threshold() + 0.4f;
   Vec3 lo{};
@@ -93,8 +93,7 @@ subwarp_hot_eligible(const car::State &my_car, const ball::BallState &ball,
   if (sub_lane < num_cars) {
     ball::BallState bpos;
     bpos.pos = ball_pos;
-    ok = hot_car_eligible(my_car, bpos, ball_reach, car_thresh, sh.cfg, sh, lo,
-                          hi);
+    ok = hot_car_decoupled(my_car, bpos, ball_reach, sh.cfg, lo, hi);
   }
   if (sub_lane == 0 && ok)
     ok = hot_ball_free(ball, sh);
@@ -110,7 +109,11 @@ subwarp_hot_eligible(const car::State &my_car, const ball::BallState &ball,
         pair_ok = false;
     }
   }
-  return __all_sync(sub_mask, pair_ok);
+  if (!__all_sync(sub_mask, pair_ok))
+    return false;
+  car_world_free =
+      sub_lane < num_cars ? car_world_free_with_aabb(my_car, lo, hi, sh) : true;
+  return true;
 }
 
 template <int32_t C>
@@ -118,13 +121,13 @@ __device__ inline bool
 subwarp_probe_eligible(const SoaBuffer &state, int32_t idx, const Shared &sh,
                        int32_t num_cars, int32_t sub_lane, int32_t sub_base,
                        unsigned sub_mask, ball::BallState &ball_out,
-                       car::State &car_out) {
+                       car::State &car_out, bool &car_world_free) {
   if (sub_lane == 0)
     ball_out = load_soa_ball<C>(state, idx);
   if (sub_lane < num_cars)
     load_soa_car_probe<C>(state, idx, sub_lane, car_out);
   return subwarp_hot_eligible<C>(car_out, ball_out, sh, num_cars, sub_lane,
-                                 sub_base, sub_mask);
+                                 sub_base, sub_mask, car_world_free);
 }
 
 template <int32_t C>

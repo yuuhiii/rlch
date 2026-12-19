@@ -219,11 +219,13 @@ subwarp_run_hot_ticks(const SoaBuffer &state, int32_t idx, const Shared &shared,
                       car::State &my_car, const car::Controls &my_ctrl,
                       ball::BallState &ball, HotArenaScalars &h,
                       int32_t &my_pickup, int32_t num_cars, int32_t ticks,
-                      int32_t sub_lane, int32_t sub_base, unsigned sub_mask) {
+                      int32_t sub_lane, int32_t sub_base, unsigned sub_mask,
+                      bool car_world_free) {
   int32_t done = 0;
   for (; done < ticks; ++done) {
-    if (done > 0 && !subwarp_hot_eligible<C>(my_car, ball, shared, num_cars,
-                                             sub_lane, sub_base, sub_mask)) {
+    if (done > 0 &&
+        !subwarp_hot_eligible<C>(my_car, ball, shared, num_cars, sub_lane,
+                                 sub_base, sub_mask, car_world_free)) {
       break;
     }
     if (sub_lane == 0) {
@@ -232,7 +234,7 @@ subwarp_run_hot_ticks(const SoaBuffer &state, int32_t idx, const Shared &shared,
     }
     const float pre_boost = my_car.boost;
     if (sub_lane < num_cars)
-      hot_car_tick(my_car, my_ctrl, shared);
+      hot_car_tick(my_car, my_ctrl, shared, car_world_free);
     if (sub_lane == 0)
       hot_ball_tick(ball, h.goal, shared);
     const uint64_t llo =
@@ -280,10 +282,11 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
     const int32_t num_cars = mode_num_cars(mode);
     ball::BallState ball{};
     car::State &my_car = *reinterpret_cast<car::State *>(smem_cars[lane]);
+    bool car_world_free = true;
     const bool eligible =
-        ticks <= 255 &&
-        subwarp_probe_eligible<C>(state, env_idx, shared, num_cars, sub_lane,
-                                  sub_base, sub_mask, ball, my_car);
+        ticks <= 255 && subwarp_probe_eligible<C>(
+                            state, env_idx, shared, num_cars, sub_lane,
+                            sub_base, sub_mask, ball, my_car, car_world_free);
     if (!eligible) {
       if (sub_lane == 0) {
         need_cold = true;
@@ -302,7 +305,7 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
       int32_t my_pickup = 0;
       const int32_t done = subwarp_run_hot_ticks<C>(
           state, env_idx, shared, my_car, my_ctrl, ball, h, my_pickup, num_cars,
-          ticks, sub_lane, sub_base, sub_mask);
+          ticks, sub_lane, sub_base, sub_mask, car_world_free);
       if (done > 0) {
         const uint32_t store_conds =
             sub_lane < num_cars ? (load_conds | hot_cond_bits(my_car)) : 0u;
