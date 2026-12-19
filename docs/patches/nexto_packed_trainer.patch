@@ -1,0 +1,753 @@
+diff --git a/python/d3_dribble_profile.py b/python/d3_dribble_profile.py
+index 1971310..62e048e 100644
+--- a/python/d3_dribble_profile.py
++++ b/python/d3_dribble_profile.py
+@@ -2,8 +2,8 @@
+ 
+ Builds a canonical :class:`python.rl_profile.TrainingProfile` and 3-stage
+ :class:`python.rl_profile_schedule.ProfileSchedule` using GPU-native reward
+-terms, reset scenarios, Nexto ``(q, kv)`` observations, 90 discrete actions,
+-and :class:`python.rl_arch.StrikerNet`.
++terms, reset scenarios, native packed Nexto ``(q, kvp)`` observations, 90
++discrete actions, and :class:`python.rl_arch.StrikerNet`.
+ """
+ 
+ from __future__ import annotations
+@@ -23,6 +23,8 @@ __all__ = [
+     "build_d3_reset_spec",
+     "build_d3_schedule",
+     "build_d3_profile",
++    "OBS_PROFILE_CHOICES",
++    "resolve_obs_profile",
+ ]
+ 
+ REWARD_TERM_NAMES = (
+@@ -47,6 +49,35 @@ RESET_SCENARIO_NAMES = (
+     "roof_ball_carry",
+ )
+ 
++OBS_PROFILE_CHOICES = ("auto", "nexto_packed", "nexto")
++
++
++def resolve_obs_profile(obs_profile: str = "auto") -> str:
++    """Resolve ``auto`` to ``nexto_packed`` when available, else legacy ``nexto``.
++
++    ``nexto_packed`` is an engine/schema capability contributed by the packed
++    observation branch; ``nexto`` remains the explicit fallback for A/B runs.
++    """
++    if obs_profile not in OBS_PROFILE_CHOICES:
++        raise ValueError(
++            f"unknown obs profile {obs_profile!r} (expected one of {OBS_PROFILE_CHOICES})"
++        )
++    if obs_profile == "auto":
++        try:
++            make_obs_profile("nexto_packed")
++        except ValueError:
++            return "nexto"
++        return "nexto_packed"
++    if obs_profile == "nexto_packed":
++        try:
++            make_obs_profile("nexto_packed")
++        except ValueError as exc:
++            raise ValueError(
++                "obs_profile='nexto_packed' needs the packed engine/schema build; "
++                "use obs_profile='auto' or 'nexto' on older builds"
++            ) from exc
++    return obs_profile
++
+ 
+ def build_d3_reward_spec() -> RewardSpec:
+     """Return the 10-term GPU-native reward spec for Diamond 3 1v1 play."""
+@@ -237,19 +268,41 @@ def build_d3_profile(
+     n_blocks: int = 1,
+     checkpoint_dir: str | None = None,
+     with_state: bool = False,
++    obs_profile: str = "auto",
+     extra_action_rows: list[list[float]] | None = None,
+     obs_transform: Any = None,
+ ) -> TrainingProfile:
+     """Build a validated, serializable :class:`TrainingProfile` for D3 1v1.
+ 
++    ``obs_profile`` is ``"auto"`` (native ``nexto_packed`` whenever the schema
++    has it, else legacy ``nexto``), ``"nexto_packed"`` or ``"nexto"``.
++    ``nexto_packed`` requests the engine's native ``q [N,2,32]`` + ``kvp
++    [N,2,242]`` outputs, with ``state``/``obs_transform`` sections appended to
++    that packed spec. Legacy ``nexto`` keeps the full ``kv [N,2,37,24]``.
+     ``extra_action_rows`` are appended after the 90 policy actions (rows only an
+     opponent picks); ``obs_transform`` adds outputs to the observation spec.
+     """
+     action_table = build_nexto_action_table().tolist()  # shared with the Nexto opponent
+     action_table += [list(map(float, r)) for r in (extra_action_rows or [])]
+-    obs_spec = with_state_output(make_obs_profile("nexto")) if with_state else None
+-    if obs_transform is not None:
+-        obs_spec = obs_transform(obs_spec if obs_spec is not None else make_obs_profile("nexto"))
++    profile_name = resolve_obs_profile(obs_profile)
++    if profile_name == "nexto":
++        obs_spec = with_state_output(make_obs_profile("nexto")) if with_state else None
++        if obs_transform is not None:
++            obs_spec = obs_transform(obs_spec if obs_spec is not None else make_obs_profile("nexto"))
++        observation: dict[str, Any] = (
++            {"profile": "custom", "obs_spec": obs_spec}
++            if obs_spec is not None
++            else {"profile": "nexto", "obs_spec": None}
++        )
++    else:
++        packed_spec = make_obs_profile("nexto_packed")
++        if with_state:
++            packed_spec = with_state_output(packed_spec)
++        if obs_transform is not None:
++            packed_spec = obs_transform(packed_spec)
++        # Always pass the packed schema explicitly: it carries appended
++        # state/qm sections and rides the generic validated custom-spec path.
++        observation = {"profile": "custom", "obs_spec": packed_spec}
+     reward_spec = build_d3_reward_spec().to_dict()
+     reset_spec = build_d3_reset_spec().to_dict()
+ 
+@@ -270,11 +323,7 @@ def build_d3_profile(
+             "table_rows": len(action_table),
+             "table": action_table,
+         },
+-        "observation": (
+-            {"profile": "custom", "obs_spec": obs_spec}
+-            if obs_spec is not None
+-            else {"profile": "nexto", "obs_spec": None}
+-        ),
++        "observation": observation,
+         "reward": {
+             "profile": "custom",
+             "reward_spec": reward_spec,
+diff --git a/python/nexto_opponent.py b/python/nexto_opponent.py
+index 57f72f9..475edcd 100644
+--- a/python/nexto_opponent.py
++++ b/python/nexto_opponent.py
+@@ -1,9 +1,11 @@
+ """Nexto (Rolv-Arild/Necto, rlbot-support/Nexto) as a batched GPU opponent.
+ 
+-Our ``nexto`` obs profile emits Nexto's own observation layout for 1v1 (players,
++The ``nexto`` obs profile emits Nexto's own observation layout for 1v1 (players,
+ ball, 34 pads; 37 tokens x 24), so its TorchScript actor runs on the env's obs
+-tensors directly. Actions index Nexto's lookup table, which is why the D3
+-profile now trains on that same table :3
++tensors directly. The packed ``nexto_packed`` profile emits ``q`` + ``kvp``
++instead; :func:`python.rl_arch.unpack_kv` rebuilds the full ``kv`` Nexto needs
++from those 242 fields (the omitted pad fields are schema constants). Actions
++index Nexto's lookup table, which is why the D3 profile trains on that table :3
+ """
+ 
+ from __future__ import annotations
+@@ -14,6 +16,11 @@ from pathlib import Path
+ 
+ import torch
+ 
++try:
++    from python.rl_arch import PACKED_KV_DIM, unpack_kv
++except ModuleNotFoundError:  # imported with only ``python/`` on sys.path
++    from rl_arch import PACKED_KV_DIM, unpack_kv
++
+ NEXTO_TOKENS = 37
+ _CPU_PIN = b'device=torch.device("cpu")'
+ 
+@@ -55,6 +62,8 @@ class NextoOpponent:
+ 
+     @torch.no_grad()
+     def logits(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
++        if kv.shape[-1] == PACKED_KV_DIM:
++            kv = unpack_kv(kv)
+         b = q.shape[0]
+         mask = torch.zeros((b, kv.shape[1]), device=q.device, dtype=torch.float32)
+         out, _ = self.actor((q.float().reshape(b, 1, -1), kv.float(), mask))
+@@ -68,4 +77,10 @@ class NextoOpponent:
+         return torch.distributions.Categorical(logits=lg).sample()
+ 
+     def act_and_value(self, obs: dict[str, torch.Tensor], deterministic: bool = True):
+-        return self.act(obs["q"], obs["kv"]), None, None
++        kv = obs["kv"] if "kv" in obs else obs["kvp"]
++        return self.act(obs["q"], kv), None, None
++
++    def act_obs(self, obs: dict[str, torch.Tensor], lo: int, hi: int) -> torch.Tensor:
++        """Orange-seat actions for arenas ``[lo, hi)`` from packed or legacy obs."""
++        kv = obs["kv"] if "kv" in obs else obs["kvp"]
++        return self.act(obs["q"][lo:hi, 1], kv[lo:hi, 1])
+diff --git a/python/rl_arch.py b/python/rl_arch.py
+index 57fd833..a5d3122 100644
+--- a/python/rl_arch.py
++++ b/python/rl_arch.py
+@@ -26,6 +26,8 @@ __all__ = [
+     "build_action_table_90",
+     "StrikerNet",
+     "build_striker_net",
++    "pack_kv",
++    "unpack_kv",
+ ]
+ 
+ ACTION_DIM_90 = 90
+@@ -46,6 +48,23 @@ def pack_kv(kv: torch.Tensor) -> torch.Tensor:
+     return torch.cat((toks, pads), dim=-1)
+ 
+ 
++def unpack_kv(kvp: torch.Tensor) -> torch.Tensor:
++    """``[..., 242] -> [..., 37, 24]``: inverse of :func:`pack_kv` on Nexto's schema.
++
++    Only the 34 pad rows drop fields; the Nexto profile writes them as static
++    zeros except field 4 == 1, so rebuilding those constants restores the full
++    ``kv`` tensor bit-exactly for observers such as the Nexto TorchScript actor.
++    """
++    lead = kvp.shape[:-1]
++    out = kvp.new_zeros((*lead, NEXTO_KV_TOKENS, NEXTO_KV_DIM))
++    toks = kvp[..., : 3 * NEXTO_KV_DIM].reshape(*lead, 3, NEXTO_KV_DIM)
++    pads = kvp[..., 3 * NEXTO_KV_DIM :].reshape(*lead, NUM_PADS, len(PAD_FIELDS))
++    out[..., :3, :] = toks
++    out[..., 3:, 4] = 1.0
++    out[..., 3:, PAD_FIELDS] = pads
++    return out
++
++
+ def build_nexto_action_table() -> np.ndarray:
+     """Nexto's exact 90-row lookup table (Rolv-Arild/Necto ``Agent.make_lookup_table``).
+ 
+diff --git a/tests/test_d3_bot.py b/tests/test_d3_bot.py
+index 1ca5232..4e29fbf 100644
+--- a/tests/test_d3_bot.py
++++ b/tests/test_d3_bot.py
+@@ -203,6 +203,23 @@ class StrikerNetTest(unittest.TestCase):
+         torch.testing.assert_close(full[0], packed[0], atol=0, rtol=0)
+         torch.testing.assert_close(full[1], packed[1], atol=0, rtol=0)
+ 
++    def test_unpack_kv_rebuilds_nexto_schema_from_packed(self):
++        import torch
++        from rl_arch import PAD_FIELDS, pack_kv, unpack_kv
++
++        torch.manual_seed(9)
++        kv = torch.zeros(4, 37, 24)
++        kv[:, :3] = torch.randn(4, 3, 24)
++        kv[:, 3:, 4] = 1.0
++        for field in PAD_FIELDS:
++            kv[:, 3:, field] = torch.randn(4, 34)
++        kvp = pack_kv(kv)
++        self.assertEqual(tuple(kvp.shape), (4, 242))
++        rebuilt = unpack_kv(kvp)
++        torch.testing.assert_close(rebuilt, kv, atol=0, rtol=0)
++        torch.testing.assert_close(pack_kv(rebuilt), kvp, atol=0, rtol=0)
++        torch.testing.assert_close(unpack_kv(kvp[0]), kv[0], atol=0, rtol=0)
++
+     def test_fast_logp_entropy_match_categorical(self):
+         import torch
+         from torch.distributions import Categorical
+diff --git a/tests/test_rewards.py b/tests/test_rewards.py
+index 3fe6f3e..1c87b3a 100644
+--- a/tests/test_rewards.py
++++ b/tests/test_rewards.py
+@@ -202,6 +202,23 @@ class StateSpecTest(unittest.TestCase):
+         self.assertTrue(sec["team_mirror"])
+         self.assertEqual(sec["frame"], "team_mirror")  # lowering rejects world+mirror
+ 
++    def test_state_output_augments_packed_profile_when_available(self):
++        from python.rl_schema import ObsSpec, make_obs_profile
++        try:
++            base = make_obs_profile("nexto_packed")
++        except ValueError:
++            self.skipTest("nexto_packed built-in obs profile not in this schema build")
++        spec = with_state_output(base)
++        ObsSpec.from_dict(spec)
++        self.assertEqual([o["name"] for o in spec["outputs"]], ["q", "kvp", "state"])
++        self.assertEqual(len(base["outputs"]), 2)
++        self.assertEqual(spec["outputs"][0], base["outputs"][0])
++        self.assertEqual(spec["outputs"][1], base["outputs"][1])
++        self.assertEqual(spec["outputs"][2]["shape"]["sizes"], [2, STATE_DIM])
++        sec = spec["sections"][-1]
++        self.assertTrue(sec["team_mirror"])
++        self.assertEqual(sec["frame"], "team_mirror")
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_train_d3.py b/tests/test_train_d3.py
+index 3d13b9f..df68e4b 100644
+--- a/tests/test_train_d3.py
++++ b/tests/test_train_d3.py
+@@ -19,30 +19,36 @@ import train_d3_1v1 as td  # noqa: E402
+ N = 3
+ 
+ 
+-def obs_for(step: int, salt: float = 0.0) -> dict[str, torch.Tensor]:
++def obs_for(step: int, salt: float = 0.0, *, legacy: bool = False) -> dict[str, torch.Tensor]:
+     q = torch.full((N, 2, td.NEXTO_Q_DIM), float(step) + salt)
+     q[:, 1] += 0.5
+     q += torch.arange(N, dtype=torch.float32).view(N, 1, 1)
+-    kv = torch.zeros((N, 2, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM))
+-    return {"q": q, "kv": kv}
++    pattern = torch.linspace(-1.0, 1.0, td.PACKED_KV_DIM)
++    kvp = pattern.expand(N, 2, -1).clone() * (float(step) + salt + 1.0)
++    kvp += torch.arange(N, dtype=torch.float32).view(N, 1, 1) * 0.125
++    if legacy:
++        from python.rl_arch import unpack_kv
++        return {"q": q, "kv": unpack_kv(kvp)}
++    return {"q": q, "kvp": kvp}
+ 
+ 
+ class FakeEnv:
+-    def __init__(self, truncate_at: dict[int, list[int]]) -> None:
++    def __init__(self, truncate_at: dict[int, list[int]], *, legacy: bool = False) -> None:
+         self.count = N
+         self.collect_final_obs = True
+         self.t = 0
+         self.truncate_at = truncate_at
+-        self.obs = obs_for(0)
+-        self.terminal_obs = obs_for(0, salt=100.0)
++        self.legacy = legacy
++        self.obs = obs_for(0, legacy=legacy)
++        self.terminal_obs = obs_for(0, salt=100.0, legacy=legacy)
+ 
+     def step(self, actions):
+         self.t += 1
+         trunc = torch.zeros(N, dtype=torch.uint8)
+         for i in self.truncate_at.get(self.t, []):
+             trunc[i] = 1
+-        self.terminal_obs = obs_for(self.t, salt=100.0)
+-        self.obs = obs_for(self.t)
++        self.terminal_obs = obs_for(self.t, salt=100.0, legacy=self.legacy)
++        self.obs = obs_for(self.t, legacy=self.legacy)
+         return NS(obs=self.obs, rewards=torch.zeros((N, 2)),
+                   terminated=torch.zeros(N, dtype=torch.uint8), truncated=trunc)
+ 
+@@ -62,17 +68,32 @@ class FakeModel:
+ class RolloutBootstrapTest(unittest.TestCase):
+     def test_next_values_match_reference_three_forward_rule(self):
+         t_steps = 5
+-        env = FakeEnv({2: [1], 5: [0, 2]})
+         model = FakeModel()
+-        buf = td.RolloutStorage(t_steps, N, torch.device("cpu"))
+-        td.collect_rollout_fast(env, model, buf, None)
+-        for t in range(t_steps):
+-            v_next = model.value(td._seat_obs(obs_for(t + 1))).reshape(N, 2)
+-            v_term = model.value(td._seat_obs(obs_for(t + 1, 100.0))).reshape(N, 2)
+-            trunc = buf.truncated[t].bool().unsqueeze(-1)
+-            expected = torch.where(trunc, v_term, v_next)
+-            torch.testing.assert_close(buf.next_values[t], expected)
+-        self.assertEqual(int(buf.truncated.sum()), 3)
++        for legacy in (False, True):
++            with self.subTest(legacy=legacy):
++                env = FakeEnv({2: [1], 5: [0, 2]}, legacy=legacy)
++                buf = td.RolloutStorage(t_steps, N, torch.device("cpu"))
++                td.collect_rollout_fast(env, model, buf, None)
++                for t in range(t_steps):
++                    v_next = model.value(td._seat_obs(obs_for(t + 1, legacy=legacy))).reshape(N, 2)
++                    v_term = model.value(td._seat_obs(obs_for(t + 1, 100.0, legacy=legacy))).reshape(N, 2)
++                    trunc = buf.truncated[t].bool().unsqueeze(-1)
++                    expected = torch.where(trunc, v_term, v_next)
++                    torch.testing.assert_close(buf.next_values[t], expected)
++                self.assertEqual(int(buf.truncated.sum()), 3)
++
++    def test_rollout_stores_packed_obs_fp16_for_native_and_legacy(self):
++        t_steps = 4
++        for legacy in (False, True):
++            with self.subTest(legacy=legacy):
++                buf = td.RolloutStorage(t_steps, N, torch.device("cpu"))
++                self.assertEqual(buf.kvp.dtype, td.OBS_DTYPE)
++                self.assertEqual(buf.q.dtype, td.OBS_DTYPE)
++                td.collect_rollout_fast(FakeEnv({}, legacy=legacy), FakeModel(), buf, None)
++                for t in range(t_steps):
++                    ref = obs_for(t)
++                    torch.testing.assert_close(buf.q[t], ref["q"].to(td.OBS_DTYPE), atol=0, rtol=0)
++                    torch.testing.assert_close(buf.kvp[t], ref["kvp"].to(td.OBS_DTYPE), atol=0, rtol=0)
+ 
+ 
+ 
+@@ -115,10 +136,162 @@ class HighVramFlagTest(unittest.TestCase):
+     def test_presets_and_explicit_override(self):
+         a = td.parse_args([])
+         self.assertEqual((a.rollout_steps, a.pool_size), (32, 8))
++        self.assertEqual(a.obs_profile, "auto")
+         b = td.parse_args(["--high-vram"])
+         self.assertEqual((b.rollout_steps, b.pool_size), (64, 32))
+         c = td.parse_args(["--high-vram", "--rollout-steps", "48"])
+         self.assertEqual((c.rollout_steps, c.pool_size), (48, 32))
++        self.assertEqual(td.parse_args(["--obs-profile", "nexto"]).obs_profile, "nexto")
++        self.assertEqual(td.parse_args(["--obs-profile", "nexto_packed"]).obs_profile, "nexto_packed")
++
++
++class PackedObsHelpersTest(unittest.TestCase):
++    def test_obs_kvp_returns_native_view_and_packs_legacy(self):
++        native = obs_for(3)
++        self.assertIs(td._obs_kvp(native), native["kvp"])
++        legacy = obs_for(3, legacy=True)
++        torch.testing.assert_close(td._obs_kvp(legacy), native["kvp"], atol=0, rtol=0)
++
++    def test_seat_obs_accepts_packed_and_legacy_obs(self):
++        native = obs_for(2)
++        seat = td._seat_obs(native)
++        self.assertEqual(set(seat), {"q", "kvp"})
++        self.assertEqual(tuple(seat["kvp"].shape), (N * 2, td.PACKED_KV_DIM))
++        torch.testing.assert_close(seat["kvp"], native["kvp"].reshape(N * 2, -1))
++        legacy = obs_for(2, legacy=True)
++        old = td._seat_obs(legacy)
++        self.assertEqual(set(old), {"q", "kv"})
++        self.assertEqual(tuple(old["kv"].shape), (N * 2, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM))
++        torch.testing.assert_close(td.pack_kv(old["kv"]), seat["kvp"], atol=0, rtol=0)
++
++    def test_extract_kinematics_matches_for_packed_and_full_kv(self):
++        torch.manual_seed(7)
++        q = torch.randn(N, 2, td.NEXTO_Q_DIM)
++        q[..., 20] = torch.rand(N, 2)
++        kv = torch.randn(N, 2, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM)
++        packed = td._extract_nexto_kinematics(q, td.pack_kv(kv))
++        full = td._extract_nexto_kinematics(q, kv)
++        for a, b in zip(packed, full):
++            torch.testing.assert_close(a, b, atol=0, rtol=0)
++
++    def test_snapshot_actor_reads_packed_or_full_kv(self):
++        q = torch.randn(6, td.NEXTO_Q_DIM)
++        kv = torch.randn(6, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM)
++        kvp = td.pack_kv(kv)
++
++        class Recorder:
++            def __init__(self) -> None:
++                self.obs = None
++
++            def act_and_value(self, obs):
++                self.obs = obs
++                b = obs["q"].shape[0]
++                return torch.zeros(b, dtype=torch.int64), None, None
++
++        for kv_in, key in ((kvp, "kvp"), (kv, "kv")):
++            rec = Recorder()
++            with torch.no_grad():
++                td.SnapshotActor(rec, None).act(q, kv_in)
++            self.assertEqual(set(rec.obs), {"q", key})
++            expected = (6, td.PACKED_KV_DIM) if key == "kvp" else (6, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM)
++            self.assertEqual(tuple(rec.obs[key].shape), expected)
++
++    def test_nexto_opponent_unpacks_packed_obs_for_torchscript(self):
++        torch.manual_seed(12)
++        from python.rl_arch import PAD_FIELDS
++        q = torch.randn(5, td.NEXTO_Q_DIM)
++        kv = torch.zeros(5, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM)
++        kv[:, :3] = torch.randn(5, 3, td.NEXTO_KV_DIM)
++        kv[:, 3:, 4] = 1.0
++        for field in PAD_FIELDS:
++            kv[:, 3:, field] = torch.randn(5, 34)
++        kvp = td.pack_kv(kv)
++        seen: dict[str, torch.Tensor] = {}
++
++        class Actor:
++            def __call__(self, inputs):
++                q_in, kv_in, _mask = inputs
++                seen["q"], seen["kv"] = q_in, kv_in
++                return torch.zeros(q_in.shape[0], 90), None
++
++        opp = td.NextoOpponent.__new__(td.NextoOpponent)
++        opp.actor = Actor()
++        opp.deterministic = True
++        acts = opp.act(q, kvp)
++        self.assertEqual(acts.shape, (5,))
++        self.assertEqual(tuple(seen["kv"].shape), (5, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM))
++        torch.testing.assert_close(seen["kv"], kv, atol=0, rtol=0)
++
++
++class ProfileObsSelectionTest(unittest.TestCase):
++    def test_resolve_auto_prefers_packed_when_schema_provides_it(self):
++        from python import d3_dribble_profile as d3p
++        from python.rl_schema import make_obs_profile
++
++        try:
++            make_obs_profile("nexto_packed")
++        except ValueError:
++            available = False
++        else:
++            available = True
++        self.assertEqual(d3p.resolve_obs_profile("auto"), "nexto_packed" if available else "nexto")
++        self.assertEqual(d3p.resolve_obs_profile("nexto"), "nexto")
++        if available:
++            self.assertEqual(d3p.resolve_obs_profile("nexto_packed"), "nexto_packed")
++            for with_state, names in ((False, ["q", "kvp"]), (True, ["q", "kvp", "state"])):
++                profile = td.build_d3_profile(
++                    count=2, rollout_steps=2, updates=1, soccar_dir="unused", with_state=with_state
++                )
++                obs = profile.to_dict()["observation"]
++                self.assertEqual(obs["profile"], "custom")
++                self.assertEqual([o["name"] for o in obs["obs_spec"]["outputs"]], names)
++        else:
++            with self.assertRaises(ValueError):
++                d3p.resolve_obs_profile("nexto_packed")
++
++    def test_legacy_nexto_profile_is_unchanged(self):
++        profile = td.build_d3_profile(
++            count=2, rollout_steps=2, updates=1, soccar_dir="unused", obs_profile="nexto"
++        )
++        self.assertEqual(profile.to_dict()["observation"], {"profile": "nexto", "obs_spec": None})
++        state = td.build_d3_profile(
++            count=2, rollout_steps=2, updates=1, soccar_dir="unused",
++            with_state=True, obs_profile="nexto",
++        )
++        names = [o["name"] for o in state.to_dict()["observation"]["obs_spec"]["outputs"]]
++        self.assertEqual(names, ["q", "kv", "state"])
++
++    def test_packed_branch_appends_state_on_packed_spec(self):
++        from unittest import mock
++        from python import d3_dribble_profile as d3p
++        from python.rewards import with_state_output
++        from python.rl_schema import make_obs_profile
++
++        try:
++            make_obs_profile("nexto_packed")
++        except ValueError:
++            pass
++        else:
++            self.skipTest("real nexto_packed schema is present")
++        real_make = d3p.make_obs_profile
++        seen: list[str] = []
++
++        def stub(name: str) -> dict:
++            seen.append(name)
++            return real_make("nexto") if name == "nexto_packed" else real_make(name)
++
++        # Stub the missing engine schema: the branch must still ask for the
++        # packed spec first, then append the state output onto that spec.
++        with mock.patch.object(d3p, "make_obs_profile", side_effect=stub):
++            profile = td.build_d3_profile(
++                count=2, rollout_steps=2, updates=1, soccar_dir="unused",
++                with_state=True, obs_profile="nexto_packed",
++            )
++        self.assertEqual(seen[0], "nexto_packed")
++        obs = profile.to_dict()["observation"]
++        self.assertEqual(obs["profile"], "custom")
++        self.assertEqual([o["name"] for o in obs["obs_spec"]["outputs"]], ["q", "kv", "state"])
++        self.assertEqual(obs["obs_spec"], with_state_output(real_make("nexto")))
+ 
+ 
+ class OpponentMaskTest(unittest.TestCase):
+diff --git a/tools/check_goals.py b/tools/check_goals.py
+index a3de09c..5561825 100644
+--- a/tools/check_goals.py
++++ b/tools/check_goals.py
+@@ -47,7 +47,8 @@ def main() -> None:
+     blue_net = orange_net = dev_ok = dev_bad = py_ok = py_bad = 0
+     for _ in range(args.steps):
+         obs = env.obs
+-        a_blue = nexto.act(obs["q"][:, 0], obs["kv"][:, 0])
++        kv = obs["kvp"] if "kvp" in obs else obs["kv"]
++        a_blue = nexto.act(obs["q"][:, 0], kv[:, 0])
+         acts = torch.stack((a_blue, torch.full_like(a_blue, idle)), dim=1)
+         out = env.step(acts)
+         nxt = out.obs[STATE_OUTPUT].float()
+diff --git a/tools/check_obs_parity.py b/tools/check_obs_parity.py
+index b33d7e7..cb2e241 100644
+--- a/tools/check_obs_parity.py
++++ b/tools/check_obs_parity.py
+@@ -61,8 +61,10 @@ def arena_from_raw(blue_seat_row: np.ndarray) -> no.ArenaObs:
+ 
+ 
+ def make_env(args, obs_profile: str | None) -> RLTrainEnv:
++    # This checker compares the full legacy ``kv [37,24]`` against the CPU mirror;
++    # the trainer's packed profile is covered by the packed parity check instead.
+     profile = build_d3_profile(soccar_dir=args.soccar, count=args.count,
+-                               ticks=8, seed=args.seed)
++                               ticks=8, seed=args.seed, obs_profile="nexto")
+     if obs_profile is None:
+         return RLTrainEnv.from_profile(profile)
+     return RLTrainEnv.from_profile(profile, obs_profile=obs_profile)
+diff --git a/tools/check_reward_state.py b/tools/check_reward_state.py
+index fc706bf..a4ca57d 100644
+--- a/tools/check_reward_state.py
++++ b/tools/check_reward_state.py
+@@ -1,6 +1,7 @@
+ """GPU check for the Python reward stack's ``state`` obs output.
+ 
+-1. q/kv from the nexto+state custom spec match the plain nexto profile exactly.
++1. q and kv/kvp from the state-augmented (packed when available) spec match
++   the plain profile exactly.
+ 2. state values are sane (mirroring, boost range, touch timer).
+ 3. Times the reward stack per step at the training N, nyaa~
+ """
+@@ -34,9 +35,11 @@ def check_parity(soccar: str, count: int, steps: int) -> None:
+     for _ in range(steps):
+         act = torch.randint(0, 90, (count, 2), device="cuda", generator=gen, dtype=torch.int64)
+         oa, ob = a.step(act).obs, b.step(act).obs
+-        for k in ("q", "kv"):
++        keys = ("q", "kvp") if "kvp" in oa else ("q", "kv")
++        for k in keys:
+             worst = max(worst, float((oa[k].float() - ob[k].float()).abs().max()))
+-    print(f"q/kv parity over {steps} steps x {count} arenas: worst abs diff {worst:.3g}")
++    kv_name = "kvp" if "kvp" in oa else "kv"
++    print(f"q/{kv_name} parity over {steps} steps x {count} arenas: worst abs diff {worst:.3g}")
+     assert worst == 0.0, "state output changed the policy observation"
+     s = b.obs[STATE_OUTPUT].float()
+     mirror = float((s[:, 0, 1] + s[:, 1, 1]).abs().max())
+diff --git a/tools/profile_train.py b/tools/profile_train.py
+index 2fc162d..7839a54 100644
+--- a/tools/profile_train.py
++++ b/tools/profile_train.py
+@@ -53,7 +53,7 @@ def rollout(env, model, buf, amp, tm: Timer) -> None:
+     for t in range(buf.t_steps):
+         tm.start("rollout: obs copy + pack")
+         buf.q[t].copy_(cur["q"])
+-        buf.kvp[t].copy_(td.pack_kv(cur["kv"]))
++        buf.kvp[t].copy_(td._obs_kvp(cur))
+         tm.stop()
+         tm.start("rollout: policy forward + sample")
+         with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp):
+diff --git a/tools/train_d3_1v1.py b/tools/train_d3_1v1.py
+index 26a71e8..84931c4 100644
+--- a/tools/train_d3_1v1.py
++++ b/tools/train_d3_1v1.py
+@@ -34,7 +34,12 @@ ROOT = Path(__file__).resolve().parents[1]
+ if str(ROOT) not in sys.path:
+     sys.path.insert(0, str(ROOT))
+ 
+-from python.d3_dribble_profile import REWARD_TERM_NAMES, build_d3_profile, build_d3_schedule
++from python.d3_dribble_profile import (
++    OBS_PROFILE_CHOICES,
++    REWARD_TERM_NAMES,
++    build_d3_profile,
++    build_d3_schedule,
++)
+ from python.rl_arch import (
+     ACTION_DIM_90,
+     NEXTO_KV_DIM,
+@@ -65,15 +70,23 @@ def _extract_nexto_kinematics(
+     Returns ``(car_pos, ball_pos, ball_vel, car_ball_dist, on_ground, boost)``
+     each with leading shape ``[N, 2, ...]`` in each seat's team-mirrored frame
+     (own goal at ``y = -5120``, opponent goal at ``y = +5120``).
++
++    ``kv`` may be native packed ``[..., 242]`` or legacy full ``[..., 37, 24]``.
+     """
+     car_pos = q[..., 5:8] * 2300.0
+     fwd = q[..., 11:14]
+     on_ground = q[..., 22] > 0.5
+     boost = q[..., 20] * 100.0
+ 
+-    # Ball token is always kv[:, :, 2] in yaw-local frame (theta = atan2(fwd.x, fwd.y)).
+-    ball_rel_yaw = kv[..., 2, 5:8] * 2300.0
+-    ball_vel_yaw = kv[..., 2, 8:11] * 2300.0
++    # Ball token is token 2 in yaw-local frame (theta = atan2(fwd.x, fwd.y));
++    # packed kvp starts with the 3 full 24-float tokens flattened.
++    ball_token = (
++        kv[..., 2 * NEXTO_KV_DIM : 3 * NEXTO_KV_DIM]
++        if kv.shape[-1] == PACKED_KV_DIM
++        else kv[..., 2, :]
++    )
++    ball_rel_yaw = ball_token[..., 5:8] * 2300.0
++    ball_vel_yaw = ball_token[..., 8:11] * 2300.0
+     car_ball_dist = torch.linalg.vector_norm(ball_rel_yaw, dim=-1)
+ 
+     theta = torch.atan2(fwd[..., 0], fwd[..., 1])
+@@ -139,8 +152,14 @@ class SnapshotActor:
+ 
+     @torch.no_grad()
+     def act(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
++        """Act from legacy full ``kv [B,37,24]`` or native packed ``kvp [B,242]``."""
++        obs = (
++            {"q": q.float(), "kvp": kv.float()}
++            if kv.shape[-1] == PACKED_KV_DIM
++            else {"q": q.float(), "kv": kv.float()}
++        )
+         with torch.autocast("cuda", enabled=self.amp_dtype is not None, dtype=self.amp_dtype or torch.float32):
+-            return self.model.act_and_value({"q": q.float(), "kv": kv.float()})[0]
++            return self.model.act_and_value(obs)[0]
+ 
+ 
+ class PyRewards:
+@@ -194,15 +213,30 @@ class RolloutStorage:
+ 
+ 
+ def _seat_obs(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
++    """Per-seat policy obs: native packed ``kvp`` when present, else legacy full ``kv``."""
+     q = obs["q"]
+-    kv = obs["kv"]
+     n = q.shape[0]
++    kvp = obs.get("kvp")
++    if kvp is not None:
++        return {
++            "q": q.reshape(n * 2, NEXTO_Q_DIM).float(),
++            "kvp": kvp.reshape(n * 2, PACKED_KV_DIM).float(),
++        }
++    kv = obs["kv"]
+     return {
+         "q": q.reshape(n * 2, NEXTO_Q_DIM).float(),
+         "kv": kv.reshape(n * 2, NEXTO_KV_TOKENS, NEXTO_KV_DIM).float(),
+     }
+ 
+ 
++def _obs_kvp(obs: dict[str, torch.Tensor]) -> torch.Tensor:
++    """Packed kv ``[N,2,242]``: native ``kvp`` view directly, or legacy ``kv`` via pack_kv."""
++    kvp = obs.get("kvp")
++    if kvp is not None:
++        return kvp
++    return pack_kv(obs["kv"])
++
++
+ def _packed_seat_obs(q: torch.Tensor, kvp: torch.Tensor) -> dict[str, torch.Tensor]:
+     n = q.shape[0]
+     return {"q": q.reshape(n * 2, NEXTO_Q_DIM).float(), "kvp": kvp.reshape(n * 2, PACKED_KV_DIM).float()}
+@@ -261,8 +295,11 @@ def collect_rollout_fast(
+ 
+     graphed = getattr(model, "cudagraphs", False)
+     for t in range(buf.t_steps):
++        cur_kvp = _obs_kvp(cur_obs)
++        # Native packed obs has only q+kvp; legacy nexto keeps full kv for callers/tests.
++        cur_kv = cur_obs.get("kv", cur_kvp)
+         buf.q[t].copy_(cur_obs["q"])
+-        buf.kvp[t].copy_(pack_kv(cur_obs["kv"]))
++        buf.kvp[t].copy_(cur_kvp)
+ 
+         if graphed:
+             torch.compiler.cudagraph_mark_step_begin()
+@@ -274,7 +311,7 @@ def collect_rollout_fast(
+             if hasattr(opp, "act_obs"):
+                 act_2d[lo:hi, 1] = opp.act_obs(cur_obs, lo, hi)
+             else:
+-                act_2d[lo:hi, 1] = opp.act(cur_obs["q"][lo:hi, 1], cur_obs["kv"][lo:hi, 1])
++                act_2d[lo:hi, 1] = opp.act(cur_obs["q"][lo:hi, 1], cur_kv[lo:hi, 1])
+         for lo, hi, opp in opponents or ():
+             if hasattr(opp, "observe"):
+                 opp.observe(act_2d[lo:hi])
+@@ -451,7 +488,7 @@ def evaluate_policy(
+     for _ in range(steps):
+         obs = eval_env.obs
+         car_pos, ball_pos, ball_vel, dist, on_ground, _ = _extract_nexto_kinematics(
+-            obs["q"], obs["kv"]
++            obs["q"], _obs_kvp(obs)
+         )
+ 
+         # Ground dribble: on ground, ball close & elevated onto roof/hood
+@@ -502,8 +539,12 @@ def evaluate_policy(
+                 act, _, _ = model.act_and_value(_seat_obs(obs), deterministic=False)
+                 act_2d = act.reshape(n, 2).contiguous()
+             else:
+-                blue_obs = {"q": obs["q"][:, 0], "kv": obs["kv"][:, 0]}
+-                orange_obs = {"q": obs["q"][:, 1], "kv": obs["kv"][:, 1]}
++                if "kvp" in obs:
++                    blue_obs = {"q": obs["q"][:, 0], "kvp": obs["kvp"][:, 0]}
++                    orange_obs = {"q": obs["q"][:, 1], "kvp": obs["kvp"][:, 1]}
++                else:
++                    blue_obs = {"q": obs["q"][:, 0], "kv": obs["kv"][:, 0]}
++                    orange_obs = {"q": obs["q"][:, 1], "kv": obs["kv"][:, 1]}
+                 act_b, _, _ = model.act_and_value(blue_obs, deterministic=False)
+                 if hasattr(opponent, "act_obs"):
+                     act_o = opponent.act_obs(obs, 0, n)
+@@ -586,6 +627,9 @@ def _save_checkpoint(
+ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+     p = argparse.ArgumentParser(description="Train Diamond 3 1v1 StrikerNet bot.")
+     p.add_argument("--soccar", default="collision_meshes/soccar")
++    p.add_argument("--obs-profile", choices=OBS_PROFILE_CHOICES, default="auto",
++                   help="auto = native nexto_packed when available else legacy nexto; "
++                        "nexto keeps full kv for A/B")
+     p.add_argument("--count", type=int, default=32768, help="Parallel training arenas N")
+     p.add_argument("--eval-count", type=int, default=256, help="Parallel eval arenas")
+     p.add_argument("--rollout-steps", type=int, default=None, help="Steps per arena per update (32; 64 with --high-vram)")
+@@ -693,6 +737,7 @@ def main(argv: list[str] | None = None) -> None:
+         n_blocks=args.n_blocks,
+         checkpoint_dir=str(ckpt_dir),
+         with_state=args.rewards is not None,
++        obs_profile=args.obs_profile,
+     )
+     profile.save(ckpt_dir / "profile.json")
+ 
+@@ -708,6 +753,7 @@ def main(argv: list[str] | None = None) -> None:
+         d_model=args.d_model,
+         d_pad=args.d_pad,
+         n_blocks=args.n_blocks,
++        obs_profile=args.obs_profile,
+     )
+     eval_env = RLTrainEnv.from_profile(eval_profile)
+     # Match-focused eval mix (kickoff + aerial + backboard + slow_ball + corner + roof_ball)
