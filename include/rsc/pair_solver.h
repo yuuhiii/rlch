@@ -312,9 +312,9 @@ RSC_HD inline int32_t add_contact(Sys &s, const RowWork &work, Vec3 n,
   return index;
 }
 
-template <class Sys> RSC_HD inline float resolve_push(Sys &s, Row &r) {
+template <class Sys> RSC_HD inline bool resolve_push(Sys &s, Row &r) {
   if (r.rhs_pen == 0.f)
-    return 0.f;
+    return false;
   float delta = r.rhs_pen;
   float dv1 = 0.f;
   float dv2 = 0.f;
@@ -348,7 +348,7 @@ template <class Sys> RSC_HD inline float resolve_push(Sys &s, Row &r) {
       s.bodies[r.b].turn += c2 * delta;
     }
   }
-  return delta * (1.f / r.jac);
+  return delta != 0.f;
 }
 
 template <class Sys, class RowType>
@@ -387,15 +387,99 @@ RSC_HD inline void resolve_row(Sys &s, RowType &r, Vec3 t2, Vec3 c2,
   }
 }
 
+template <class Sys>
+RSC_HD inline void solve_one_body_push(Sys &s, float inv_mass) {
+  Vec3 push = s.bodies[0].push;
+  Vec3 turn = s.bodies[0].turn;
+  for (int32_t it = 0; it < kIterations; ++it) {
+    bool changed = false;
+    for (int32_t i = 0; i < s.num_contacts; ++i) {
+      Row &r = s.contacts[i];
+      if (r.rhs_pen == 0.f)
+        continue;
+      const float dv1 = dot(r.n1, push) + dot(r.t1, turn);
+      float delta = r.rhs_pen - dv1 * r.jac;
+      const float sum = r.applied_push + delta;
+      if (sum < 0.f) {
+        delta = -r.applied_push;
+        r.applied_push = 0.f;
+      } else {
+        r.applied_push = sum;
+      }
+      push += (r.n1 * inv_mass) * delta;
+      turn += r.c1 * delta;
+      if (delta != 0.f)
+        changed = true;
+    }
+    if (!changed)
+      break;
+  }
+  s.bodies[0].push = push;
+  s.bodies[0].turn = turn;
+}
+
+template <class Sys> RSC_HD inline void solve_one_body(Sys &s) {
+  const float inv_mass = s.bodies[0].inv_mass;
+  if (s.has_pen)
+    solve_one_body_push(s, inv_mass);
+  Vec3 dlin = s.bodies[0].dlin;
+  Vec3 dang = s.bodies[0].dang;
+  for (int32_t it = 0; it < kIterations; ++it) {
+    for (int32_t i = 0; i < s.num_contacts; ++i) {
+      Row &r = s.contacts[i];
+      if ((r.flags & kRowSpecial) != 0u)
+        continue;
+      const float dv1 = dot(r.n1, dlin) + dot(r.t1, dang);
+      float delta = r.rhs - dv1 * r.jac;
+      const float sum = r.applied + delta;
+      if (sum < 0.f) {
+        delta = -r.applied;
+        r.applied = 0.f;
+      } else {
+        r.applied = sum;
+      }
+      dlin += (r.n1 * inv_mass) * delta;
+      dang += r.c1 * delta;
+    }
+    for (int32_t i = 0; i < s.num_frictions; ++i) {
+      FrictionRow &f = s.frictions[i];
+      const float total = s.contacts[f.contact].applied;
+      if (total <= 0.f)
+        continue;
+      const float limit = f.friction * total;
+      const float dv1 = dot(f.n1, dlin) + dot(f.t1, dang);
+      float delta = f.rhs - dv1 * f.jac;
+      const float sum = f.applied + delta;
+      if (sum < -limit) {
+        delta = -limit - f.applied;
+        f.applied = -limit;
+      } else if (sum > limit) {
+        delta = limit - f.applied;
+        f.applied = limit;
+      } else {
+        f.applied = sum;
+      }
+      dlin += (f.n1 * inv_mass) * delta;
+      dang += f.c1 * delta;
+    }
+  }
+  s.bodies[0].dlin = dlin;
+  s.bodies[0].dang = dang;
+}
+
 template <class Sys> RSC_HD inline void solve(Sys &s) {
+  if constexpr (Sys::kMaxBodiesCap == 1) {
+    solve_one_body(s);
+    return;
+  }
   if (s.has_pen) {
     for (int32_t it = 0; it < kIterations; ++it) {
-      float residual = 0.f;
+      bool changed = false;
       for (int32_t i = 0; i < s.num_contacts; ++i) {
-        const float r = resolve_push(s, s.contacts[i]);
-        residual = residual > r * r ? residual : r * r;
+        if (resolve_push(s, s.contacts[i]))
+          changed = true;
       }
-      if (residual <= 0.f || it >= kIterations - 1)
+      if (!changed)
         break;
     }
   }
