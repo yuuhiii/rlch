@@ -320,6 +320,10 @@ step_match_cold_warp_tick(ArenaScratch<C> &ws, const Shared &shared,
     world::gather_car_world_into(ws.a.cars[lane], shared.cfg, shared.arena,
                                  shared.bp, ws.wl[lane], &ws.clo[lane],
                                  &ws.chi[lane], tri_manifolds(ws)[lane]);
+  } else if (lane < num_cars) {
+    ws.hc[lane] = pair::HitContact{};
+    ws.wl[lane].count = 0;
+    ws.wl[lane].overflow = 0;
   }
   __syncwarp();
   if (lane == 0)
