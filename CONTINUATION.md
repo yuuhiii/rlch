@@ -200,3 +200,18 @@ Immediate next step: the car-vs-triangle narrowphase (the rest of M3c).
     - `N=4096`: `[1car] 7,003,590`, `[1v1] 4,158,254` agent-steps/s (`2,079,127` env-steps/s)
     - `N=16384`: `[1car] 8,323,653`, `[1v1] 9,118,731` agent-steps/s (`4,559,366` env-steps/s, `36.47M` phys-ticks/s)
     - `N=32768`: `[1car] 9,928,866`, `[1v1] 8,198,861` agent-steps/s (`4,099,430` env-steps/s)
+
+## Multi-car oracle (1v1 / 2v2 / 3v3)
+
+- Generator `tools/oracle_match.cpp` (target `oracle_match`, needs `RSC_ORACLE_SRC` and `RSC_ORACLE_LIB`), test `tests/test_match.cpp` (target `test_match`), shared binary format `tests/match_oracle_format.h`.
+- Usage: `oracle_match <mesh root> <count> <out> [seed=42] [cars_per_team=2 (1..3)] [level=0 drive | 1 random controls+jump/boost/handbrake] [ticks=120] [scenario=-1 | 0 kickoff | 1 cluster | 2 scatter]`.
+- Car order is blue cars first, then orange, in AddCar order. This matches `step_match_tick<C>(a, ctrls, sh, C / 2, C)`.
+- Events per car per tick: touch, bumper, victim, demo bumper, demo victim. The test compares touch, bump (bumper) and demo (demo bumper) plus the demoed state, and reports them as oracle/engine/mismatch.
+- Test: `test_match <soccar dir> <bin> [dump_idx | -2]`. `-2` lists failing trajectories with the first bad tick, and a trajectory index dumps per-tick errors. Pass gate is car and ball position under 15 uu for all ticks (cars stop being compared once demoed).
+- `ctest` entry `match` is registered only when `-DRSC_MATCH_ORACLE=<bin>` is given. Data lives in `E:/rl-bot/build/data/match_{1v1,2v2,3v3}_l0.bin` and `match_2v2_l1.bin` (300 trajectories, seed 42, 120 ticks).
+- First results (engine at commit 3b1f637, 300 trajectories each, level 0):
+  - 1v1: 296/300 (cluster 104/108), bump events 42 oracle vs 41 engine.
+  - 2v2: 241/300 (kickoff 93/93, scatter 102/105, cluster 46/102), bumps 177 oracle vs 108 engine, demo state mismatches 323.
+  - 3v3: 217/300 (kickoff 106/106, scatter 99/102, cluster 12/92), bumps 397 vs 230.
+  - 2v2 level 1: 258/300 (cluster 48/88).
+- Findings: single-car interactions and sparse play match; dense multi-car pile-ups (cluster) are the gap. Raising `kPairCap` to all C(C,2) pairs in a scratch copy changed nothing, so the pair cap is not the cause. In 2v2 trajectory 88, car 0 takes a large collision impulse around tick 4-8 that the engine resolves with a different magnitude and direction (oracle v=(1119,888,180) vs engine (750,441,-2) at t=8) while the oracle flags no bump. Next: dump the oracle car-car manifolds and solver order for that tick (as done for car-ball with `oracle_hit` dump mode), and check Bullet island and manifold ordering for 3 or more interacting bodies.
