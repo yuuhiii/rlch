@@ -42,10 +42,14 @@ Run a tiny two-update smoke (needs a CUDA GPU and the built extension)::
 from __future__ import annotations
 
 import argparse
+import importlib
+import inspect
+import json
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Mapping
 
 import torch
 import torch.nn as nn
@@ -63,6 +67,7 @@ from python.rl_trainer import (  # noqa: E402
     StepResult,
     compute_gae,
     loss_mask,
+    resolve_profile_object,
     team_reward,
 )
 
@@ -176,7 +181,11 @@ def collect_rollout(
     n = env.count
     seats = 2 * n
     obs_dim = buf.obs.shape[-1]
+    obs_adapter = getattr(args, "obs_adapter", None)
+    action_adapter = getattr(args, "action_adapter", None)
     feat = env.flatten_obs(env.obs)  # [N, 2, F] current observation
+    if callable(obs_adapter):
+        feat = obs_adapter(feat)
     cur_values = model.value(feat.reshape(seats, obs_dim)).reshape(n, 2)
 
     for t in range(args.rollout_steps):
@@ -192,6 +201,8 @@ def collect_rollout(
         # the extension. Shape/dtype/layout required by TrainStepper.step:
         # contiguous float32 CUDA [N, 2, 8].
         controls = torch.tanh(raw).contiguous()
+        if callable(action_adapter):
+            controls = action_adapter(controls)
         out: StepResult = env.step(controls)
 
         # Persistent ext views are overwritten by the next step: copy now.
@@ -203,6 +214,8 @@ def collect_rollout(
 
         # out.obs is post-reset for done rows; it is the next state for live rows.
         feat = env.flatten_obs(out.obs)
+        if callable(obs_adapter):
+            feat = obs_adapter(feat)
         v_next = model.value(feat.reshape(seats, obs_dim)).reshape(n, 2)
 
         # Bootstrap value for GAE at step t. Terminated rows ignore next_values,
@@ -211,6 +224,8 @@ def collect_rollout(
         bootstrap = v_next
         if env.collect_final_obs:
             term_feat = env.flatten_obs(env.terminal_obs)
+            if callable(obs_adapter):
+                term_feat = obs_adapter(term_feat)
             v_term = model.value(term_feat.reshape(seats, obs_dim)).reshape(n, 2)
             bootstrap = torch.where(
                 out.truncated.bool().unsqueeze(-1), v_term, v_next
@@ -285,53 +300,573 @@ def ppo_update(
 
 
 # ---------------------------------------------------------------------------
+# Profile integration: CLI defaults/load/dump and policy/adapters
+# ---------------------------------------------------------------------------
+
+_CLI_DEFAULTS = {
+    "soccar": "collision_meshes/soccar",
+    "obs_profile": "raw_flat",
+    "reward_profile": "nexto",
+    "reset_profile": "default",
+    "count": 16,
+    "rollout_steps": 16,
+    "updates": 4,
+    "epochs": 2,
+    "minibatch_size": 128,
+    "hidden": 128,
+    "lr": 3e-4,
+    "gamma": 0.99,
+    "lam": 0.95,
+    "clip_eps": 0.2,
+    "vf_coef": 0.5,
+    "ent_coef": 0.01,
+    "grad_clip": 0.5,
+    "ticks": 8,
+    "max_episode_steps": 900,
+    "max_steps_since_touch": 225,
+    "collect_final_obs": True,
+    "seed": 0,
+    "device_index": 0,
+    "smoke": False,
+    "profile": None,
+    "profile_dump_json": None,
+}
+_PROFILE_CLI_ALIASES = {
+    "soccar_dir": "soccar",
+    "learning_rate": "lr",
+    "minibatch": "minibatch_size",
+    "rollout_length": "rollout_steps",
+    "rollout_horizon": "rollout_steps",
+    "num_envs": "count",
+    "n_envs": "count",
+    "n_env": "count",
+}
+_CLI_INT_KEYS = {
+    "count", "rollout_steps", "updates", "epochs", "minibatch_size", "hidden",
+    "ticks", "max_episode_steps", "max_steps_since_touch", "seed", "device_index",
+}
+_CLI_FLOAT_KEYS = {
+    "lr", "gamma", "lam", "clip_eps", "vf_coef", "ent_coef", "grad_clip",
+}
+_CLI_STR_KEYS = {"soccar", "obs_profile", "reward_profile", "reset_profile"}
+_PROFILE_NESTED_KEYS = (
+    "env", "env_config", "stepper", "trainer_env", "trainer", "training",
+    "train", "ppo", "cli", "defaults", "hyperparams", "trainer_defaults",
+    "train_config",
+)
+_PROFILE_EXTRA_ATTRS = (
+    "policy", "architecture", "policy_spec", "architecture_spec", "model",
+    "model_spec", "policy_factory", "get_policy_factory", "build_policy",
+    "data_types", "dtypes", "metadata", "obs_adapter", "action_adapter",
+    "adapt_obs", "adapt_action", "obs_hook", "action_hook", "hooks",
+    "action_profile", "action_table", "obs_spec", "reward_spec", "reset_spec",
+    "action_spec", "resolve_object",
+)
+
+
+def _try_mapping_call(attr, attempts):
+    for call_args, call_kwargs in attempts:
+        try:
+            result = attr(*call_args, **call_kwargs)
+        except TypeError:
+            continue
+        if isinstance(result, Mapping):
+            return dict(result)
+        if isinstance(result, argparse.Namespace):
+            return vars(result)
+        return None
+    return None
+
+
+def _profile_flat_mapping(profile) -> dict:
+    """Best-effort extraction of all profile fields as a flat mapping."""
+    if profile is None:
+        return {}
+    if isinstance(profile, Mapping):
+        raw = dict(profile)
+    else:
+        raw = {}
+        for name, attempts in (
+            ("train_args", (((), {}), ((), {"out_dir": None}))),
+            ("cli_defaults", (((), {}),)),
+            ("trainer_defaults", (((), {}),)),
+            ("training_kwargs", (((), {}),)),
+            ("train_config", (((), {}),)),
+            ("trainer_kwargs", (((), {}),)),
+            ("train_stepper_kwargs", (((), {}), ((), {"action_table": None}))),
+            ("to_cli_dict", (((), {}),)),
+        ):
+            attr = getattr(profile, name, None)
+            if isinstance(attr, Mapping):
+                for key, value in attr.items():
+                    raw.setdefault(key, value)
+            elif callable(attr):
+                result = _try_mapping_call(attr, attempts)
+                if result:
+                    for key, value in result.items():
+                        raw.setdefault(key, value)
+        for key in (
+            *_CLI_DEFAULTS,
+            *_PROFILE_CLI_ALIASES,
+            *_PROFILE_EXTRA_ATTRS,
+            "soccar_dir", "n_envs", "num_envs", "n_env",
+        ):
+            if key in raw:
+                continue
+            try:
+                value = getattr(profile, key)
+            except AttributeError:
+                continue
+            if not callable(value):
+                raw[key] = value
+        if not raw:
+            to_dict = getattr(profile, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    value = to_dict()
+                except TypeError:
+                    value = None
+                if isinstance(value, Mapping):
+                    raw = dict(value)
+    flat: dict = {}
+    for key in _PROFILE_NESTED_KEYS:
+        sub = raw.get(key)
+        if isinstance(sub, Mapping):
+            for k, v in sub.items():
+                flat.setdefault(k, v)
+    for key, value in raw.items():
+        if key not in _PROFILE_NESTED_KEYS:
+            flat[key] = value
+    return flat
+
+
+def _coerce_profile_value(dest: str, value):
+    if dest in _CLI_INT_KEYS:
+        if isinstance(value, bool):
+            raise ValueError(f"profile value for {dest} must be an integer, got bool")
+        return int(value)
+    if dest in _CLI_FLOAT_KEYS:
+        return float(value)
+    if dest == "collect_final_obs":
+        if isinstance(value, str):
+            return value.strip().lower() not in ("0", "false", "no", "off", "")
+        return bool(value)
+    if dest in _CLI_STR_KEYS:
+        return str(value)
+    return value
+
+
+def profile_to_cli_defaults(profile) -> dict:
+    """Map profile fields to argparse destination names for flags not passed."""
+    if profile is None:
+        return {}
+    raw = _profile_flat_mapping(profile)
+    for alias, dest in _PROFILE_CLI_ALIASES.items():
+        if alias in raw and dest not in raw:
+            raw[dest] = raw[alias]
+    defaults = {}
+    for dest in _CLI_DEFAULTS:
+        if dest in ("smoke", "profile", "profile_dump_json"):
+            continue
+        if dest in raw and raw[dest] is not None:
+            defaults[dest] = _coerce_profile_value(dest, raw[dest])
+    return defaults
+
+
+def _load_rl_profile_module(required: bool = True):
+    try:
+        return importlib.import_module("python.rl_profile")
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("python.rl_profile", "rl_profile"):
+            raise
+        if required:
+            raise RuntimeError(
+                "python/rl_profile.py is not available; --profile and "
+                "--profile-dump-json require it"
+            ) from exc
+        return None
+
+
+def _read_profile_file(path: str) -> dict:
+    suffix = Path(path).suffix.lower()
+    if suffix == ".toml":
+        import tomllib
+        with open(path, "rb") as handle:
+            return tomllib.load(handle)
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError(f"profile file {path!r} must contain a JSON object")
+    return data
+
+
+def load_profile_file(path: str):
+    """Load a JSON/TOML training profile through python.rl_profile lazily."""
+    module = _load_rl_profile_module(required=True)
+    suffix = Path(path).suffix.lower()
+    suffix_names = {
+        ".json": ("load_profile_json", "load_json", "profile_from_json", "read_json"),
+        ".toml": ("load_profile_toml", "load_toml", "profile_from_toml", "read_toml"),
+    }.get(suffix, ())
+    for name in (
+        "load_profile", "load", "load_training_profile", "read_profile",
+        "load_profile_file", "profile_from_path", *suffix_names,
+    ):
+        fn = getattr(module, name, None)
+        if callable(fn):
+            return fn(str(path))
+    cls = getattr(module, "TrainingProfile", None)
+    if cls is not None:
+        for name in ("from_path", "load", "from_file"):
+            fn = getattr(cls, name, None)
+            if callable(fn):
+                return fn(str(path))
+        if suffix == ".json" and callable(getattr(cls, "from_json", None)):
+            return cls.from_json(Path(path).read_text(encoding="utf-8"))
+        if suffix == ".toml" and callable(getattr(cls, "from_toml", None)):
+            return cls.from_toml(Path(path).read_text(encoding="utf-8"))
+    data = _read_profile_file(path)
+    for name in ("profile_from_dict", "from_dict", "training_profile_from_dict",
+                 "parse_profile", "validate_profile"):
+        fn = getattr(module, name, None)
+        if callable(fn):
+            try:
+                return fn(data)
+            except (TypeError, ValueError):
+                continue
+    if cls is not None and callable(getattr(cls, "from_dict", None)):
+        return cls.from_dict(data)
+    return dict(data)
+
+
+def _args_profile_overrides(args) -> dict:
+    out = {}
+    for dest in _CLI_DEFAULTS:
+        if dest in ("smoke", "profile", "profile_dump_json"):
+            continue
+        if not hasattr(args, dest):
+            continue
+        value = getattr(args, dest)
+        out["soccar_dir" if dest == "soccar" else dest] = value
+    return out
+
+
+def _write_json_file(path: str, data) -> None:
+    Path(path).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def dump_effective_profile(args, path: str) -> None:
+    """Write the effective profile (profile + CLI overrides) as JSON."""
+    profile = getattr(args, "_profile_obj", None)
+    overrides = _args_profile_overrides(args)
+    merged = _profile_flat_mapping(profile)
+    merged.update(overrides)
+    module = _load_rl_profile_module(required=False)
+    obj = profile
+    if obj is not None:
+        for name in ("with_overrides", "updated", "replace", "override", "merge"):
+            fn = getattr(obj, name, None)
+            if not callable(fn):
+                continue
+            try:
+                candidate = fn(**overrides)
+            except (TypeError, ValueError, KeyError):
+                continue
+            if candidate is not None:
+                obj = candidate
+                break
+    if module is not None:
+        for name in (
+            "dump_profile_json", "save_profile_json", "write_profile_json",
+            "save_training_profile", "write_training_profile", "dump_training_profile",
+            "save_profile", "dump_profile", "write_profile",
+        ):
+            fn = getattr(module, name, None)
+            if not callable(fn):
+                continue
+            try:
+                sig = inspect.signature(fn)
+                sig.bind(obj if obj is not None else merged, str(path))
+            except (TypeError, ValueError):
+                continue
+            fn(obj if obj is not None else merged, str(path))
+            return
+        for name in ("profile_to_json", "training_profile_to_json", "dumps_profile"):
+            fn = getattr(module, name, None)
+            if callable(fn):
+                try:
+                    sig = inspect.signature(fn)
+                    sig.bind(obj if obj is not None else merged)
+                except (TypeError, ValueError):
+                    continue
+                result = fn(obj if obj is not None else merged)
+                if isinstance(result, bytes):
+                    result = result.decode("utf-8")
+                if isinstance(result, str):
+                    Path(path).write_text(result, encoding="utf-8")
+                    return
+    if obj is not None:
+        for name in ("save_json", "dump_json"):
+            fn = getattr(obj, name, None)
+            if not callable(fn):
+                continue
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                continue
+            try:
+                if len(sig.parameters) >= 1:
+                    result = fn(str(path))
+                    if result is None or isinstance(result, (bool, int)):
+                        if Path(path).exists() or result is None:
+                            return
+            except TypeError:
+                continue
+        for name in ("save", "dump"):
+            fn = getattr(obj, name, None)
+            if callable(fn):
+                try:
+                    fn(str(path))
+                except TypeError:
+                    continue
+                return
+        to_json = getattr(obj, "to_json", None)
+        if callable(to_json):
+            try:
+                result = to_json()
+            except TypeError:
+                result = None
+            if isinstance(result, str):
+                Path(path).write_text(result, encoding="utf-8")
+                return
+        to_dict = getattr(obj, "to_dict", None)
+        if callable(to_dict):
+            data = to_dict()
+            if isinstance(data, Mapping):
+                merged.update(data)
+    _write_json_file(path, merged)
+
+
+def _metadata_from_profile(profile, spec_mapping=None) -> dict:
+    if profile is None:
+        return {}
+    raw = _profile_flat_mapping(profile)
+    metadata = {}
+    for key in ("data_types", "dtypes", "dtype", "metadata", "policy_metadata"):
+        value = raw.get(key)
+        if value is not None:
+            metadata[key] = value
+    if isinstance(spec_mapping, Mapping):
+        for key in ("data_types", "dtypes", "dtype", "metadata"):
+            if key in spec_mapping and spec_mapping[key] is not None:
+                metadata[key] = spec_mapping[key]
+    return metadata
+
+
+def resolve_profile_hooks(profile) -> dict:
+    """Resolve optional obs/action adapter hooks exposed by a profile."""
+    hooks = {}
+    if profile is None:
+        return hooks
+    raw = _profile_flat_mapping(profile)
+    nested = raw.get("hooks") if isinstance(raw.get("hooks"), Mapping) else {}
+    groups = {
+        "obs_adapter": ("obs_adapter", "adapt_obs", "obs_hook", "obs_transform", "prepare_obs"),
+        "action_adapter": (
+            "action_adapter", "adapt_action", "action_hook", "action_transform",
+            "postprocess_action", "decode_action",
+        ),
+        "action_sampler": ("action_sampler", "sample_actions", "action_sampler_hook"),
+    }
+    for dest, names in groups.items():
+        for name in names:
+            spec = nested.get(name) if isinstance(nested, Mapping) and name in nested else raw.get(name)
+            if spec is None:
+                spec = getattr(profile, name, None)
+            if spec is None:
+                continue
+            resolved = resolve_profile_object(profile, spec)
+            if callable(resolved):
+                hooks[dest] = resolved
+                break
+    return hooks
+
+
+def _policy_factory_and_kwargs(profile):
+    if profile is None:
+        return None, {}
+    raw = _profile_flat_mapping(profile)
+    for name in ("get_policy_factory", "policy_factory"):
+        attr = getattr(profile, name, None)
+        if callable(attr):
+            try:
+                result = attr()
+            except TypeError:
+                result = attr
+            if callable(result):
+                return result, {}
+            if isinstance(result, tuple) and len(result) == 2 and callable(result[0]):
+                return result[0], dict(result[1] or {})
+    factory = None
+    kwargs = {}
+    spec = None
+    for name in ("architecture", "policy_spec", "policy", "architecture_spec",
+                 "model_spec", "model"):
+        value = raw.get(name)
+        if value is not None and not (name == "policy" and getattr(profile, "build_policy", None)):
+            spec = value
+            break
+    if isinstance(spec, Mapping):
+        spec_kwargs = spec.get("kwargs", spec.get("params", spec.get("config", {})))
+        if isinstance(spec_kwargs, Mapping):
+            kwargs.update(spec_kwargs)
+        target = spec.get("type", spec.get("target", spec.get("factory", spec.get("callable", spec.get("class")))))
+        if target is None and "module" in spec and "attr" in spec:
+            target = f"{spec['module']}:{spec['attr']}"
+        if target is None:
+            target = spec.get("policy_factory", spec.get("build_policy"))
+        if target is not None:
+            factory = resolve_profile_object(profile, target)
+    elif spec is not None:
+        factory = resolve_profile_object(profile, spec)
+    build = getattr(profile, "build_policy", None)
+    if factory is None and callable(build) and not isinstance(build, type):
+        if getattr(build, "__self__", None) is not None or True:
+            factory = build
+    return factory, kwargs
+
+
+def _invoke_policy_factory(factory, available: dict):
+    try:
+        sig = inspect.signature(factory)
+    except (TypeError, ValueError):
+        sig = None
+    kwargs = available
+    if sig is not None:
+        params = sig.parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs = {}
+            for name, p in params.items():
+                if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY) and name in available:
+                    kwargs[name] = available[name]
+    return factory(**kwargs)
+
+
+def build_policy(profile, args, obs_dim: int, device):
+    """Construct the policy/critic, honoring profile architecture specs.
+
+    Falls back to the built-in :class:`ActorCritic` MLP when the profile has
+    no architecture/policy factory. Custom data-type metadata and resolved
+    adapter hooks are passed to factories that accept those keyword names.
+    """
+    is_default = not (
+        hasattr(profile, "get_policy_factory")
+        or hasattr(profile, "build_policy")
+        or hasattr(profile, "policy_factory")
+        or (
+            profile is not None
+            and any(
+                _profile_flat_mapping(profile).get(k) is not None
+                for k in ("architecture", "policy_spec", "policy", "architecture_spec", "model_spec", "model")
+            )
+        )
+    ) if profile is not None else True
+    if is_default:
+        return ActorCritic(obs_dim, hidden=args.hidden).to(device)
+    factory, spec_kwargs = _policy_factory_and_kwargs(profile)
+    if factory is None:
+        return ActorCritic(obs_dim, hidden=args.hidden).to(device)
+    metadata = _metadata_from_profile(profile)
+    hooks = resolve_profile_hooks(profile)
+    available = {
+        "obs_dim": obs_dim,
+        "action_dim": ACTION_WIDTH,
+        "action_width": ACTION_WIDTH,
+        "hidden": getattr(args, "hidden", 128),
+        "device": device,
+        "args": args,
+        "profile": profile,
+        **metadata,
+        **hooks,
+    }
+    if "data_types" in metadata and "dtypes" not in metadata:
+        available["dtypes"] = metadata["data_types"]
+    available.update(spec_kwargs)
+    model = _invoke_policy_factory(factory, available)
+    if isinstance(model, nn.Module):
+        return model.to(device)
+    return model
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def _add_cli_argument(parser, *flags, **kwargs):
+    kwargs["default"] = argparse.SUPPRESS
+    parser.add_argument(*flags, **kwargs)
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Minimal PPO example over rocketsim_cuda_ext.TrainStepper.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument(
-        "--soccar",
-        default="collision_meshes/soccar",
-        help="directory containing arena meshes (passed as soccar_dir)",
-    )
-    parser.add_argument("--obs-profile", choices=["raw_flat", "nexto"], default="raw_flat")
-    parser.add_argument("--reward-profile", choices=["nexto", "zero"], default="nexto")
-    parser.add_argument("--reset-profile", choices=["default", "none"], default="default")
-    parser.add_argument("--count", type=int, default=16, help="parallel arenas N")
-    parser.add_argument("--rollout-steps", type=int, default=16, help="steps T per update")
-    parser.add_argument("--updates", type=int, default=4, help="PPO updates to run")
-    parser.add_argument("--epochs", type=int, default=2, help="PPO epochs per update")
-    parser.add_argument("--minibatch-size", type=int, default=128, help="agent transitions")
-    parser.add_argument("--hidden", type=int, default=128, help="MLP hidden width")
-    parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--gamma", type=float, default=0.99)
-    parser.add_argument("--lam", type=float, default=0.95)
-    parser.add_argument("--clip-eps", type=float, default=0.2)
-    parser.add_argument("--vf-coef", type=float, default=0.5)
-    parser.add_argument("--ent-coef", type=float, default=0.01)
-    parser.add_argument("--grad-clip", type=float, default=0.5)
-    parser.add_argument("--ticks", type=int, default=8, help="physics ticks per env step")
-    parser.add_argument("--max-episode-steps", type=int, default=900)
-    parser.add_argument("--max-steps-since-touch", type=int, default=225)
-    parser.add_argument(
-        "--collect-final-obs",
-        action=argparse.BooleanOptionalAction,
-        default=True,
+    add = _add_cli_argument
+    add(parser, "--soccar", help="directory containing arena meshes (passed as soccar_dir)")
+    add(parser, "--obs-profile", choices=["raw_flat", "nexto"])
+    add(parser, "--reward-profile", choices=["nexto", "zero"])
+    add(parser, "--reset-profile", choices=["default", "none"])
+    add(parser, "--count", type=int, help="parallel arenas N")
+    add(parser, "--rollout-steps", type=int, help="steps T per update")
+    add(parser, "--updates", type=int, help="PPO updates to run")
+    add(parser, "--epochs", type=int, help="PPO epochs per update")
+    add(parser, "--minibatch-size", type=int, help="agent transitions")
+    add(parser, "--hidden", type=int, help="MLP hidden width")
+    add(parser, "--lr", type=float)
+    add(parser, "--gamma", type=float)
+    add(parser, "--lam", type=float)
+    add(parser, "--clip-eps", type=float)
+    add(parser, "--vf-coef", type=float)
+    add(parser, "--ent-coef", type=float)
+    add(parser, "--grad-clip", type=float)
+    add(parser, "--ticks", type=int, help="physics ticks per env step")
+    add(parser, "--max-episode-steps", type=int)
+    add(parser, "--max-steps-since-touch", type=int)
+    add(
+        parser, "--collect-final-obs", action=argparse.BooleanOptionalAction,
         help="collect pre-reset terminal_obs for exact truncated bootstrap",
     )
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--device-index", type=int, default=0)
-    parser.add_argument(
-        "--smoke",
-        action="store_true",
+    add(parser, "--seed", type=int)
+    add(parser, "--device-index", type=int)
+    add(
+        parser, "--smoke", action="store_true",
         help="tiny 2-update run (<=8 envs, <=8 rollout steps, short truncation limits)",
     )
-    args = parser.parse_args(argv)
+    add(parser, "--profile", metavar="PATH",
+        help="training profile JSON/TOML; supplies defaults for unset flags")
+    add(parser, "--profile-dump-json", metavar="PATH",
+        help="write the effective profile (after CLI overrides) as JSON")
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    explicit = vars(_build_cli_parser().parse_args(raw_argv))
+    profile_obj = None
+    profile_defaults = {}
+    profile_path = explicit.get("profile")
+    if profile_path:
+        profile_obj = load_profile_file(profile_path)
+        profile_defaults = profile_to_cli_defaults(profile_obj)
+    merged = dict(_CLI_DEFAULTS)
+    merged.update(profile_defaults)
+    merged.update(explicit)
+    args = argparse.Namespace(**merged)
+    args._profile_obj = profile_obj
+    args._explicit_args = sorted(explicit)
+    args._profile_defaults = dict(profile_defaults)
     if args.smoke:
         args.updates = min(args.updates, 2)
         args.count = min(args.count, 8)
@@ -340,6 +875,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.hidden = min(args.hidden, 64)
         args.max_episode_steps = min(args.max_episode_steps, 4)
         args.max_steps_since_touch = min(args.max_steps_since_touch, 3)
+    dump_path = getattr(args, "profile_dump_json", None)
+    if dump_path:
+        dump_effective_profile(args, dump_path)
     return args
 
 
@@ -369,21 +907,44 @@ def train(args: argparse.Namespace) -> None:
     torch.cuda.manual_seed_all(args.seed)
     device = torch.device(f"cuda:{args.device_index}")
 
-    env = RLTrainEnv(
-        args.soccar,
-        args.count,
-        device_index=args.device_index,
-        seed=args.seed,
-        obs_profile=args.obs_profile,
-        reward_profile=args.reward_profile,
-        reset_profile=args.reset_profile,
-        action_profile="continuous",
-        action_table=None,
-        ticks=args.ticks,
-        max_episode_steps=args.max_episode_steps,
-        max_steps_since_touch=args.max_steps_since_touch,
-        collect_final_obs=args.collect_final_obs,
-    )
+    profile_obj = getattr(args, "_profile_obj", None)
+    if profile_obj is not None:
+        env = RLTrainEnv.from_profile(
+            profile_obj,
+            soccar_dir=args.soccar,
+            count=args.count,
+            device_index=args.device_index,
+            seed=args.seed,
+            obs_profile=args.obs_profile,
+            reward_profile=args.reward_profile,
+            reset_profile=args.reset_profile,
+            ticks=args.ticks,
+            max_episode_steps=args.max_episode_steps,
+            max_steps_since_touch=args.max_steps_since_touch,
+            collect_final_obs=args.collect_final_obs,
+        )
+    else:
+        env = RLTrainEnv(
+            args.soccar,
+            args.count,
+            device_index=args.device_index,
+            seed=args.seed,
+            obs_profile=args.obs_profile,
+            reward_profile=args.reward_profile,
+            reset_profile=args.reset_profile,
+            action_profile="continuous",
+            action_table=None,
+            ticks=args.ticks,
+            max_episode_steps=args.max_episode_steps,
+            max_steps_since_touch=args.max_steps_since_touch,
+            collect_final_obs=args.collect_final_obs,
+        )
+    if profile_obj is not None:
+        apply_runtime = getattr(env, "apply_profile_runtime", None)
+        if callable(apply_runtime):
+            info = apply_runtime(profile_obj)
+            if info.get("updated"):
+                print(f"[profile] applied live runtime updates: {info['updated']}")
     n = env.count
     seats = 2 * n
     flat = env.flatten_obs(env.obs)
@@ -408,7 +969,12 @@ def train(args: argparse.Namespace) -> None:
             "pre-finalize state and lag the terminal step; raw_flat terminal_obs is exact"
         )
 
-    model = ActorCritic(obs_dim, hidden=args.hidden).to(device)
+    hooks = resolve_profile_hooks(profile_obj)
+    args.obs_adapter = hooks.get("obs_adapter")
+    args.action_adapter = hooks.get("action_adapter")
+    args.action_sampler = hooks.get("action_sampler")
+    args.profile_metadata = _metadata_from_profile(profile_obj)
+    model = build_policy(profile_obj, args, obs_dim, device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     buf = allocate_buffers(n, args.rollout_steps, obs_dim, device)
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -981,6 +982,245 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(tuple(nxt.shape), (2, 2, 920))
         seat = env.flatten_obs(obs, mode="nexto", player=0)
         self.assertEqual(tuple(seat.shape), (2, 920))
+
+
+class _DuckProfile:
+    """Duck-typed profile independent of python/rl_profile.py availability."""
+
+    def __init__(self, table=None, rebuild=False, runtime=None):
+        self.soccar_dir = "profile/soccar"
+        self.count = 5
+        self.ticks = 3
+        self.obs_profile = "nexto"
+        self.reward_profile = "zero"
+        self.reset_profile = "none"
+        self.action_profile = "discrete" if table is not None else "continuous"
+        self.action_table = table
+        self.collect_final_obs = True
+        self.obs_spec = {"outputs": [], "sections": [], "general_history_words": 0}
+        self.reward_spec = {"terms": [{"weight": 2.0}]}
+        self.rollout_steps = 6
+        self.updates = 3
+        self.lr = 0.002
+        self.gamma = 0.9
+        self.rebuild_required = rebuild
+        self._runtime = runtime or {}
+        self.data_types = {"obs": "custom_obs_type"}
+
+    def trainer_kwargs(self):
+        return {
+            "device_index": 2,
+            "seed": 11,
+            "obs_profile": self.obs_profile,
+            "reward_profile": self.reward_profile,
+            "reset_profile": self.reset_profile,
+            "action_profile": self.action_profile,
+            "action_table": self.action_table,
+            "ticks": self.ticks,
+            "collect_final_obs": self.collect_final_obs,
+            "obs_spec": self.obs_spec,
+            "reward_spec": self.reward_spec,
+        }
+
+    def train_stepper_kwargs(self, action_table=None):
+        out = self.trainer_kwargs()
+        if action_table is not None:
+            out["action_table"] = action_table
+        return out
+
+    def runtime_kwargs(self):
+        return dict(self._runtime)
+
+
+class ProfileIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        _FakeStepper.init_calls = []
+        self.fake_module = types.ModuleType("rocketsim_cuda_ext")
+        self.fake_module.TrainStepper = _FakeStepper
+        patcher = mock.patch.dict(sys.modules, {"rocketsim_cuda_ext": self.fake_module})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.trainer = _load_trainer_module()
+
+    def test_init_profile_with_explicit_overrides(self):
+        profile = _DuckProfile()
+        env = RLTrainEnv("override/dir", 2, seed=99, ticks=7, profile=profile)
+        soccar, count, kwargs = _FakeStepper.init_calls[-1]
+        self.assertEqual((soccar, count), ("override/dir", 2))
+        self.assertEqual(kwargs["seed"], 99)
+        self.assertEqual(kwargs["ticks"], 7)
+        self.assertEqual(kwargs["device_index"], 2)
+        self.assertEqual(kwargs["collect_final_obs"], True)
+        self.assertEqual(kwargs["obs_profile"], "nexto")
+        self.assertIs(kwargs["obs_spec"], profile.obs_spec)
+        self.assertIs(kwargs["reward_spec"], profile.reward_spec)
+        # profile-only call resolves required args from the profile
+        env2 = RLTrainEnv.from_profile(profile)
+        soccar2, count2, kwargs2 = _FakeStepper.init_calls[-1]
+        self.assertEqual((soccar2, count2), ("profile/soccar", 5))
+        self.assertEqual(kwargs2["seed"], 11)
+        self.assertEqual(kwargs2["action_profile"], "continuous")
+        self.assertIs(env2.obs_spec, profile.obs_spec)
+
+    def test_from_profile_mapping_and_action_table_materialization(self):
+        table = torch.zeros((4, 8), dtype=torch.float32)
+        mapping = {
+            "soccar_dir": "map/dir",
+            "count": 3,
+            "obs_profile": "nexto",
+            "reward_profile": "zero",
+            "reset_profile": "none",
+            "action_profile": "discrete",
+            "action_table": [[0.0] * 8 for _ in range(2)],
+            "reward_spec": {"terms": []},
+            "ticks": 2,
+        }
+        RLTrainEnv.from_profile(mapping)
+        soccar, count, kwargs = _FakeStepper.init_calls[-1]
+        self.assertEqual((soccar, count), ("map/dir", 3))
+        self.assertEqual(kwargs["obs_profile"], "nexto")
+        self.assertEqual(kwargs["reward_profile"], "zero")
+        self.assertEqual(kwargs["action_profile"], "discrete")
+        self.assertIsInstance(kwargs["action_table"], torch.Tensor)
+        self.assertEqual(tuple(kwargs["action_table"].shape), (2, 8))
+        self.assertEqual(kwargs["action_table"].dtype, torch.float32)
+        self.assertEqual(kwargs["reward_spec"], {"terms": []})
+        # CUDA/torch tensor tables are forwarded unchanged (identity).
+        mapping2 = dict(mapping, action_table=table)
+        RLTrainEnv.from_profile(mapping2)
+        _, _, kwargs2 = _FakeStepper.init_calls[-1]
+        self.assertIs(kwargs2["action_table"], table)
+        # Other defaults still match the binding.
+        self.assertEqual(kwargs2["ticks"], 2)
+        self.assertEqual(kwargs2["max_episode_steps"], 900)
+
+    def test_apply_profile_runtime_live_and_structural_rebuild(self):
+        env = RLTrainEnv("d", 2)
+        stepper = env.stepper
+        profile = _DuckProfile(
+            runtime={
+                "reward_weights": [1.0, 2.0, 3.0],
+                "reset_weights": [0.1, 0.2],
+                "kickoff_weight": 0.8,
+            }
+        )
+        info = env.apply_profile_runtime(profile)
+        self.assertEqual(info["updated"], ["reward_weights", "reset_weights"])
+        self.assertFalse(info["rebuilt"])
+        self.assertEqual(info["reward_weights"]["weights"], [1.0, 2.0, 3.0])
+        self.assertEqual(info["reset_weights"]["kickoff_weight"], 0.8)
+        self.assertEqual(info["reset_weights"]["weights"][:2], [0.1, 0.2])
+        # Explicit args override extracted runtime values.
+        info2 = env.apply_profile_runtime(
+            {"reward_weights": [9.0, 9.0, 9.0]}, reward_weights=[4.0, 5.0, 6.0]
+        )
+        self.assertEqual(info2["reward_weights"]["weights"], [4.0, 5.0, 6.0])
+        self.assertEqual(info2["updated"], ["reward_weights"])
+        # Structural change: raise clearly and make no stepper call.
+        calls_before = len(stepper.calls)
+        with self.assertRaises(ValueError) as ctx:
+            env.apply_profile_runtime(
+                {"reward_weights": [1.0, 1.0, 1.0], "rebuild_required": True}
+            )
+        self.assertIn("rebuild", str(ctx.exception).lower())
+        self.assertEqual(len(stepper.calls), calls_before)
+        struct_profile = _DuckProfile(rebuild=True)
+        with self.assertRaises(ValueError):
+            env.apply_profile_runtime(struct_profile)
+
+    def test_cli_profile_defaults_overrides_dump_and_factory(self):
+        saved = []
+        fake_rl_profile = types.ModuleType("python.rl_profile")
+        fake_rl_profile.load_profile = lambda path: _DuckProfile()
+        fake_rl_profile.save_profile_json = lambda profile, path: saved.append((profile, path))
+        with mock.patch.dict(sys.modules, {"python.rl_profile": fake_rl_profile}):
+            with tempfile.TemporaryDirectory() as tmp:
+                dump = str(Path(tmp) / "effective.json")
+                args = self.trainer.parse_args(
+                    ["--profile", "p.json", "--count", "7", "--lr", "0.5",
+                     "--profile-dump-json", dump]
+                )
+                self.assertEqual(args.count, 7)  # explicit CLI wins
+                self.assertEqual(args.lr, 0.5)
+                self.assertEqual(args.rollout_steps, 6)  # profile default
+                self.assertEqual(args.updates, 3)
+                self.assertEqual(args.gamma, 0.9)
+                self.assertEqual(args.obs_profile, "nexto")
+                self.assertEqual(len(saved), 1)
+                self.assertEqual(saved[0][1], dump)
+        defaults = self.trainer.profile_to_cli_defaults(_DuckProfile())
+        self.assertEqual(defaults["rollout_steps"], 6)
+        # Policy factory: direct callable architecture and import path spec.
+        args.hidden = 8
+        calls = []
+        def make_policy(obs_dim, hidden, data_types=None, **kwargs):
+            calls.append((obs_dim, hidden, data_types, kwargs))
+            return self.trainer.ActorCritic(obs_dim, hidden=hidden)
+        profile = _DuckProfile()
+        profile.architecture = {"factory": make_policy, "kwargs": {"hidden": 8}}
+        model = self.trainer.build_policy(profile, args, 81, torch.device("cpu"))
+        self.assertIsInstance(model, self.trainer.ActorCritic)
+        self.assertEqual(calls[0][0], 81)
+        self.assertEqual(calls[0][1], 8)
+        self.assertEqual(calls[0][2], {"obs": "custom_obs_type"})
+        spec_profile = types.SimpleNamespace(
+            architecture={"type": "tools.train_nexto_rl.ActorCritic",
+                          "kwargs": {"hidden": 8}}
+        )
+        model2 = self.trainer.build_policy(spec_profile, args, 81, torch.device("cpu"))
+        self.assertEqual(type(model2).__name__, "ActorCritic")
+        self.assertEqual(model2.hidden_dim() if hasattr(model2, "hidden_dim") else model2.actor[0].out_features, 8)
+        # Absent architecture keeps default MLP.
+        default_model = self.trainer.build_policy(None, args, 81, torch.device("cpu"))
+        self.assertIsInstance(default_model, self.trainer.ActorCritic)
+        # Hooks resolve callable/string specs.
+        profile.obs_adapter = lambda x: x
+        hooks = self.trainer.resolve_profile_hooks(profile)
+        self.assertIs(hooks["obs_adapter"], profile.obs_adapter)
+
+    def test_train_builds_env_from_profile_and_applies_runtime(self):
+        built = {}
+        class MockEnv(_FakeCpuEnv):
+            def __init__(self, *args, **kwargs):
+                super().__init__(n_envs=2, collect_final_obs=True)
+                built["env_args"] = (args, kwargs)
+                built["runtime"] = []
+                self.ticks = 8
+                self.obs_shapes = {"raw_flat": [2, 2, 81]}
+                self.rewards = self._rewards
+            def pop_stats(self):
+                return {"steps": 1}
+            def apply_profile_runtime(self, profile):
+                built["runtime"].append(profile)
+                return {"updated": ["reward_weights"]}
+        profile = _DuckProfile(runtime={"reward_weights": [1.0, 2.0, 3.0]})
+        args = self.trainer.parse_args(["--count", "2", "--updates", "1", "--rollout-steps", "1",
+                                        "--minibatch-size", "2", "--epochs", "1",
+                                        "--hidden", "8"])
+        args._profile_obj = profile
+        with mock.patch.object(self.trainer.RLTrainEnv, "from_profile",
+                               side_effect=lambda prof, **kw: MockEnv(**kw)) as fp, \
+             mock.patch.object(self.trainer.torch.cuda, "is_available", return_value=True), \
+             mock.patch.object(self.trainer.torch.cuda, "synchronize"), \
+             mock.patch.object(self.trainer.torch.cuda, "manual_seed_all"), \
+             mock.patch.object(self.trainer, "build_policy",
+                               side_effect=lambda prof, a, obs_dim, dev: self.trainer.ActorCritic(obs_dim, hidden=8)), \
+             mock.patch.object(self.trainer.torch, "optim",
+                               new=types.SimpleNamespace(Adam=lambda *a, **k: object())), \
+             mock.patch.object(self.trainer, "collect_rollout"), \
+             mock.patch.object(self.trainer, "ppo_update", return_value=(0.0, 0.0, 0.0)), \
+             mock.patch.object(self.trainer, "allocate_buffers",
+                               side_effect=lambda n, rs, od, dev: self.trainer.RolloutBuffers(
+                                   obs=torch.zeros(rs, n, 2, od), raw_actions=torch.zeros(rs, n, 2, 8),
+                                   logp=torch.zeros(rs, n, 2), values=torch.zeros(rs, n, 2),
+                                   rewards=torch.zeros(rs, n, 2), next_values=torch.zeros(rs, n, 2),
+                                   terminated=torch.zeros(rs, n, dtype=torch.uint8),
+                                   truncated=torch.zeros(rs, n, dtype=torch.uint8))):
+            self.trainer.train(args)
+        self.assertEqual(len(fp.call_args_list), 1)
+        self.assertIs(fp.call_args_list[0].args[0], profile)
+        self.assertEqual(fp.call_args_list[0].kwargs["count"], 2)
+        self.assertEqual(built["runtime"], [profile])
 
 
 class _FakeCpuEnv:
