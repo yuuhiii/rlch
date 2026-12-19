@@ -27,6 +27,11 @@ inline int32_t &warp_cold_max_count() {
   return value;
 }
 
+inline bool &obs_staged() {
+  static bool value = false;
+  return value;
+}
+
 struct StepScratch {
   int32_t *active = nullptr;
   uint8_t *remaining = nullptr;
