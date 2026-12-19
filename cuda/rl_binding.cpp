@@ -1409,7 +1409,7 @@ class TrainStepper {
                 "action_table must be cuda contiguous float32 [rows,8]");
     const int64_t rows = table.size(0);
     TORCH_CHECK(rows >= 1 && rows <= rsc::rl::kMaxActionTableRows,
-                "action_table rows must be in [1,512]");
+                "action_table rows must be in [1,1024]");
     action_rows_ = static_cast<int32_t>(rows);
     discrete_ = true;
     action_table_ = table.clone();

@@ -370,8 +370,8 @@ void test_decode_action_max_table() {
   CHECK(out[7] == 7.0f);
   expect_ok(decode_action(spec, kMaxActionTableRows - 1, table, out.data()),
             "decode 512-row table last row");
-  CHECK(out[0] == 511000.0f);
-  CHECK(out[7] == 511007.0f);
+  CHECK(out[0] == static_cast<float>((kMaxActionTableRows - 1) * 1000));
+  CHECK(out[7] == static_cast<float>((kMaxActionTableRows - 1) * 1000 + 7));
   expect_error(decode_action(spec, kMaxActionTableRows, table, out.data()),
                SpecErrorCode::kActionIndexOutOfRange,
                "index 512 rejected for 512-row table");
