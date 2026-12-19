@@ -1094,6 +1094,35 @@ class ProfileIntegrationTests(unittest.TestCase):
         self.assertEqual(kwargs2["ticks"], 2)
         self.assertEqual(kwargs2["max_episode_steps"], 900)
 
+    def test_place_action_table_device_dtype_contiguity(self):
+        place = rt._place_action_table
+        cpu = torch.device("cpu")
+        self.assertIsNone(place(None, cpu))
+        listed = [[1.0] * 8, [0.0] * 8]
+        self.assertIs(place(listed, None), listed)
+        out = place(torch.zeros((8, 3), dtype=torch.float64).t(), cpu)
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertTrue(out.is_contiguous())
+        ready = torch.zeros((2, 8), dtype=torch.float32)
+        self.assertIs(place(ready, cpu), ready)
+
+    def test_profile_action_table_goes_to_env_cuda_device(self):
+        seen = []
+
+        def fake_place(value, device):
+            seen.append(device)
+            return value
+
+        mapping = {
+            "soccar_dir": "map/dir", "count": 3, "device_index": 1,
+            "action_profile": "discrete",
+            "action_table": [[0.0] * 8 for _ in range(2)],
+        }
+        with mock.patch.object(rt, "_place_action_table", fake_place), \
+                mock.patch.object(torch.cuda, "is_available", return_value=True):
+            RLTrainEnv.from_profile(mapping)
+        self.assertEqual(seen, [torch.device("cuda", 1)])
+
     def test_apply_profile_runtime_live_and_structural_rebuild(self):
         env = RLTrainEnv("d", 2)
         stepper = env.stepper
