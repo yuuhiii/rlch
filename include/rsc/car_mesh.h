@@ -459,11 +459,12 @@ RSC_HD inline float aabb_box_dist2(Vec3 core, Vec3 lmin, Vec3 lmax) {
   return d2;
 }
 
-RSC_HD inline void collide_car_mesh(const car::State &s, const ArenaView &arena,
-                                    int32_t mesh_index, Vec3 box_center,
-                                    Vec3 core, float margin, Vec3 lo, Vec3 hi,
-                                    float threshold, CarContacts &list) {
-  CarTriManifold manifold;
+RSC_HD inline void
+collide_car_mesh_into(const car::State &s, const ArenaView &arena,
+                      int32_t mesh_index, Vec3 box_center, Vec3 core,
+                      float margin, Vec3 lo, Vec3 hi, float threshold,
+                      CarContacts &list, CarTriManifold &manifold) {
+  manifold.count = 0;
   const float max_gap = margin + threshold;
   const float max_gap2 = max_gap * max_gap + 1e-6f;
   const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
@@ -511,11 +512,20 @@ RSC_HD inline void collide_car_mesh(const car::State &s, const ArenaView &arena,
   }
 }
 
-RSC_HD inline void gather_car_world(const car::State &s, const car::Config &cfg,
-                                    const ArenaView &arena,
-                                    const BroadphaseView &bp, CarContacts &list,
-                                    Vec3 *out_lo = nullptr,
-                                    Vec3 *out_hi = nullptr) {
+RSC_HD inline void collide_car_mesh(const car::State &s, const ArenaView &arena,
+                                    int32_t mesh_index, Vec3 box_center,
+                                    Vec3 core, float margin, Vec3 lo, Vec3 hi,
+                                    float threshold, CarContacts &list) {
+  CarTriManifold manifold;
+  collide_car_mesh_into(s, arena, mesh_index, box_center, core, margin, lo, hi,
+                        threshold, list, manifold);
+}
+
+RSC_HD inline void
+gather_car_world_into(const car::State &s, const car::Config &cfg,
+                      const ArenaView &arena, const BroadphaseView &bp,
+                      CarContacts &list, Vec3 *out_lo, Vec3 *out_hi,
+                      CarTriManifold &scratch_m) {
   list.count = 0;
   list.overflow = 0;
   const float threshold = car_breaking_threshold(cfg);
@@ -546,10 +556,19 @@ RSC_HD inline void gather_car_world(const car::State &s, const car::Config &cfg,
         }
       }
     } else {
-      collide_car_mesh(s, arena, index, box_center, d.core, d.margin, lo, hi,
-                       threshold, list);
+      collide_car_mesh_into(s, arena, index, box_center, d.core, d.margin, lo,
+                            hi, threshold, list, scratch_m);
     }
   }
+}
+
+RSC_HD inline void gather_car_world(const car::State &s, const car::Config &cfg,
+                                    const ArenaView &arena,
+                                    const BroadphaseView &bp, CarContacts &list,
+                                    Vec3 *out_lo = nullptr,
+                                    Vec3 *out_hi = nullptr) {
+  CarTriManifold manifold;
+  gather_car_world_into(s, cfg, arena, bp, list, out_lo, out_hi, manifold);
 }
 
 } // namespace rsc::world

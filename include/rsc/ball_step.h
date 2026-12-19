@@ -103,8 +103,10 @@ RSC_HD inline void write_back(BallState &s, solve::Body &body,
   finish_tick(s, velocity_cache);
 }
 
-RSC_HD inline int32_t solve_ball_world(BallState &s, const ContactList &list) {
-  solve::SystemT<1, 17, 1> sys;
+RSC_HD inline int32_t solve_ball_world_into(BallState &s,
+                                            const ContactList &list,
+                                            solve::SystemT<1, 17, 1> &sys) {
+  sys = solve::SystemT<1, 17, 1>{};
   setup_body(sys.bodies[0], s, false);
   add_ball_world_rows(sys, list, s.pos);
   const int32_t dropped = sys.dropped;
@@ -113,8 +115,14 @@ RSC_HD inline int32_t solve_ball_world(BallState &s, const ContactList &list) {
   return dropped;
 }
 
-RSC_HD inline StepStats step(BallState &s, const ArenaView &arena,
-                             const BroadphaseView &bp, ContactList &list) {
+RSC_HD inline int32_t solve_ball_world(BallState &s, const ContactList &list) {
+  solve::SystemT<1, 17, 1> sys;
+  return solve_ball_world_into(s, list, sys);
+}
+
+RSC_HD inline StepStats step_into(BallState &s, const ArenaView &arena,
+                                  const BroadphaseView &bp, ContactList &list,
+                                  solve::SystemT<1, 17, 1> &sys) {
   StepStats stats;
   if (is_asleep(s))
     return stats;
@@ -128,8 +136,14 @@ RSC_HD inline StepStats step(BallState &s, const ArenaView &arena,
     finish_tick(s);
     return stats;
   }
-  stats.overflow += solve_ball_world(s, list);
+  stats.overflow += solve_ball_world_into(s, list, sys);
   return stats;
+}
+
+RSC_HD inline StepStats step(BallState &s, const ArenaView &arena,
+                             const BroadphaseView &bp, ContactList &list) {
+  solve::SystemT<1, 17, 1> sys;
+  return step_into(s, arena, bp, list, sys);
 }
 
 RSC_HD inline StepStats step(BallState &s, const ArenaView &arena,

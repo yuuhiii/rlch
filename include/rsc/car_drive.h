@@ -218,16 +218,13 @@ RSC_HD inline Controls clamp_controls(Controls c) {
   return c;
 }
 
-RSC_HD inline void pre_tick(State &s, Controls in, const Config &cfg,
-                            const ArenaView &arena, float dt, Forces &f,
-                            const Vec3 *ball_pos = nullptr,
-                            const State *cars = nullptr, int32_t self_idx = -1,
-                            int32_t num_cars = 0) {
+RSC_HD inline void pre_tick_after_wheels(State &s, Controls in,
+                                         const Config &cfg,
+                                         const WheelFrames &fs, float dt,
+                                         Forces &f) {
   const Controls c = clamp_controls(in);
   const Vec3 inertia = local_inertia(cfg);
   const bool pressed = c.jump && !s.last_jump;
-  WheelFrames fs;
-  vehicle_first(s, cfg, arena, fs, ball_pos, cars, self_idx, num_cars);
   const int contacts = count_contacts(fs);
   s.is_on_ground = contacts >= 3;
   const float fwd_uu = dot(s.vel, forward(s)) * kBtToUu;
@@ -253,6 +250,16 @@ RSC_HD inline void pre_tick(State &s, Controls in, const Config &cfg,
         s.car_contact_cooldown > dt ? s.car_contact_cooldown - dt : 0.f;
   }
   s.last_jump = c.jump;
+}
+
+RSC_HD inline void pre_tick(State &s, Controls in, const Config &cfg,
+                            const ArenaView &arena, float dt, Forces &f,
+                            const Vec3 *ball_pos = nullptr,
+                            const State *cars = nullptr, int32_t self_idx = -1,
+                            int32_t num_cars = 0) {
+  WheelFrames fs;
+  vehicle_first(s, cfg, arena, fs, ball_pos, cars, self_idx, num_cars);
+  pre_tick_after_wheels(s, in, cfg, fs, dt, f);
 }
 
 RSC_HD inline void integrate_free(State &s, const Config &cfg, Forces &f,
