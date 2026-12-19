@@ -261,7 +261,7 @@ __global__ void export_obs_kernel(const SoaBuffer state, int32_t num_cars,
     dst += kExportObsCarWidth;
   }
   const size_t pads_off =
-      offsetof(ArenaMatch<C>, pads) + offsetof(pads::State, cooldown);
+      offsetof(ArenaMatch<C>, pads) + offsetof(pads::PadState, cooldown);
   for (int32_t p = 0; p < pads::kNumPads; ++p)
     dst[p] = load_soa_f32(state, i, pads_off + static_cast<size_t>(p) * 4);
 }
