@@ -103,10 +103,10 @@ RSC_HD inline void write_back(BallState &s, solve::Body &body,
   finish_tick(s, velocity_cache);
 }
 
-RSC_HD inline int32_t solve_ball_world_into(BallState &s,
-                                            const ContactList &list,
-                                            solve::SystemT<1, 17, 1> &sys) {
-  sys = solve::SystemT<1, 17, 1>{};
+template <class Sys>
+RSC_HD inline int32_t
+solve_ball_world_into_sys(BallState &s, const ContactList &list, Sys &sys) {
+  sys = Sys{};
   setup_body(sys.bodies[0], s, false);
   add_ball_world_rows(sys, list, s.pos);
   const int32_t dropped = sys.dropped;
@@ -115,14 +115,21 @@ RSC_HD inline int32_t solve_ball_world_into(BallState &s,
   return dropped;
 }
 
+RSC_HD inline int32_t solve_ball_world_into(BallState &s,
+                                            const ContactList &list,
+                                            solve::SystemT<1, 17, 1> &sys) {
+  return solve_ball_world_into_sys(s, list, sys);
+}
+
 RSC_HD inline int32_t solve_ball_world(BallState &s, const ContactList &list) {
   solve::SystemT<1, 17, 1> sys;
   return solve_ball_world_into(s, list, sys);
 }
 
-RSC_HD inline StepStats step_into(BallState &s, const ArenaView &arena,
-                                  const BroadphaseView &bp, ContactList &list,
-                                  solve::SystemT<1, 17, 1> &sys) {
+template <class Sys>
+RSC_HD inline StepStats step_into_sys(BallState &s, const ArenaView &arena,
+                                      const BroadphaseView &bp,
+                                      ContactList &list, Sys &sys) {
   StepStats stats;
   if (is_asleep(s))
     return stats;
@@ -136,8 +143,14 @@ RSC_HD inline StepStats step_into(BallState &s, const ArenaView &arena,
     finish_tick(s);
     return stats;
   }
-  stats.overflow += solve_ball_world_into(s, list, sys);
+  stats.overflow += solve_ball_world_into_sys(s, list, sys);
   return stats;
+}
+
+RSC_HD inline StepStats step_into(BallState &s, const ArenaView &arena,
+                                  const BroadphaseView &bp, ContactList &list,
+                                  solve::SystemT<1, 17, 1> &sys) {
+  return step_into_sys(s, arena, bp, list, sys);
 }
 
 RSC_HD inline StepStats step(BallState &s, const ArenaView &arena,
