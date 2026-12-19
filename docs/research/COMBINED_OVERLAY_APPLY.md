@@ -3,25 +3,36 @@
 ## Overlay base
 
 - Live overlay target: `E:\rl-bot\unlabeled`, branch `main...origin/main`, clean
-  working tree (`git status --porcelain` empty), `HEAD = ffdf56c73888e0708c1c8fa337f98f94cbc89dd6`
-  (`ffdf56c`, `feat(rewards): faster ball approach and a fading powerslide bonus`).
+  working tree, `HEAD = 29457850d355ce0c7cccb49205698f5f8ee9ed0e` (`2945785`,
+  `fix(train): snapshot the state before stepping for the powerslide bonus`).
   The live checkout was only read/copied or queried with read-only
   `git apply --check`; it was never modified.
+- **Base moved during authoring:** the live overlay was at
+  `ffdf56c73888e0708c1c8fa337f98f94cbc89dd6` when work started; it advanced by
+  one commit to `2945785`, touching `tools/train_d3_1v1.py` (snapshot
+  `cur_obs["state"].clone()` before `env.step`) and `tests/test_train_d3.py`
+  (adds `InPlaceStateEnv`/`RecordingSlide`/`SlideStateTest`). The combined diff
+  was rebuilt from the current on-disk tracked files at `2945785`, preserves
+  that commit's `prev_state` clone and `SlideStateTest`, and all validation below
+  was repeated on a fresh archive of `2945785`. An earlier interim build on
+  `ffdf56c` also applied cleanly and passed `test_train_d3.py` 24 OK (1 skip)
+  before the live tree moved.
 - Authoring worktree: `E:\rl-bot\rocketsim_cuda\.worktrees\impl-overlay-combined`,
-  branch `perf/overlay-combined` (base `ac8637d`). The combined patch targets the
-  then-current live overlay working files at `ffdf56c`.
+  branch `perf/overlay-combined` (base `ac8637d`). Only `docs/patches/` and
+  `docs/research/` files are committed there.
 - Patch: `docs/patches/trainer_all_perf_combined.patch` — pure LF (0 CR bytes,
   1,722 LF lines, 81,577 bytes), unified `git diff` with paths relative to the
   overlay root (`a/python/...`, `b/python/...`, `a/tools/...`, `a/tests/...`).
-- Build method: `git -C E:\rl-bot\unlabeled archive HEAD --format=tar` extracted to
-  a unique sibling temp directory under `%TEMP%`, text normalized to LF,
-  initialized as a throwaway git repo (`core.autocrlf=false`), committed as base.
-  Applied `nexto_packed_trainer.patch` (clean), then
-  `trainer_terminal_bootstrap.patch` (`git apply --3way`, clean), then
-  `trainer_snapshot_compile.patch` (`git apply --3way`, one conflict in
+- Build method: `git -C E:\rl-bot\unlabeled archive HEAD --format=tar` extracted
+  to unique sibling temp directories under `%TEMP%`, text normalized to LF,
+  initialized as a throwaway git repo (`core.autocrlf=false`), committed as
+  base. The four patches were merged in order: `nexto_packed_trainer.patch`
+  (clean), then `trainer_terminal_bootstrap.patch` (`git apply --3way`, clean),
+  then `trainer_snapshot_compile.patch` (`git apply --3way`, one conflict in
   `tools/train_d3_1v1.py` `SnapshotActor.act`, resolved), then
-  `trainer_reward_prune.patch` (`git apply --3way`, clean). The final diff was
-  emitted from that base commit to the combined working tree and normalized to LF.
+  `trainer_reward_prune.patch` (`git apply --3way`, clean). The rebased combined
+  patch is the diff from the `2945785` base tree to the resolved tree,
+  normalized to LF.
 
 ## Exact apply command
 
@@ -48,8 +59,8 @@ git apply --ignore-whitespace docs/patches/trainer_all_perf_combined.patch
 ```
 
 On LF working files, on a `core.autocrlf=true` checkout whose working files are
-CRLF (index LF), and on the current live overlay mixed working tree, plain
-`git apply --check` succeeds; the fallback is not needed there.
+CRLF (index/blobs LF), and on the current live overlay's mixed working tree,
+plain `git apply --check` succeeds; the fallback is not needed there.
 
 ## What it supersedes
 
@@ -62,9 +73,9 @@ patches together and supersedes applying any of them individually:
 - `docs/patches/trainer_reward_prune.patch`
 
 Do not apply any of the four on top of the combined patch. Their files are left
-unchanged on the branch; each original patch still applies standalone to the
-current live overlay (read-only `git -C E:\rl-bot\unlabeled apply --check` exits 0
-for all four). The combined patch touches the same 13 files:
+unchanged on the branch; each original patch still passes standalone read-only
+`git -C E:\rl-bot\unlabeled apply --check` on current `2945785` (all exit 0).
+The combined patch touches the same 13 files:
 
 `python/d3_dribble_profile.py`, `python/nexto_opponent.py`,
 `python/rewards/stack.py`, `python/rl_arch.py`, `tests/test_d3_bot.py`,
@@ -107,23 +118,28 @@ for all four). The combined patch touches the same 13 files:
    missing-`q`/`kv`/`kvp`/`None` cases are covered in both layouts, appended
    `state`/`qm_raw` outputs are covered, and `SnapshotActorTest` checks both full
    and packed inputs (including no `pack_kv` on native packed). Existing nexto
-   tests for `obs_for`/`FakeEnv` legacy fallback and `pack_kv` identity were kept.
+   tests for `obs_for`/`FakeEnv` legacy fallback, `pack_kv` identity, and the
+   live `SlideStateTest` in-place-state regression were kept.
+6. **Moved live commit preserved:** `prev_state = cur_obs["state"].clone()` in
+   `collect_rollout_fast` and the `InPlaceStateEnv`/`SlideStateTest` regression
+   test from `2945785` remain in the patched tree and pass.
 
 ## Validation performed locally (Windows, CPU only)
 
 Python 3.11.9, `torch 2.15.0+cpu`, no CUDA (`torch.cuda.is_available()` False),
-git 2.45.1.
+git 2.45.1. All apply/compile/test checks below were run on fresh extracts of
+the current live archive at `2945785`.
 
 ### Apply checks
 
 | Target | Command | Result |
 |---|---|---|
-| Fresh LF copy of live overlay archive (`ffdf56c`), `core.autocrlf=false` | `git apply --check` then `git apply` | both exit **0**; `git status` shows 13 modified files |
+| Fresh LF copy of live overlay archive (`2945785`), `core.autocrlf=false` | `git apply --check` then `git apply` | both exit **0**; `git status` shows 13 modified files |
 | `core.autocrlf=true` checkout with CRLF working files (index/blobs LF; verified `rl_arch.py` had 394 CRLF, 0 lone LF) | plain `git apply --check` then `git apply` | both exit **0**; 13 modified files |
 | True CRLF-blob repo (`core.autocrlf=false`, archive converted to CRLF before committing; blob/worktree CRLF) | plain `git apply --check` | exit **1** (`error: patch failed: python/d3_dribble_profile.py:2`, does not apply) |
 | Same CRLF-blob repo | `git apply --ignore-whitespace --check`, then `--ignore-whitespace` apply | both exit **0**; 13 modified files |
-| Live `E:\rl-bot\unlabeled` (read-only) | `git apply --check` combined patch | exit **0** |
-| Live `E:\rl-bot\unlabeled` (read-only) | `git apply --check` each of the 4 original patches on its own | all exit **0** |
+| Live `E:\rl-bot\unlabeled` at `2945785` (read-only, clean) | `git apply --check` combined patch | exit **0** |
+| Live `E:\rl-bot\unlabeled` at `2945785` (read-only) | `git apply --check` each of the 4 original patches on its own | all exit **0** |
 
 ### Compile
 
@@ -147,7 +163,7 @@ research schema reports real `nexto_packed` available
 
 | Test file | Result |
 |---|---|
-| `python tests/test_train_d3.py` | **Ran 24 tests — OK (skipped=1)**; the skip is `test_packed_branch_appends_state_on_packed_spec` because the real `nexto_packed` schema is present (the other packed profile-selection tests exercise the real schema) |
+| `python tests/test_train_d3.py` | **Ran 25 tests — OK (skipped=1)**; includes the moved-live `SlideStateTest` passing; the skip is `test_packed_branch_appends_state_on_packed_spec` because the real `nexto_packed` schema is present (the other packed profile-selection tests exercise the real schema) |
 | `python tests/test_rewards.py` | **Ran 24 tests — OK** (StackTest 17, LibraryTest 5, StateSpecTest 2 including real packed `with_state_output`) |
 | `python tests/test_d3_bot.py` | **Ran 14 tests — OK** |
 | Extra: `python tests/test_train_tools.py` | Ran 10 tests — OK |

@@ -91,11 +91,14 @@ produced for it (authored/validated against overlay HEAD `ffdf56c`):
   patch resolving the shared-hunk conflicts between the nexto, terminal
   bootstrap and snapshot patches so all can be applied at once.
 
-The live overlay advanced while these were being written (through `ffdf56c`
-to `2945785` at final validation). Read-only `git apply --check` passed for
-all five patch files on the then-current live overlay `2945785`; the
-combined patch's temp-copy apply/compile/test run was performed on `ffdf56c`.
-Re-check before applying if the overlay has moved again.
+The live overlay advanced while these were being written (`ffdf56c` to
+`2945785` at final validation). Read-only `git apply --check` passed for all
+five patch files on live `2945785`. The four individual patches were
+temp-copy tested on `ffdf56c`; the combined patch was rebuilt and revalidated
+on a fresh `2945785` copy (`test_train_d3.py` 25 tests OK with 1 skip,
+`test_rewards.py` 24 OK, `test_d3_bot.py` 14 OK, plus train-tools/reward-bonus
+extras all OK, and `py_compile` on all 13 patched files). Re-check before
+applying if the overlay has moved again.
 
 Expected trainer gains from prior research (not measured here): removing the
 per-step truncation host sync/full critic forward and pruning reward terms are
@@ -142,3 +145,7 @@ wall-time A/B runs plus Elo/KL/value-EV gates.
   trusting learning curves. The target 2-3x still requires the larger
   architectural trainer changes from the reports; this branch supplies the
   safe engine/profile work and the first quality-preserving trainer patches.
+- Combined-patch review note: rollout storage is expected to be freshly
+  allocated by the trainer. Reusing the same storage buffer across a
+  `collect_final_obs` True -> False transition is not supported and could
+  retain stale `terminal_covered` flags; fresh buffers are unaffected.

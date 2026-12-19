@@ -601,7 +601,7 @@ index e5ff28d..a01cc1d 100644
  if __name__ == "__main__":
      unittest.main()
 diff --git a/tests/test_train_d3.py b/tests/test_train_d3.py
-index bd46dfb..d619982 100644
+index 4e1c92a..8cc6049 100644
 --- a/tests/test_train_d3.py
 +++ b/tests/test_train_d3.py
 @@ -19,30 +19,36 @@ import train_d3_1v1 as td  # noqa: E402
@@ -913,7 +913,7 @@ index bd46dfb..d619982 100644
  
  
  
-@@ -115,10 +354,190 @@ class HighVramFlagTest(unittest.TestCase):
+@@ -148,10 +387,190 @@ class HighVramFlagTest(unittest.TestCase):
      def test_presets_and_explicit_override(self):
          a = td.parse_args([])
          self.assertEqual((a.rollout_steps, a.pool_size), (32, 8))
@@ -1104,7 +1104,7 @@ index bd46dfb..d619982 100644
  
  
  class OpponentMaskTest(unittest.TestCase):
-@@ -148,5 +567,100 @@ class OpponentMaskTest(unittest.TestCase):
+@@ -181,5 +600,100 @@ class OpponentMaskTest(unittest.TestCase):
          self.assertTrue(all(torch.isfinite(torch.tensor(stats))))
  
  
@@ -1336,7 +1336,7 @@ index f2f98d2..5b497c0 100644
          tm.start("rollout: policy forward + sample")
          with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp):
 diff --git a/tools/train_d3_1v1.py b/tools/train_d3_1v1.py
-index f531594..7c2df1d 100644
+index 8850e9a..c15fff0 100644
 --- a/tools/train_d3_1v1.py
 +++ b/tools/train_d3_1v1.py
 @@ -23,6 +23,7 @@ import math
@@ -1557,7 +1557,7 @@ index f531594..7c2df1d 100644
          for lo, hi, opp in opponents or ():
              if hasattr(opp, "observe"):
                  opp.observe(act_2d[lo:hi])
-@@ -309,21 +408,57 @@ def collect_rollout_fast(
+@@ -310,21 +409,57 @@ def collect_rollout_fast(
                  opp.reset_where(out.done[lo:hi])
  
          cur_obs = out.obs
@@ -1626,7 +1626,7 @@ index f531594..7c2df1d 100644
  
  
  def ppo_update_fast(
-@@ -461,7 +596,7 @@ def evaluate_policy(
+@@ -462,7 +597,7 @@ def evaluate_policy(
      for _ in range(steps):
          obs = eval_env.obs
          car_pos, ball_pos, ball_vel, dist, on_ground, _ = _extract_nexto_kinematics(
@@ -1635,7 +1635,7 @@ index f531594..7c2df1d 100644
          )
  
          # Ground dribble: on ground, ball close & elevated onto roof/hood
-@@ -512,8 +647,12 @@ def evaluate_policy(
+@@ -513,8 +648,12 @@ def evaluate_policy(
                  act, _, _ = model.act_and_value(_seat_obs(obs), deterministic=False)
                  act_2d = act.reshape(n, 2).contiguous()
              else:
@@ -1650,7 +1650,7 @@ index f531594..7c2df1d 100644
                  act_b, _, _ = model.act_and_value(blue_obs, deterministic=False)
                  if hasattr(opponent, "act_obs"):
                      act_o = opponent.act_obs(obs, 0, n)
-@@ -596,6 +735,9 @@ def _save_checkpoint(
+@@ -597,6 +736,9 @@ def _save_checkpoint(
  def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
      p = argparse.ArgumentParser(description="Train Diamond 3 1v1 StrikerNet bot.")
      p.add_argument("--soccar", default="collision_meshes/soccar")
@@ -1660,7 +1660,7 @@ index f531594..7c2df1d 100644
      p.add_argument("--count", type=int, default=32768, help="Parallel training arenas N")
      p.add_argument("--eval-count", type=int, default=256, help="Parallel eval arenas")
      p.add_argument("--rollout-steps", type=int, default=None, help="Steps per arena per update (32; 64 with --high-vram)")
-@@ -703,6 +845,7 @@ def main(argv: list[str] | None = None) -> None:
+@@ -704,6 +846,7 @@ def main(argv: list[str] | None = None) -> None:
          n_blocks=args.n_blocks,
          checkpoint_dir=str(ckpt_dir),
          with_state=args.rewards is not None,
@@ -1668,7 +1668,7 @@ index f531594..7c2df1d 100644
      )
      profile.save(ckpt_dir / "profile.json")
  
-@@ -718,6 +861,7 @@ def main(argv: list[str] | None = None) -> None:
+@@ -719,6 +862,7 @@ def main(argv: list[str] | None = None) -> None:
          d_model=args.d_model,
          d_pad=args.d_pad,
          n_blocks=args.n_blocks,
@@ -1676,7 +1676,7 @@ index f531594..7c2df1d 100644
      )
      eval_env = RLTrainEnv.from_profile(eval_profile)
      # Match-focused eval mix (kickoff + aerial + backboard + slow_ball + corner + roof_ball)
-@@ -785,6 +929,7 @@ def main(argv: list[str] | None = None) -> None:
+@@ -786,6 +930,7 @@ def main(argv: list[str] | None = None) -> None:
      print(f"[opponents] Nexto drives orange in {n_nexto}, ? in {n_qm}, past snapshots in {n_pool}, "
            f"self-play in {env.count - n_nexto - n_qm - n_pool} of {env.count} arenas")
      pool = OpponentPool(capacity=args.pool_size)
@@ -1684,7 +1684,7 @@ index f531594..7c2df1d 100644
      if "pool" in resumed_extra:
          pool.load_state_dict(resumed_extra["pool"], lambda: copy.deepcopy(model))
      rng = random.Random(args.seed)
-@@ -872,11 +1017,24 @@ def main(argv: list[str] | None = None) -> None:
+@@ -873,11 +1018,24 @@ def main(argv: list[str] | None = None) -> None:
              snap = pool.pick(rng)
              opp_model = snap.model if snap is not None else (prev_snapshot or getattr(train_model, "_orig_mod", train_model))
              lo = n_nexto + n_qm
@@ -1710,7 +1710,7 @@ index f531594..7c2df1d 100644
          raw_rew_mean = buf.rewards.mean().item()
          if normalizer is not None:
              normalizer.normalize_(buf.rewards, buf.terminated.bool() | buf.truncated.bool())
-@@ -942,7 +1100,8 @@ def main(argv: list[str] | None = None) -> None:
+@@ -943,7 +1101,8 @@ def main(argv: list[str] | None = None) -> None:
                  ret_std=normalizer.std.item() if normalizer is not None else None,
                  lr=optimizer.param_groups[0]["lr"], stage=stages.stage_name, elo=pool.learner_elo,
                  reward_terms=reward_terms, steer_change=steer_change, slide_bonus=slide_bonus,
