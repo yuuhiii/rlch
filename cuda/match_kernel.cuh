@@ -9,6 +9,7 @@
 namespace rsc::env {
 
 constexpr int32_t kMatchBlockSize = 64;
+constexpr int32_t kColdBlocksPerSm = 8;
 constexpr int32_t kMatchExportBlockSize = 128;
 constexpr int32_t kObsWarpsPerBlock = 2;
 constexpr int32_t kObsBlockSize = kObsWarpsPerBlock * 32;
@@ -226,17 +227,11 @@ __global__ void __launch_bounds__(kMatchBlockSize, HotBlocks)
 }
 
 template <int32_t C>
-__global__ void __launch_bounds__(kMatchBlockSize, 8)
-    step_match_cold_kernel(SoaBuffer state, const float *controls,
-                           const __grid_constant__ Shared shared,
-                           unsigned long long *stats,
-                           const int32_t *active_count, const int32_t *active,
-                           const uint8_t *remaining, int32_t num_blue,
-                           int32_t num_cars, int32_t ticks) {
-  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= *active_count)
-    return;
-  const int32_t idx = active[i];
+__device__ inline void
+cold_match_arena(SoaBuffer state, const float *controls, const Shared &shared,
+                 unsigned long long *stats, int32_t idx,
+                 const uint8_t *remaining, int32_t num_blue, int32_t num_cars,
+                 int32_t ticks) {
   ArenaMatchRaw<C> raw;
   ArenaMatch<C> &a = raw_match<C>(raw);
   load_soa(state, idx, a);
@@ -249,6 +244,23 @@ __global__ void __launch_bounds__(kMatchBlockSize, 8)
   step_match_ticks<C>(a, ctrls, shared, rem, num_blue, num_cars);
   store_soa(state, idx, a);
   accumulate_match_stats<C>(a, num_blue, num_cars, stats);
+}
+
+template <int32_t C>
+__global__ void __launch_bounds__(kMatchBlockSize, kColdBlocksPerSm)
+    step_match_cold_kernel(SoaBuffer state, const float *controls,
+                           const __grid_constant__ Shared shared,
+                           unsigned long long *stats, int32_t *active_count,
+                           const int32_t *active, const uint8_t *remaining,
+                           int32_t num_blue, int32_t num_cars, int32_t ticks) {
+  const int32_t count = active_count[kColdCountSlot];
+  const int32_t stride = gridDim.x * blockDim.x;
+  for (int32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += stride) {
+    cold_match_arena<C>(state, controls, shared, stats, active[i], remaining,
+                        num_blue, num_cars, ticks);
+  }
+  retire_cold_warp(active_count, stride / 32);
 }
 
 template <int32_t C>
@@ -417,25 +429,24 @@ cudaError_t launch_match_step_t(SoaBuffer state, const float *controls,
   if (count <= 0)
     return cudaSuccess;
   const int32_t blocks = match_blocks_for(count);
-  cudaError_t err =
-      cudaMemsetAsync(scratch.active_count, 0, sizeof(int32_t), stream);
-  if (err != cudaSuccess)
-    return err;
   constexpr int32_t kHotBlocks = C <= 2 ? 10 : 8;
   step_match_hot_kernel<C, kHotBlocks><<<blocks, kMatchBlockSize, 0, stream>>>(
       state, controls, shared, stats, scratch.active_count, scratch.active,
       scratch.remaining, num_blue, num_cars, count, ticks);
-  err = cudaGetLastError();
+  const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess)
     return err;
+  const int32_t sms = sm_count();
   if (count <= warp_cold_max_count()) {
     constexpr int32_t W = kColdWarpsPerBlock<C>;
-    const int32_t cold_blocks = (count + W - 1) / W;
+    const int32_t cold_blocks =
+        capped_blocks((count + W - 1) / W, kColdWarpBlocksPerSm<C>, sms);
     step_match_cold_warp_kernel<C><<<cold_blocks, W * 32, 0, stream>>>(
         state, controls, shared, stats, scratch.active_count, scratch.active,
         scratch.remaining, num_blue, num_cars, ticks);
   } else {
-    step_match_cold_kernel<C><<<blocks, kMatchBlockSize, 0, stream>>>(
+    const int32_t cold_blocks = capped_blocks(blocks, kColdBlocksPerSm, sms);
+    step_match_cold_kernel<C><<<cold_blocks, kMatchBlockSize, 0, stream>>>(
         state, controls, shared, stats, scratch.active_count, scratch.active,
         scratch.remaining, num_blue, num_cars, ticks);
   }

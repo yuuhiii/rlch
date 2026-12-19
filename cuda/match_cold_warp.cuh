@@ -2,12 +2,14 @@
 
 #include <cstddef>
 
+#include "cold_retire.cuh"
 #include "env_kernel.h"
 #include "rsc/env_step.h"
 
 namespace rsc::env {
 
 template <int32_t C> constexpr int32_t kColdWarpsPerBlock = 2;
+template <int32_t C> constexpr int32_t kColdWarpBlocksPerSm = C <= 2 ? 4 : 3;
 
 template <int32_t C>
 using CoupledSysT = solve::SystemT<1 + C, pair::MatchSysTraits<C>::kMaxRows,
@@ -352,29 +354,12 @@ step_match_cold_warp_tick(ArenaScratch<C> &ws, const Shared &shared,
 }
 
 template <int32_t C>
-__global__ void __launch_bounds__(kColdWarpsPerBlock<C> * 32, C <= 2 ? 4 : 3)
-    step_match_cold_warp_kernel(SoaBuffer state, const float *controls,
-                                const __grid_constant__ Shared shared,
-                                unsigned long long *stats,
-                                const int32_t *active_count,
-                                const int32_t *active, const uint8_t *remaining,
-                                int32_t num_blue, int32_t num_cars,
-                                int32_t ticks) {
-  constexpr int32_t W = kColdWarpsPerBlock<C>;
-  static_assert(alignof(ArenaScratch<C>) <= 16);
-  static_assert(offsetof(ArenaScratch<C>, a) == 0);
-  constexpr size_t kScratchVecs = (sizeof(ArenaScratch<C>) + 15) / 16;
-  __shared__ uint4 smem_raw[W][kScratchVecs];
-  static_assert(sizeof(smem_raw) <= 49152);
-  const int32_t warp_in_block = threadIdx.x >> 5;
-  const int32_t lane = threadIdx.x & 31;
-  const int32_t slot = blockIdx.x * W + warp_in_block;
-  if (slot >= *active_count)
-    return;
-  ArenaScratch<C> &ws =
-      *reinterpret_cast<ArenaScratch<C> *>(smem_raw[warp_in_block]);
-  uint32_t *a_words = reinterpret_cast<uint32_t *>(smem_raw[warp_in_block]);
-  const int32_t idx = active[slot];
+__device__ inline void
+cold_warp_arena(ArenaScratch<C> &ws, SoaBuffer state, const float *controls,
+                const Shared &shared, unsigned long long *stats, int32_t idx,
+                const uint8_t *remaining, int32_t num_blue, int32_t num_cars,
+                int32_t ticks, int32_t lane) {
+  uint32_t *a_words = reinterpret_cast<uint32_t *>(&ws);
   for (int32_t off = lane; off < kStructWords<ArenaMatch<C>>; off += 32) {
     a_words[off] =
         __ldg(&state.words[static_cast<size_t>(off) * state.capacity + idx]);
@@ -402,6 +387,36 @@ __global__ void __launch_bounds__(kColdWarpsPerBlock<C> * 32, C <= 2 ? 4 : 3)
   }
   if (lane == 0)
     accumulate_match_stats<C>(ws.a, num_blue, num_cars, stats);
+  __syncwarp();
+}
+
+template <int32_t C>
+__global__ void __launch_bounds__(kColdWarpsPerBlock<C> * 32,
+                                  kColdWarpBlocksPerSm<C>)
+    step_match_cold_warp_kernel(SoaBuffer state, const float *controls,
+                                const __grid_constant__ Shared shared,
+                                unsigned long long *stats,
+                                int32_t *active_count, const int32_t *active,
+                                const uint8_t *remaining, int32_t num_blue,
+                                int32_t num_cars, int32_t ticks) {
+  constexpr int32_t W = kColdWarpsPerBlock<C>;
+  static_assert(alignof(ArenaScratch<C>) <= 16);
+  static_assert(offsetof(ArenaScratch<C>, a) == 0);
+  constexpr size_t kScratchVecs = (sizeof(ArenaScratch<C>) + 15) / 16;
+  __shared__ uint4 smem_raw[W][kScratchVecs];
+  static_assert(sizeof(smem_raw) <= 49152);
+  const int32_t warp_in_block = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  ArenaScratch<C> &ws =
+      *reinterpret_cast<ArenaScratch<C> *>(smem_raw[warp_in_block]);
+  const int32_t count = active_count[kColdCountSlot];
+  const int32_t total_warps = gridDim.x * W;
+  for (int32_t slot = blockIdx.x * W + warp_in_block; slot < count;
+       slot += total_warps) {
+    cold_warp_arena<C>(ws, state, controls, shared, stats, active[slot],
+                       remaining, num_blue, num_cars, ticks, lane);
+  }
+  retire_cold_warp(active_count, total_warps);
 }
 
 } // namespace rsc::env

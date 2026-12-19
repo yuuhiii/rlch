@@ -32,6 +32,24 @@ inline bool &obs_staged() {
   return value;
 }
 
+constexpr int32_t kColdCounterWords = 2;
+constexpr int32_t kMaxCachedDevices = 16;
+
+inline int32_t sm_count() {
+  static int32_t cached[kMaxCachedDevices] = {};
+  int32_t dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxCachedDevices)
+    return 0;
+  if (cached[dev] > 0)
+    return cached[dev];
+  int32_t value = 0;
+  if (cudaDeviceGetAttribute(&value, cudaDevAttrMultiProcessorCount, dev) !=
+      cudaSuccess)
+    return 0;
+  cached[dev] = value;
+  return value;
+}
+
 struct StepScratch {
   int32_t *active = nullptr;
   uint8_t *remaining = nullptr;
