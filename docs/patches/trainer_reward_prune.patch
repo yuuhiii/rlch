@@ -1,5 +1,5 @@
 diff --git a/python/rewards/stack.py b/python/rewards/stack.py
-index 0b70bbc..a0a8ccd 100644
+index 6e17d54..03106fd 100644
 --- a/python/rewards/stack.py
 +++ b/python/rewards/stack.py
 @@ -115,7 +115,7 @@ def _parse_term(raw: dict[str, Any]) -> Term:
@@ -11,7 +11,7 @@ index 0b70bbc..a0a8ccd 100644
  
      def __init__(self, config: dict[str, Any], device: torch.device | str = "cpu") -> None:
          for mod in config.get("imports", []):
-@@ -134,14 +134,25 @@ class RewardStack:
+@@ -134,14 +134,27 @@ class RewardStack:
              if unknown:
                  raise ValueError(f"stage {name!r} overrides unknown terms {sorted(unknown)}")
          self.labels = labels
@@ -19,6 +19,7 @@ index 0b70bbc..a0a8ccd 100644
 +        self._host_weights = [t.weight for t in self.terms]
 +        self.weights = torch.tensor(self._host_weights, dtype=torch.float32, device=device)
 +        self._weights_sig = (id(self.weights), self.weights._version)
++        self._terms_sig = tuple(id(t) for t in self.terms)
 +        self.active_mask = tuple(w != 0.0 for w in self._host_weights)
 +        self._active_idx = tuple(i for i, on in enumerate(self.active_mask) if on)
 +        self._eager_fns: dict[tuple[int, ...], Any] = {}
@@ -36,12 +37,13 @@ index 0b70bbc..a0a8ccd 100644
 +        """Fuse the active terms into one graph per active mask (hundreds of tiny kernels -> a few), nyaa~"""
 +        self._use_compiled = True
 +        self._compiled_fns.clear()
++        self._refresh_terms()
 +        self._refresh_weights()
 +        self._step_fn = self._build_step_fn(self._active_idx)
          return self
  
      @classmethod
-@@ -157,8 +168,76 @@ class RewardStack:
+@@ -157,8 +170,94 @@ class RewardStack:
          for i, label in enumerate(self.labels):
              if label in over:
                  self.weights[i] = over[label]
@@ -65,8 +67,9 @@ index 0b70bbc..a0a8ccd 100644
 +            raw = torch.stack([t.value(ctx) for t in terms])
 +            weighted = raw * weights.index_select(0, active_index).view(-1, 1, 1)
 +            total = weighted.sum(dim=0)
-+            means = torch.zeros(n_terms, dtype=weights.dtype, device=weights.device)
-+            means = means.index_copy(0, active_index, weighted.mean(dim=(1, 2)))
++            active_means = weighted.mean(dim=(1, 2))
++            means = torch.zeros(n_terms, dtype=active_means.dtype, device=active_means.device)
++            means = means.index_copy(0, active_index, active_means)
 +            return total, means
 +        return _step_active
 +
@@ -83,8 +86,9 @@ index 0b70bbc..a0a8ccd 100644
 +            raw = torch.stack([t.value(ctx) for t in terms])
 +            weighted = raw * weights.index_select(0, active_index).view(-1, 1, 1)
 +            total = weighted.sum(dim=0)
-+            means = torch.zeros(n_terms, dtype=weights.dtype, device=weights.device)
-+            means = means.index_copy(0, active_index, weighted.mean(dim=(1, 2)))
++            active_means = weighted.mean(dim=(1, 2))
++            means = torch.zeros(n_terms, dtype=active_means.dtype, device=active_means.device)
++            means = means.index_copy(0, active_index, active_means)
 +            return total, means
 +        return _ctx_active
 +
@@ -106,19 +110,35 @@ index 0b70bbc..a0a8ccd 100644
 +        sig = (id(self.weights), self.weights._version)
 +        if sig == self._weights_sig:
 +            return
++        prev_weight_id = self._weights_sig[0]
 +        self._weights_sig = sig
++        if prev_weight_id != id(self.weights):
++            self._eager_fns.clear()
++            self._compiled_fns.clear()
++            self._ctx_fns.clear()
 +        self._host_weights = [float(w) for w in self.weights.detach().to("cpu").reshape(-1).tolist()]
 +        active_idx = tuple(i for i, w in enumerate(self._host_weights) if w != 0.0)
-+        if active_idx == self._active_idx:
++        if active_idx == self._active_idx and prev_weight_id == id(self.weights):
 +            return
 +        self._active_idx = active_idx
 +        self.active_mask = tuple(i in active_idx for i in range(len(self.terms)))
 +        self._step_fn = self._build_step_fn(active_idx)
 +
++    def _refresh_terms(self) -> None:
++        """Rebuild cached term closures when ``self.terms`` entries are replaced."""
++        terms_sig = tuple(id(t) for t in self.terms)
++        if terms_sig == self._terms_sig:
++            return
++        self._terms_sig = terms_sig
++        self._eager_fns.clear()
++        self._compiled_fns.clear()
++        self._ctx_fns.clear()
++        self._step_fn = self._build_step_fn(self._active_idx)
++
      def raw_values(self, ctx: RewardContext) -> torch.Tensor:
          """Unweighted term values ``[K, N, 2]``."""
          if not self.terms:
-@@ -169,6 +248,7 @@ class RewardStack:
+@@ -169,6 +268,7 @@ class RewardStack:
          self, prev: torch.Tensor, cur: torch.Tensor, terminated: torch.Tensor,
          truncated: torch.Tensor, weights: torch.Tensor,
      ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -126,20 +146,22 @@ index 0b70bbc..a0a8ccd 100644
          weighted = self.raw_values(RewardContext(prev, cur, terminated, truncated)) * weights.view(-1, 1, 1)
          return weighted.sum(dim=0), weighted.mean(dim=(1, 2))
  
-@@ -178,6 +258,7 @@ class RewardStack:
+@@ -178,6 +278,8 @@ class RewardStack:
          """Total reward ``[N, 2]`` from raw state tensors (the compiled hot path)."""
          if not self.terms:
              return torch.zeros(cur.shape[:2], device=cur.device)
++        self._refresh_terms()
 +        self._refresh_weights()
          total, means = self._step_fn(prev, cur, terminated, truncated, self.weights)
          self._acc += means
          self._acc_steps += 1
-@@ -186,10 +267,15 @@ class RewardStack:
+@@ -186,10 +288,16 @@ class RewardStack:
      def __call__(self, ctx: RewardContext) -> torch.Tensor:
          if not self.terms:
              return ctx.zeros()
 -        weighted = self.raw_values(ctx) * self.weights.view(-1, 1, 1)
 -        self._acc += weighted.mean(dim=(1, 2))
++        self._refresh_terms()
 +        self._refresh_weights()
 +        fn = self._ctx_fns.get(self._active_idx)
 +        if fn is None:
@@ -154,10 +176,10 @@ index 0b70bbc..a0a8ccd 100644
      def pop_breakdown(self) -> dict[str, float]:
          """Mean weighted contribution per term per agent-step since the last pop (one sync)."""
 diff --git a/tests/test_rewards.py b/tests/test_rewards.py
-index 9b391e9..5291d66 100644
+index e5ff28d..a9ff563 100644
 --- a/tests/test_rewards.py
 +++ b/tests/test_rewards.py
-@@ -134,6 +134,81 @@ class StackTest(unittest.TestCase):
+@@ -134,6 +134,114 @@ class StackTest(unittest.TestCase):
          b = s.step(prev, cur, term, trunc)
          torch.testing.assert_close(a, b)
  
@@ -235,6 +257,39 @@ index 9b391e9..5291d66 100644
 +        r2 = s.step(blank(4), blank(4), torch.zeros(4), torch.zeros(4, dtype=torch.bool))
 +        torch.testing.assert_close(r2, torch.zeros(4, 2))
 +        self.assertEqual(s.pop_breakdown(), {"constant": 0.0, "c2": 0.0})
++
++    def test_low_precision_weights_keep_breakdown_dtype(self):
++        for dtype in (torch.float16, torch.bfloat16):
++            s = self._stack([{"reward": "constant", "weight": 2.0},
++                             {"reward": "constant", "label": "off", "weight": 0.0}])
++            s.weights = s.weights.to(dtype)
++            r = s.step(blank(3), blank(3), torch.zeros(3), torch.zeros(3, dtype=torch.bool))
++            torch.testing.assert_close(r, torch.full((3, 2), 2.0))
++            parts = s.pop_breakdown()
++            self.assertEqual(list(parts.keys()), ["constant", "off"])
++            self.assertAlmostEqual(parts["constant"], 2.0, places=2)
++            self.assertEqual(parts["off"], 0.0)
++            r2 = s(ctx(blank(3), blank(3)))
++            torch.testing.assert_close(r2, torch.full((3, 2), 2.0))
++            parts2 = s.pop_breakdown()
++            self.assertAlmostEqual(parts2["constant"], 2.0, places=2)
++
++    def test_replacing_term_entries_rebuilds_cached_closures(self):
++        from python.rewards.stack import Term as StackTerm
++
++        s = self._stack([{"reward": "constant", "weight": 2.0}])
++        torch.testing.assert_close(s(ctx(blank(2), blank(2))), torch.full((2, 2), 2.0))
++        s.pop_breakdown()
++        s.terms[0] = StackTerm(
++            label="constant", reward="constant", weight=2.0, params={},
++            ops=[lambda r, _ctx: r * 5.0], potential=None,
++        )
++        self.assertEqual(s.active_mask, (True,))
++        torch.testing.assert_close(s(ctx(blank(2), blank(2))), torch.full((2, 2), 10.0))
++        self.assertAlmostEqual(s.pop_breakdown()["constant"], 10.0)
++        r = s.step(blank(2), blank(2), torch.zeros(2), torch.zeros(2, dtype=torch.bool))
++        torch.testing.assert_close(r, torch.full((2, 2), 10.0))
++        self.assertAlmostEqual(s.pop_breakdown()["constant"], 10.0)
 +
      def test_shipped_config_loads(self):
          s = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
