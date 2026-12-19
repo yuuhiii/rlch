@@ -52,6 +52,8 @@ template <int32_t C> struct ArenaScratch {
   int32_t need_coupled;
   uint32_t tick_seed;
   uint32_t demoed_mask;
+  Vec3 ball_avg_n;
+  float ball_avg_dist;
   uint16_t raw_refs[pair::MatchSysTraits<C>::kMaxRows];
   int32_t raw_count;
 };
@@ -205,9 +207,21 @@ build_raw_contact_refs(ArenaScratch<C> &ws, int32_t num_cars, uint32_t demoed,
   }
   if (ball_hit && !asleep) {
     const int32_t bc = ws.ball_list.count;
+    Vec3 total_n{};
+    float total_dist = 0.f;
     for (int32_t i = 0; i < bc; ++i) {
+      const ball::ListPoint &cp = ws.ball_list.pts[i];
+      total_n += cp.normal;
+      total_dist += length(cp.world_a - ws.a.ball.pos);
       if (n < cap)
         ws.raw_refs[n++] = static_cast<uint16_t>((3u << 14) | i);
+    }
+    if (bc > 0) {
+      const float fbc = static_cast<float>(bc);
+      ws.ball_avg_n = total_n / fbc;
+      ws.ball_avg_dist = total_dist / fbc;
+      if (n < cap)
+        ws.raw_refs[n++] = static_cast<uint16_t>((3u << 14) | 0x3FFFu);
     }
   }
   return n;
@@ -264,18 +278,26 @@ warp_make_contact_lane(ArenaScratch<C> &ws, uint16_t desc, int32_t &a_idx,
     special = false;
     with_fric = true;
   } else {
-    const int32_t i = static_cast<int32_t>(desc & 0x3FFFu);
-    const ball::ContactPoint &cp = ws.ball_list.pts[i];
+    const uint32_t sub = static_cast<uint32_t>(desc & 0x3FFFu);
     a_idx = 0;
     b_idx = -1;
-    n = cp.normal;
-    rel1 = cp.world_point - ws.a.ball.pos;
-    rel2 = Vec3{};
-    dist = cp.dist;
     fric = ball::kFriction;
     rest = ball::kRestitution;
-    special = (cp.flags & ball::kContactSpecial) != 0u;
-    with_fric = false;
+    if (sub == 0x3FFFu) {
+      n = ws.ball_avg_n;
+      dist = ws.ball_avg_dist;
+      rel1 = n * -dist;
+      special = false;
+      with_fric = true;
+    } else {
+      const ball::ListPoint &cp = ws.ball_list.pts[sub];
+      n = cp.normal;
+      rel1 = cp.world_a - ws.a.ball.pos;
+      dist = cp.dist;
+      special = true;
+      with_fric = false;
+    }
+    rel2 = Vec3{};
   }
 }
 
