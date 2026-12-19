@@ -1152,14 +1152,6 @@ class TrainStepper {
     }
     cudaError_t err =
         cudaMemcpyAsync(dst, src, copy_bytes, cudaMemcpyDeviceToDevice, stream);
-    if (err == cudaSuccess && collect_final_obs_) {
-      const size_t snapshot_bytes =
-          static_cast<size_t>(rsc::env::soa::kRlStateWords) *
-          static_cast<size_t>(count_) * sizeof(int32_t);
-      err = cudaMemcpyAsync(rl_state_terminal_.data_ptr<int32_t>(),
-                            rl_state_.data_ptr<int32_t>(), snapshot_bytes,
-                            cudaMemcpyDeviceToDevice, stream);
-    }
     cudaGraphExec_t exec = nullptr;
     if (err == cudaSuccess && !graph_disabled_) {
       exec = find_graph(tick_arg, actions_dtype);
@@ -1691,6 +1683,9 @@ class TrainStepper {
   }
 
   rsc::env::RlStateSoa rl_state_terminal_view() {
+    if (!collect_final_obs_ || !rl_state_terminal_.defined()) {
+      return rsc::env::RlStateSoa{};
+    }
     return {reinterpret_cast<uint32_t*>(rl_state_terminal_.data_ptr<int32_t>()),
             count32_};
   }
@@ -1790,7 +1785,7 @@ class TrainStepper {
     }
     if (err == cudaSuccess) {
       err = rsc::rl::launch_rl_finalize(
-          state_view(), rl_state_view(), accum_ptr(),
+          state_view(), rl_state_view(), rl_state_terminal_view(), accum_ptr(),
           controls_.data_ptr<float>(), reward_cfg_ptr(), reset_cfg_ptr(),
           reset_params_ptr(), rewards_.data_ptr<float>(),
           terminated_.data_ptr<uint8_t>(), truncated_.data_ptr<uint8_t>(),
