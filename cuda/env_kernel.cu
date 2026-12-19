@@ -129,19 +129,19 @@ cudaError_t launch_export_1v0(const ArenaSoa state, float *out, int32_t count,
 }
 
 cudaError_t launch_reset_match(SoaBuffer state, const uint8_t *mask,
-                               uint32_t seed, int32_t num_blue,
-                               int32_t num_cars, int32_t count,
-                               cudaStream_t stream) {
+                               const uint32_t *modes, uint32_t seed,
+                               int32_t num_blue, int32_t num_cars,
+                               int32_t count, cudaStream_t stream) {
   switch (match_bucket_cap(num_cars)) {
   case 2:
-    return launch_match_reset_t<2>(state, mask, seed, num_blue, num_cars, count,
-                                   stream);
+    return launch_match_reset_t<2>(state, mask, modes, seed, num_blue, num_cars,
+                                   count, stream);
   case 4:
-    return launch_match_reset_t<4>(state, mask, seed, num_blue, num_cars, count,
-                                   stream);
+    return launch_match_reset_t<4>(state, mask, modes, seed, num_blue, num_cars,
+                                   count, stream);
   default:
-    return launch_match_reset_t<6>(state, mask, seed, num_blue, num_cars, count,
-                                   stream);
+    return launch_match_reset_t<6>(state, mask, modes, seed, num_blue, num_cars,
+                                   count, stream);
   }
 }
 
@@ -166,19 +166,19 @@ cudaError_t launch_set_state_match(SoaBuffer state, const float *ball_in,
 
 cudaError_t launch_step_match(SoaBuffer state, const float *controls,
                               const Shared &shared, unsigned long long *stats,
-                              const StepScratch &scratch, int32_t num_blue,
-                              int32_t num_cars, int32_t count, int32_t ticks,
+                              const StepScratch &scratch, int32_t num_cars,
+                              int32_t count, int32_t ticks,
                               cudaStream_t stream) {
   switch (match_bucket_cap(num_cars)) {
   case 2:
     return launch_match_step_t<2>(state, controls, shared, stats, scratch,
-                                  num_blue, num_cars, count, ticks, stream);
+                                  num_cars, count, ticks, stream);
   case 4:
     return launch_match_step_t<4>(state, controls, shared, stats, scratch,
-                                  num_blue, num_cars, count, ticks, stream);
+                                  num_cars, count, ticks, stream);
   default:
     return launch_match_step_t<6>(state, controls, shared, stats, scratch,
-                                  num_blue, num_cars, count, ticks, stream);
+                                  num_cars, count, ticks, stream);
   }
 }
 
@@ -219,7 +219,8 @@ cudaError_t launch_export_obs(const SoaBuffer state, int32_t num_cars,
 cudaError_t launch_reset_1v1(Arena1v1Soa state, const uint8_t *mask,
                              uint32_t seed, int32_t count,
                              cudaStream_t stream) {
-  return launch_match_reset_t<2>(state, mask, seed, 1, 2, count, stream);
+  return launch_match_reset_t<2>(state, mask, nullptr, seed, 1, 2, count,
+                                 stream);
 }
 
 cudaError_t launch_set_state_1v1(Arena1v1Soa state, const float *ball_in,
@@ -234,7 +235,7 @@ cudaError_t launch_step_1v1(Arena1v1Soa state, const float *controls,
                             const Shared &shared, unsigned long long *stats,
                             const StepScratch &scratch, int32_t count,
                             int32_t ticks, cudaStream_t stream) {
-  return launch_match_step_t<2>(state, controls, shared, stats, scratch, 1, 2,
+  return launch_match_step_t<2>(state, controls, shared, stats, scratch, 2,
                                 count, ticks, stream);
 }
 

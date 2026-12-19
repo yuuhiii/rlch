@@ -309,17 +309,21 @@ private:
 class Stepper1v1 {
 public:
   Stepper1v1(const std::string &soccar_dir, int64_t count, int64_t device_index,
-             int64_t seed, int64_t num_blue = 1, int64_t num_orange = 1)
+             int64_t seed, int64_t num_blue = 1, int64_t num_orange = 1,
+             py::object modes = py::none())
       : count_(count), seed_(static_cast<uint32_t>(seed)),
-        num_blue_(static_cast<int32_t>(num_blue)),
-        num_orange_(static_cast<int32_t>(num_orange)),
-        num_cars_(static_cast<int32_t>(num_blue + num_orange)),
+        mixed_(!modes.is_none()),
+        num_blue_(mixed_ ? kMixedTeamCap : static_cast<int32_t>(num_blue)),
+        num_orange_(mixed_ ? kMixedTeamCap : static_cast<int32_t>(num_orange)),
+        num_cars_(num_blue_ + num_orange_),
         obs_dim_(rsc::env::match_obs_width(num_cars_)),
         device_(torch::kCUDA, static_cast<c10::DeviceIndex>(device_index)) {
     TORCH_CHECK(num_blue >= 0 && num_orange >= 0 && num_cars_ >= 1 &&
                     num_cars_ <= rsc::env::kMaxMatchCars,
                 "num_blue + num_orange must be in [1, 6]");
     geom_.init(soccar_dir, device_);
+    if (mixed_)
+      set_modes(modes.cast<torch::Tensor>());
     const auto f32 =
         torch::TensorOptions().dtype(torch::kFloat32).device(device_);
     const auto i32 =
@@ -349,6 +353,28 @@ public:
   int32_t num_orange() const { return num_orange_; }
   int32_t num_cars() const { return num_cars_; }
   int32_t obs_dim() const { return obs_dim_; }
+  bool mixed() const { return mixed_; }
+
+  py::object modes() const {
+    if (!mixed_)
+      return py::none();
+    return py::cast(torch::bitwise_and(env_modes_, 0xFF).to(torch::kInt64));
+  }
+
+  void set_modes(const torch::Tensor &team_sizes) {
+    TORCH_CHECK(mixed_, "set_modes requires a stepper built with modes=");
+    TORCH_CHECK(team_sizes.dim() == 1 && team_sizes.numel() == count_ &&
+                    !team_sizes.is_floating_point(),
+                "modes must be an integer tensor [N] of team sizes");
+    const torch::Tensor t = team_sizes.to(device_, torch::kInt32);
+    TORCH_CHECK(
+        torch::logical_and(t >= 1, t <= kMixedTeamCap).all().item<bool>(),
+        "modes entries must be team sizes in [1, 3]");
+    const torch::Tensor cars = t * 2;
+    const torch::Tensor bucket =
+        (cars > 2).to(torch::kInt32) + (cars > 4).to(torch::kInt32);
+    env_modes_ = (t + t * 256 + cars * 65536 + bucket * 16777216).contiguous();
+  }
 
   void reset(py::object mask_obj, py::object seed_obj) {
     const uint8_t *mask_ptr = nullptr;
@@ -362,8 +388,12 @@ public:
     }
     const uint32_t use_seed =
         seed_obj.is_none() ? ++seed_ : seed_obj.cast<uint32_t>();
+    const uint32_t *modes_ptr =
+        mixed_
+            ? reinterpret_cast<const uint32_t *>(env_modes_.data_ptr<int32_t>())
+            : nullptr;
     const cudaError_t err = rsc::env::launch_reset_match(
-        state_view(), mask_ptr, use_seed, num_blue_, num_cars_,
+        state_view(), mask_ptr, modes_ptr, use_seed, num_blue_, num_cars_,
         static_cast<int32_t>(count_), at::cuda::getCurrentCUDAStream());
     TORCH_CHECK(err == cudaSuccess,
                 "reset_match failed: ", cudaGetErrorString(err));
@@ -445,7 +475,7 @@ public:
       err = graphs_.run(ticks, stream, [&](int32_t t, cudaStream_t s) {
         return rsc::env::launch_step_match(
             state_view(), controls_.data_ptr<float>(), geom_.shared,
-            stats_ptr(), scratch_.view(), num_blue_, num_cars_,
+            stats_ptr(), scratch_.view(), num_cars_,
             static_cast<int32_t>(count_), t, s);
       });
     }
@@ -515,8 +545,11 @@ private:
     return reinterpret_cast<unsigned long long *>(stats_.data_ptr<int64_t>());
   }
 
+  static constexpr int32_t kMixedTeamCap = 3;
+
   int64_t count_;
   uint32_t seed_;
+  bool mixed_;
   int32_t num_blue_;
   int32_t num_orange_;
   int32_t num_cars_;
@@ -527,6 +560,7 @@ private:
   GeometryBuffers geom_;
   torch::Tensor state_, controls_;
   torch::Tensor ball_, cars_, car_flags_, pads_, events_, obs_, stats_;
+  torch::Tensor env_modes_;
   CompactionBuffers scratch_;
   StepGraphRunner graphs_;
 };
@@ -556,10 +590,13 @@ PYBIND11_MODULE(rocketsim_cuda_ext, m) {
 
   py::class_<Stepper1v1>(m, "Stepper1v1")
       .def(py::init<const std::string &, int64_t, int64_t, int64_t, int64_t,
-                    int64_t>(),
+                    int64_t, py::object>(),
            py::arg("soccar_dir"), py::arg("num_envs"), py::arg("device") = 0,
            py::arg("seed") = 1, py::arg("num_blue") = 1,
-           py::arg("num_orange") = 1)
+           py::arg("num_orange") = 1, py::arg("modes") = py::none())
+      .def_property_readonly("mixed", &Stepper1v1::mixed)
+      .def_property_readonly("modes", &Stepper1v1::modes)
+      .def("set_modes", &Stepper1v1::set_modes, py::arg("modes"))
       .def_property_readonly("num_blue", &Stepper1v1::num_blue)
       .def_property_readonly("num_orange", &Stepper1v1::num_orange)
       .def_property_readonly("num_cars", &Stepper1v1::num_cars)
