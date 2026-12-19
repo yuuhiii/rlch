@@ -113,7 +113,7 @@ template <class Sys>
 RSC_HD inline int32_t solve_ball_world_points(BallState &s,
                                               const ListPoint *pts,
                                               int32_t num_pts, Sys &sys) {
-  sys = Sys{};
+  solve::reset_first_body(sys);
   setup_body(sys.bodies[0], s, false);
   add_ball_world_rows(sys, pts, num_pts, s.pos);
   const int32_t dropped = sys.dropped;
