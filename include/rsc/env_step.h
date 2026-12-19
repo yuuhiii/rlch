@@ -72,24 +72,53 @@ RSC_HD inline uint32_t xorshift32(uint32_t &state) {
   return x;
 }
 
-RSC_HD inline void reset_1v1_kickoff(Arena1v1 &a, uint32_t seed) {
+template <int32_t C>
+RSC_HD inline void reset_match_kickoff(ArenaMatch<C> &a, uint32_t seed,
+                                       int32_t num_blue, int32_t num_cars) {
   const float kx[5] = {-2048.f, 2048.f, -256.f, 256.f, 0.f};
   const float ky[5] = {-2560.f, -2560.f, -3840.f, -3840.f, -4608.f};
   const float kyaw[5] = {0.78539816f, 2.3561945f, 1.5707963f, 1.5707963f,
                          1.5707963f};
-  a = Arena1v1{};
+  a = ArenaMatch<C>{};
   a.rng_state = seed != 0 ? seed : 1u;
-  const uint32_t slot = xorshift32(a.rng_state) % 5u;
   a.ball = ball::from_uu({0.f, 0.f, kBallKickoffZUu}, {}, {});
-  for (int32_t k = 0; k < 2; ++k) {
-    const float sign = k == 0 ? 1.f : -1.f;
-    const float yaw = k == 0 ? kyaw[slot] : kyaw[slot] + 3.14159265f;
+  if (num_blue == 1 && num_cars == 2) {
+    const uint32_t slot = xorshift32(a.rng_state) % 5u;
+    for (int32_t k = 0; k < 2; ++k) {
+      const float sign = k == 0 ? 1.f : -1.f;
+      const float yaw = k == 0 ? kyaw[slot] : kyaw[slot] + 3.14159265f;
+      const float c = std::cos(yaw);
+      const float s = std::sin(yaw);
+      a.cars[k].pos = Vec3{kx[slot] * sign, ky[slot] * sign, 17.f} * kUuToBt;
+      a.cars[k].basis = {{c, s, 0.f}, {-s, c, 0.f}, {0.f, 0.f, 1.f}};
+      a.cars[k].boost = 100.f / 3.f;
+    }
+    return;
+  }
+  uint8_t slots[5] = {0, 1, 2, 3, 4};
+  for (int32_t i = 4; i > 0; --i) {
+    const int32_t j = static_cast<int32_t>(xorshift32(a.rng_state) %
+                                           static_cast<uint32_t>(i + 1));
+    const uint8_t tmp = slots[i];
+    slots[i] = slots[j];
+    slots[j] = tmp;
+  }
+  for (int32_t k = 0; k < num_cars; ++k) {
+    const bool blue = k < num_blue;
+    const int32_t team_idx = blue ? k : (k - num_blue);
+    const uint8_t sl = slots[team_idx % 5];
+    const float sign = blue ? 1.f : -1.f;
+    const float yaw = blue ? kyaw[sl] : kyaw[sl] + 3.14159265f;
     const float c = std::cos(yaw);
     const float s = std::sin(yaw);
-    a.cars[k].pos = Vec3{kx[slot] * sign, ky[slot] * sign, 17.f} * kUuToBt;
+    a.cars[k].pos = Vec3{kx[sl] * sign, ky[sl] * sign, 17.f} * kUuToBt;
     a.cars[k].basis = {{c, s, 0.f}, {-s, c, 0.f}, {0.f, 0.f, 1.f}};
     a.cars[k].boost = 100.f / 3.f;
   }
+}
+
+RSC_HD inline void reset_1v1_kickoff(Arena1v1 &a, uint32_t seed) {
+  reset_match_kickoff<2>(a, seed, 1, 2);
 }
 
 RSC_HD inline int32_t check_goal_1v1(const ball::BallState &b) {
@@ -101,9 +130,10 @@ RSC_HD inline int32_t check_goal_1v1(const ball::BallState &b) {
   return 0;
 }
 
-RSC_HD inline void clear_1v1_events(Arena1v1 &a) {
+template <int32_t C>
+RSC_HD inline void clear_match_events(ArenaMatch<C> &a, int32_t num_cars) {
   a.goal = 0;
-  for (int32_t k = 0; k < 2; ++k) {
+  for (int32_t k = 0; k < num_cars; ++k) {
     a.touch[k] = 0;
     a.bump[k] = 0;
     a.demo[k] = 0;
@@ -111,21 +141,30 @@ RSC_HD inline void clear_1v1_events(Arena1v1 &a) {
   }
 }
 
-RSC_HD inline void step_1v1_tick(Arena1v1 &a, const car::Controls controls[2],
-                                 const Shared &sh) {
-  pads::PadLocks locks;
+RSC_HD inline void clear_1v1_events(Arena1v1 &a) {
+  clear_match_events<2>(a, 2);
+}
+
+template <int32_t C>
+RSC_HD inline void
+step_match_tick(ArenaMatch<C> &a, const car::Controls controls[C],
+                const Shared &sh, int32_t num_blue, int32_t num_cars) {
+  pads::PadLocksT<C> locks;
   pads::pre_tick(a.pads, locks, kDt);
-  const float pre_boost[2] = {a.cars[0].boost, a.cars[1].boost};
-  pair::StepEvents ev;
+  float pre_boost[C];
+  for (int32_t k = 0; k < num_cars; ++k)
+    pre_boost[k] = a.cars[k].boost;
+  pair::StepEventsT<C> ev;
   const uint32_t seed = xorshift32(a.rng_state);
-  pair::step_1v1(a.ball, a.cars, controls, sh.cfg, sh.arena, sh.bp, a.tick,
-                 seed, ev);
-  pads::CarRef refs[2] = {{&a.cars[0], 1u, a.cars[0].is_demoed},
-                          {&a.cars[1], 2u, a.cars[1].is_demoed}};
-  pads::check_car(*sh.layout, a.pads, locks, 0, refs[0], sh.cfg);
-  pads::check_car(*sh.layout, a.pads, locks, 1, refs[1], sh.cfg);
-  pads::post_tick(a.pads, locks, refs, 2);
-  for (int32_t k = 0; k < 2; ++k) {
+  pair::step_match<C>(a.ball, a.cars, controls, sh.cfg, sh.arena, sh.bp, a.tick,
+                      seed, num_blue, num_cars, ev);
+  pads::CarRef refs[C];
+  for (int32_t k = 0; k < num_cars; ++k) {
+    refs[k] = {&a.cars[k], static_cast<uint32_t>(k + 1), a.cars[k].is_demoed};
+    pads::check_car(*sh.layout, a.pads, locks, k, refs[k], sh.cfg);
+  }
+  pads::post_tick(a.pads, locks, refs, num_cars);
+  for (int32_t k = 0; k < num_cars; ++k) {
     a.touch[k] += ev.touch[k] ? 1 : 0;
     a.bump[k] += ev.bump[k] ? 1 : 0;
     a.demo[k] += ev.demo[k] ? 1 : 0;
@@ -137,10 +176,23 @@ RSC_HD inline void step_1v1_tick(Arena1v1 &a, const car::Controls controls[2],
   ++a.tick;
 }
 
+template <int32_t C>
+RSC_HD inline void step_match_ticks(ArenaMatch<C> &a,
+                                    const car::Controls controls[C],
+                                    const Shared &sh, int32_t ticks,
+                                    int32_t num_blue, int32_t num_cars) {
+  for (int32_t i = 0; i < ticks; ++i)
+    step_match_tick<C>(a, controls, sh, num_blue, num_cars);
+}
+
+RSC_HD inline void step_1v1_tick(Arena1v1 &a, const car::Controls controls[2],
+                                 const Shared &sh) {
+  step_match_tick<2>(a, controls, sh, 1, 2);
+}
+
 RSC_HD inline void step_1v1_ticks(Arena1v1 &a, const car::Controls controls[2],
                                   const Shared &sh, int32_t ticks) {
-  for (int32_t i = 0; i < ticks; ++i)
-    step_1v1_tick(a, controls, sh);
+  step_match_ticks<2>(a, controls, sh, ticks, 1, 2);
 }
 
 RSC_HD inline void step_1v1_arena(Arena1v1 &a, const car::Controls controls[2],
@@ -329,57 +381,69 @@ RSC_HD inline int32_t step_1v0_hot_progress(Arena &a, const car::Controls &c,
   return ticks;
 }
 
-RSC_HD inline bool hot_tick_eligible(const Arena1v1 &a, const Shared &sh) {
+template <int32_t C>
+RSC_HD inline bool hot_tick_eligible_match(const ArenaMatch<C> &a,
+                                           const Shared &sh, int32_t num_cars) {
   const car::BoxDims dims = car::box_dims(sh.cfg);
   const float car_thresh = dims.margin + 0.04f;
   const float ball_reach = ball::kRadius + dims.margin + length(dims.core) +
                            ball::breaking_threshold() + 0.4f;
-  Vec3 clo[2];
-  Vec3 chi[2];
+  Vec3 clo[C];
+  Vec3 chi[C];
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
-  for (int32_t k = 0; k < 2; ++k) {
+  for (int32_t k = 0; k < num_cars; ++k) {
     if (!hot_car_eligible(a.cars[k], a.ball, ball_reach, car_thresh, sh.cfg, sh,
                           clo[k], chi[k])) {
       return false;
     }
   }
   const Vec3 pad = {0.4f, 0.4f, 0.4f};
-  if (boxes_overlap(clo[0] - pad, chi[0] + pad, clo[1] - pad, chi[1] + pad)) {
-    return false;
+  for (int32_t i = 0; i < num_cars; ++i) {
+    for (int32_t j = i + 1; j < num_cars; ++j) {
+      if (boxes_overlap(clo[i] - pad, chi[i] + pad, clo[j] - pad,
+                        chi[j] + pad)) {
+        return false;
+      }
+    }
   }
   return hot_ball_free(a.ball, sh);
 }
 
-RSC_HD inline bool step_1v1_tick_hot(Arena1v1 &a,
-                                     const car::Controls controls[2],
-                                     const Shared &sh) {
+template <int32_t C>
+RSC_HD inline bool step_match_tick_hot(ArenaMatch<C> &a,
+                                       const car::Controls controls[C],
+                                       const Shared &sh, int32_t num_cars) {
   constexpr float dt = 1.f / 120.f;
-  if (!hot_tick_eligible(a, sh))
+  if (!hot_tick_eligible_match<C>(a, sh, num_cars))
     return false;
-  pads::PadLocks locks;
+  pads::PadLocksT<C> locks;
   pads::pre_tick(a.pads, locks, kDt);
-  const float pre_boost[2] = {a.cars[0].boost, a.cars[1].boost};
+  float pre_boost[C];
+  for (int32_t k = 0; k < num_cars; ++k)
+    pre_boost[k] = a.cars[k].boost;
   a.rng_state = xorshift32(a.rng_state);
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
-  for (int32_t k = 0; k < 2; ++k) {
+  for (int32_t k = 0; k < num_cars; ++k) {
     car::Forces f;
     car::pre_tick(a.cars[k], controls[k], sh.cfg, sh.arena, dt, f, nullptr,
-                  nullptr);
+                  nullptr, -1, 0);
     car::integrate_free(a.cars[k], sh.cfg, f, dt);
   }
   hot_ball_step(a.ball);
-  pads::CarRef refs[2] = {{&a.cars[0], 1u, false}, {&a.cars[1], 2u, false}};
-  pads::check_car(*sh.layout, a.pads, locks, 0, refs[0], sh.cfg);
-  pads::check_car(*sh.layout, a.pads, locks, 1, refs[1], sh.cfg);
-  pads::post_tick(a.pads, locks, refs, 2);
+  pads::CarRef refs[C];
+  for (int32_t k = 0; k < num_cars; ++k) {
+    refs[k] = {&a.cars[k], static_cast<uint32_t>(k + 1), false};
+    pads::check_car(*sh.layout, a.pads, locks, k, refs[k], sh.cfg);
+  }
+  pads::post_tick(a.pads, locks, refs, num_cars);
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
-  for (int32_t k = 0; k < 2; ++k) {
+  for (int32_t k = 0; k < num_cars; ++k) {
     a.pickup[k] += a.cars[k].boost > pre_boost[k] ? 1 : 0;
   }
   const int32_t g = check_goal_1v1(a.ball);
@@ -389,17 +453,34 @@ RSC_HD inline bool step_1v1_tick_hot(Arena1v1 &a,
   return true;
 }
 
-RSC_HD inline int32_t step_1v1_hot_progress(Arena1v1 &a,
-                                            const car::Controls controls[2],
-                                            const Shared &sh, int32_t ticks) {
-  clear_1v1_events(a);
+template <int32_t C>
+RSC_HD inline int32_t
+step_match_hot_progress(ArenaMatch<C> &a, const car::Controls controls[C],
+                        const Shared &sh, int32_t ticks, int32_t num_cars) {
+  clear_match_events<C>(a, num_cars);
   if (ticks > 255)
     return 0;
   for (int32_t i = 0; i < ticks; ++i) {
-    if (!step_1v1_tick_hot(a, controls, sh))
+    if (!step_match_tick_hot<C>(a, controls, sh, num_cars))
       return i;
   }
   return ticks;
+}
+
+RSC_HD inline bool hot_tick_eligible(const Arena1v1 &a, const Shared &sh) {
+  return hot_tick_eligible_match<2>(a, sh, 2);
+}
+
+RSC_HD inline bool step_1v1_tick_hot(Arena1v1 &a,
+                                     const car::Controls controls[2],
+                                     const Shared &sh) {
+  return step_match_tick_hot<2>(a, controls, sh, 2);
+}
+
+RSC_HD inline int32_t step_1v1_hot_progress(Arena1v1 &a,
+                                            const car::Controls controls[2],
+                                            const Shared &sh, int32_t ticks) {
+  return step_match_hot_progress<2>(a, controls, sh, ticks, 2);
 }
 
 RSC_HD inline bool step_1v1_hot(Arena1v1 &a, const car::Controls controls[2],
@@ -430,56 +511,85 @@ RSC_HD inline int32_t encode_car_flags(const car::State &c) {
   return f;
 }
 
-RSC_HD inline void export_1v1_state(const Arena1v1 &a, float *ball_out,
-                                    float *cars_out, int32_t *flags_out,
-                                    float *pads_out, int32_t *events_out) {
-  const Vec3 bp = a.ball.pos * kBtToUu;
-  const Vec3 bv = a.ball.vel * kBtToUu;
-  ball_out[0] = bp.x;
-  ball_out[1] = bp.y;
-  ball_out[2] = bp.z;
-  ball_out[3] = bv.x;
-  ball_out[4] = bv.y;
-  ball_out[5] = bv.z;
-  ball_out[6] = a.ball.ang_vel.x;
-  ball_out[7] = a.ball.ang_vel.y;
-  ball_out[8] = a.ball.ang_vel.z;
-  for (int32_t k = 0; k < 2; ++k) {
+RSC_HD inline void write_ball_obs(const ball::BallState &b, float *out) {
+  const Vec3 bp = b.pos * kBtToUu;
+  const Vec3 bv = b.vel * kBtToUu;
+  out[0] = bp.x;
+  out[1] = bp.y;
+  out[2] = bp.z;
+  out[3] = bv.x;
+  out[4] = bv.y;
+  out[5] = bv.z;
+  out[6] = b.ang_vel.x;
+  out[7] = b.ang_vel.y;
+  out[8] = b.ang_vel.z;
+}
+
+RSC_HD inline void write_car_obs19(const car::State &c, float *co) {
+  const Vec3 cp = c.pos * kBtToUu;
+  const Vec3 cv = c.vel * kBtToUu;
+  co[0] = cp.x;
+  co[1] = cp.y;
+  co[2] = cp.z;
+  co[3] = cv.x;
+  co[4] = cv.y;
+  co[5] = cv.z;
+  co[6] = c.ang_vel.x;
+  co[7] = c.ang_vel.y;
+  co[8] = c.ang_vel.z;
+  co[9] = c.basis.c0.x;
+  co[10] = c.basis.c0.y;
+  co[11] = c.basis.c0.z;
+  co[12] = c.basis.c1.x;
+  co[13] = c.basis.c1.y;
+  co[14] = c.basis.c1.z;
+  co[15] = c.basis.c2.x;
+  co[16] = c.basis.c2.y;
+  co[17] = c.basis.c2.z;
+  co[18] = c.boost;
+}
+
+template <int32_t C>
+RSC_HD inline void export_match_state(const ArenaMatch<C> &a, int32_t num_cars,
+                                      float *ball_out, float *cars_out,
+                                      int32_t *flags_out, float *pads_out,
+                                      int32_t *events_out) {
+  write_ball_obs(a.ball, ball_out);
+  for (int32_t k = 0; k < num_cars; ++k) {
     const car::State &c = a.cars[k];
     float *co = cars_out + k * kExport1v1CarWidth;
-    const Vec3 cp = c.pos * kBtToUu;
-    const Vec3 cv = c.vel * kBtToUu;
-    co[0] = cp.x;
-    co[1] = cp.y;
-    co[2] = cp.z;
-    co[3] = cv.x;
-    co[4] = cv.y;
-    co[5] = cv.z;
-    co[6] = c.ang_vel.x;
-    co[7] = c.ang_vel.y;
-    co[8] = c.ang_vel.z;
-    co[9] = c.basis.c0.x;
-    co[10] = c.basis.c0.y;
-    co[11] = c.basis.c0.z;
-    co[12] = c.basis.c1.x;
-    co[13] = c.basis.c1.y;
-    co[14] = c.basis.c1.z;
-    co[15] = c.basis.c2.x;
-    co[16] = c.basis.c2.y;
-    co[17] = c.basis.c2.z;
-    co[18] = c.boost;
+    write_car_obs19(c, co);
     co[19] = c.demo_respawn_timer;
     flags_out[k] = encode_car_flags(c);
   }
   for (int32_t p = 0; p < pads::kNumPads; ++p)
     pads_out[p] = a.pads.cooldown[p];
   events_out[0] = a.goal;
-  events_out[1] = a.touch[0];
-  events_out[2] = a.touch[1];
-  events_out[3] = a.bump[0];
-  events_out[4] = a.bump[1];
-  events_out[5] = a.demo[0];
-  events_out[6] = a.demo[1];
+  for (int32_t k = 0; k < num_cars; ++k) {
+    events_out[1 + k] = a.touch[k];
+    events_out[1 + num_cars + k] = a.bump[k];
+    events_out[1 + 2 * num_cars + k] = a.demo[k];
+  }
+}
+
+template <int32_t C>
+RSC_HD inline void export_match_obs(const ArenaMatch<C> &a, int32_t num_cars,
+                                    float *obs_out) {
+  write_ball_obs(a.ball, obs_out);
+  float *dst = obs_out + kExport1v1BallWidth;
+  for (int32_t k = 0; k < num_cars; ++k) {
+    write_car_obs19(a.cars[k], dst);
+    dst += kExportObsCarWidth;
+  }
+  for (int32_t p = 0; p < pads::kNumPads; ++p)
+    dst[p] = a.pads.cooldown[p];
+}
+
+RSC_HD inline void export_1v1_state(const Arena1v1 &a, float *ball_out,
+                                    float *cars_out, int32_t *flags_out,
+                                    float *pads_out, int32_t *events_out) {
+  export_match_state<2>(a, 2, ball_out, cars_out, flags_out, pads_out,
+                        events_out);
 }
 
 } // namespace rsc::env

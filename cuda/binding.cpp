@@ -305,9 +305,16 @@ private:
 class Stepper1v1 {
 public:
   Stepper1v1(const std::string &soccar_dir, int64_t count, int64_t device_index,
-             int64_t seed)
+             int64_t seed, int64_t num_blue = 1, int64_t num_orange = 1)
       : count_(count), seed_(static_cast<uint32_t>(seed)),
+        num_blue_(static_cast<int32_t>(num_blue)),
+        num_orange_(static_cast<int32_t>(num_orange)),
+        num_cars_(static_cast<int32_t>(num_blue + num_orange)),
+        obs_dim_(rsc::env::match_obs_width(num_cars_)),
         device_(torch::kCUDA, static_cast<c10::DeviceIndex>(device_index)) {
+    TORCH_CHECK(num_blue >= 0 && num_orange >= 0 && num_cars_ >= 1 &&
+                    num_cars_ <= rsc::env::kMaxMatchCars,
+                "num_blue + num_orange must be in [1, 6]");
     geom_.init(soccar_dir, device_);
     const auto f32 =
         torch::TensorOptions().dtype(torch::kFloat32).device(device_);
@@ -315,21 +322,29 @@ public:
         torch::TensorOptions().dtype(torch::kInt32).device(device_);
     const auto i64 =
         torch::TensorOptions().dtype(torch::kInt64).device(device_);
-    state_ = torch::empty(
-        {static_cast<int64_t>(rsc::env::kArena1v1Words), count}, i32);
+    const int64_t words =
+        static_cast<int64_t>(rsc::env::match_state_words(num_cars_));
+    state_ = torch::empty({words, count}, i32);
     scratch_.init(count, device_);
-    controls_ = torch::empty({count, 2, rsc::env::kControlWidth}, f32);
+    controls_ = torch::empty({count, num_cars_, rsc::env::kControlWidth}, f32);
     ball_ = torch::zeros({count, rsc::env::kExport1v1BallWidth}, f32);
-    cars_ = torch::zeros({count, 2, rsc::env::kExport1v1CarWidth}, f32);
-    car_flags_ = torch::zeros({count, 2}, i32);
+    cars_ = torch::zeros({count, num_cars_, rsc::env::kExport1v1CarWidth}, f32);
+    car_flags_ = torch::zeros({count, num_cars_}, i32);
     pads_ = torch::zeros({count, rsc::pads::kNumPads}, f32);
-    events_ = torch::zeros({count, rsc::env::kExport1v1EventWidth}, i32);
+    events_ =
+        torch::zeros({count, rsc::env::match_event_width(num_cars_)}, i32);
+    obs_ = torch::zeros({count, obs_dim_}, f32);
     stats_ = torch::zeros({rsc::env::kNumDeviceStats}, i64);
     reset(py::none(), py::none());
   }
 
   Stepper1v1(const Stepper1v1 &) = delete;
   Stepper1v1 &operator=(const Stepper1v1 &) = delete;
+
+  int32_t num_blue() const { return num_blue_; }
+  int32_t num_orange() const { return num_orange_; }
+  int32_t num_cars() const { return num_cars_; }
+  int32_t obs_dim() const { return obs_dim_; }
 
   void reset(py::object mask_obj, py::object seed_obj) {
     const uint8_t *mask_ptr = nullptr;
@@ -343,11 +358,11 @@ public:
     }
     const uint32_t use_seed =
         seed_obj.is_none() ? ++seed_ : seed_obj.cast<uint32_t>();
-    const cudaError_t err = rsc::env::launch_reset_1v1(
-        state_view(), mask_ptr, use_seed, static_cast<int32_t>(count_),
-        at::cuda::getCurrentCUDAStream());
+    const cudaError_t err = rsc::env::launch_reset_match(
+        state_view(), mask_ptr, use_seed, num_blue_, num_cars_,
+        static_cast<int32_t>(count_), at::cuda::getCurrentCUDAStream());
     TORCH_CHECK(err == cudaSuccess,
-                "reset_1v1 failed: ", cudaGetErrorString(err));
+                "reset_match failed: ", cudaGetErrorString(err));
   }
 
   void set_state(const torch::Tensor &ball, const torch::Tensor &cars,
@@ -359,20 +374,21 @@ public:
             ball.sizes() ==
                 torch::IntArrayRef({count_, rsc::env::kExport1v1BallWidth}),
         "ball must be cuda float32 [N,9]");
-    TORCH_CHECK(
-        cars.is_cuda() && cars.is_contiguous() &&
-            cars.scalar_type() == torch::kFloat32 &&
-            cars.sizes() ==
-                torch::IntArrayRef({count_, 2, rsc::env::kExport1v1CarWidth}),
-        "cars must be cuda float32 [N,2,20]");
+    TORCH_CHECK(cars.is_cuda() && cars.is_contiguous() &&
+                    cars.scalar_type() == torch::kFloat32 &&
+                    cars.sizes() ==
+                        torch::IntArrayRef(
+                            {count_, num_cars_, rsc::env::kExport1v1CarWidth}),
+                "cars must be cuda float32 [N,C,20]");
     const int32_t *flags_ptr = nullptr;
     torch::Tensor flags_t;
     if (!flags_obj.is_none()) {
       flags_t = flags_obj.cast<torch::Tensor>();
       TORCH_CHECK(flags_t.is_cuda() && flags_t.is_contiguous() &&
                       flags_t.scalar_type() == torch::kInt32 &&
-                      flags_t.sizes() == torch::IntArrayRef({count_, 2}),
-                  "car_flags must be cuda int32 [N,2]");
+                      flags_t.sizes() ==
+                          torch::IntArrayRef({count_, num_cars_}),
+                  "car_flags must be cuda int32 [N,C]");
       flags_ptr = flags_t.data_ptr<int32_t>();
     }
     const float *pads_ptr = nullptr;
@@ -394,9 +410,9 @@ public:
                   "mask must be CUDA with N elements");
       mask_ptr = mask_u8.data_ptr<uint8_t>();
     }
-    const cudaError_t err = rsc::env::launch_set_state_1v1(
+    const cudaError_t err = rsc::env::launch_set_state_match(
         state_view(), ball.data_ptr<float>(), cars.data_ptr<float>(), flags_ptr,
-        pads_ptr, mask_ptr, static_cast<int32_t>(count_),
+        pads_ptr, mask_ptr, num_cars_, static_cast<int32_t>(count_),
         at::cuda::getCurrentCUDAStream());
     TORCH_CHECK(err == cudaSuccess,
                 "set_state failed: ", cudaGetErrorString(err));
@@ -405,17 +421,17 @@ public:
   void step(const torch::Tensor &controls, int64_t ticks) {
     const bool ok_shape =
         controls.sizes() ==
-            torch::IntArrayRef({count_, 2, rsc::env::kControlWidth}) ||
+            torch::IntArrayRef({count_, num_cars_, rsc::env::kControlWidth}) ||
         controls.sizes() ==
-            torch::IntArrayRef({count_ * 2, rsc::env::kControlWidth});
+            torch::IntArrayRef({count_ * num_cars_, rsc::env::kControlWidth});
     TORCH_CHECK(controls.is_cuda() && controls.is_contiguous() &&
                     controls.scalar_type() == torch::kFloat32 && ok_shape,
-                "controls must be cuda float32 [N,2,8] or [2N,8]");
+                "controls must be cuda float32 [N,C,8] or [C*N,8]");
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     cudaError_t err = cudaSuccess;
-    const size_t copy_bytes = static_cast<size_t>(count_) * 2 *
-                              static_cast<size_t>(rsc::env::kControlWidth) *
-                              sizeof(float);
+    const size_t copy_bytes =
+        static_cast<size_t>(count_) * static_cast<size_t>(num_cars_) *
+        static_cast<size_t>(rsc::env::kControlWidth) * sizeof(float);
     if (copy_bytes > 0) {
       err = cudaMemcpyAsync(controls_.data_ptr<float>(),
                             controls.data_ptr<float>(), copy_bytes,
@@ -423,27 +439,28 @@ public:
     }
     if (err == cudaSuccess) {
       err = graphs_.run(ticks, stream, [&](int32_t t, cudaStream_t s) {
-        return rsc::env::launch_step_1v1(
+        return rsc::env::launch_step_match(
             state_view(), controls_.data_ptr<float>(), geom_.shared,
-            stats_ptr(), scratch_.view(), static_cast<int32_t>(count_), t, s);
+            stats_ptr(), scratch_.view(), num_blue_, num_cars_,
+            static_cast<int32_t>(count_), t, s);
       });
     }
     if (err != cudaSuccess)
       cudaGetLastError();
     TORCH_CHECK(err == cudaSuccess,
-                "step_1v1 failed: ", cudaGetErrorString(err));
+                "step_match failed: ", cudaGetErrorString(err));
     ++steps_;
     physics_ticks_ += count_ * ticks;
   }
 
   py::dict state(bool copy) {
-    const cudaError_t err = rsc::env::launch_export_1v1(
-        state_view(), ball_.data_ptr<float>(), cars_.data_ptr<float>(),
-        car_flags_.data_ptr<int32_t>(), pads_.data_ptr<float>(),
-        events_.data_ptr<int32_t>(), static_cast<int32_t>(count_),
-        at::cuda::getCurrentCUDAStream());
+    const cudaError_t err = rsc::env::launch_export_match(
+        state_view(), num_cars_, ball_.data_ptr<float>(),
+        cars_.data_ptr<float>(), car_flags_.data_ptr<int32_t>(),
+        pads_.data_ptr<float>(), events_.data_ptr<int32_t>(),
+        static_cast<int32_t>(count_), at::cuda::getCurrentCUDAStream());
     TORCH_CHECK(err == cudaSuccess,
-                "export_1v1 failed: ", cudaGetErrorString(err));
+                "export_match failed: ", cudaGetErrorString(err));
     py::dict d;
     d["ball"] = copy ? ball_.clone() : ball_;
     d["cars"] = copy ? cars_.clone() : cars_;
@@ -451,6 +468,15 @@ public:
     d["pads"] = copy ? pads_.clone() : pads_;
     d["events"] = copy ? events_.clone() : events_;
     return d;
+  }
+
+  torch::Tensor export_obs(bool copy) {
+    const cudaError_t err = rsc::env::launch_export_obs(
+        state_view(), num_cars_, obs_.data_ptr<float>(),
+        static_cast<int32_t>(count_), at::cuda::getCurrentCUDAStream());
+    TORCH_CHECK(err == cudaSuccess,
+                "export_obs failed: ", cudaGetErrorString(err));
+    return copy ? obs_.clone() : obs_;
   }
 
   py::dict pop_stats() {
@@ -476,7 +502,7 @@ public:
   }
 
 private:
-  rsc::env::Arena1v1Soa state_view() {
+  rsc::env::SoaBuffer state_view() {
     return {reinterpret_cast<uint32_t *>(state_.data_ptr<int32_t>()),
             static_cast<int32_t>(count_)};
   }
@@ -487,12 +513,16 @@ private:
 
   int64_t count_;
   uint32_t seed_;
+  int32_t num_blue_;
+  int32_t num_orange_;
+  int32_t num_cars_;
+  int32_t obs_dim_;
   int64_t steps_ = 0;
   int64_t physics_ticks_ = 0;
   torch::Device device_;
   GeometryBuffers geom_;
   torch::Tensor state_, controls_;
-  torch::Tensor ball_, cars_, car_flags_, pads_, events_, stats_;
+  torch::Tensor ball_, cars_, car_flags_, pads_, events_, obs_, stats_;
   CompactionBuffers scratch_;
   StepGraphRunner graphs_;
 };
@@ -508,9 +538,15 @@ PYBIND11_MODULE(rocketsim_cuda_ext, m) {
       .def("state", &Stepper::state);
 
   py::class_<Stepper1v1>(m, "Stepper1v1")
-      .def(py::init<const std::string &, int64_t, int64_t, int64_t>(),
+      .def(py::init<const std::string &, int64_t, int64_t, int64_t, int64_t,
+                    int64_t>(),
            py::arg("soccar_dir"), py::arg("num_envs"), py::arg("device") = 0,
-           py::arg("seed") = 1)
+           py::arg("seed") = 1, py::arg("num_blue") = 1,
+           py::arg("num_orange") = 1)
+      .def_property_readonly("num_blue", &Stepper1v1::num_blue)
+      .def_property_readonly("num_orange", &Stepper1v1::num_orange)
+      .def_property_readonly("num_cars", &Stepper1v1::num_cars)
+      .def_property_readonly("obs_dim", &Stepper1v1::obs_dim)
       .def("reset", &Stepper1v1::reset, py::arg("mask") = py::none(),
            py::arg("seed") = py::none())
       .def("set_state", &Stepper1v1::set_state, py::arg("ball"),
@@ -518,5 +554,8 @@ PYBIND11_MODULE(rocketsim_cuda_ext, m) {
            py::arg("pads") = py::none(), py::arg("mask") = py::none())
       .def("step", &Stepper1v1::step, py::arg("controls"), py::arg("ticks") = 8)
       .def("state", &Stepper1v1::state, py::arg("copy") = true)
+      .def("export_obs", &Stepper1v1::export_obs, py::arg("copy") = true)
       .def("pop_stats", &Stepper1v1::pop_stats);
+
+  m.attr("MatchStepper") = m.attr("Stepper1v1");
 }

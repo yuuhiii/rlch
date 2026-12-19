@@ -1,0 +1,302 @@
+#pragma once
+
+#include "env_kernel.h"
+#include "rsc/env_step.h"
+
+namespace rsc::env {
+
+constexpr int32_t kMatchBlockSize = 32;
+
+__device__ inline void compact_push(bool need, int32_t idx,
+                                    int32_t *active_count, int32_t *active) {
+  const unsigned mask = __activemask();
+  const unsigned cold_mask = __ballot_sync(mask, need);
+  if (cold_mask == 0u)
+    return;
+  const int32_t leader = __ffs(static_cast<int32_t>(cold_mask)) - 1;
+  const int32_t total = __popc(cold_mask);
+  int32_t base = 0;
+  if (static_cast<int32_t>(threadIdx.x & 31) == leader) {
+    base = atomicAdd(active_count, total);
+  }
+  base = __shfl_sync(mask, base, leader);
+  if (need) {
+    const unsigned lane = static_cast<unsigned>(threadIdx.x & 31);
+    const unsigned prefix = cold_mask & ((1u << lane) - 1u);
+    active[base + __popc(prefix)] = idx;
+  }
+}
+
+__device__ inline uint8_t encode_remaining(int32_t left) {
+  return left > 255 ? 0 : static_cast<uint8_t>(left);
+}
+
+template <int32_t C>
+__device__ inline void
+accumulate_match_stats(const ArenaMatch<C> &a, int32_t num_blue,
+                       int32_t num_cars, unsigned long long *stats) {
+  if (stats == nullptr)
+    return;
+  if (a.goal > 0)
+    atomicAdd(stats + kStatGoalsBlue, 1ull);
+  if (a.goal < 0)
+    atomicAdd(stats + kStatGoalsOrange, 1ull);
+  for (int32_t k = 0; k < num_cars; ++k) {
+    const int32_t off = k < num_blue ? 0 : 1;
+    if (a.touch[k] != 0)
+      atomicAdd(stats + kStatTouchesBlue + off,
+                static_cast<unsigned long long>(a.touch[k]));
+    if (a.bump[k] != 0)
+      atomicAdd(stats + kStatBumpsBlue + off,
+                static_cast<unsigned long long>(a.bump[k]));
+    if (a.demo[k] != 0)
+      atomicAdd(stats + kStatDemosBlue + off,
+                static_cast<unsigned long long>(a.demo[k]));
+    if (a.pickup[k] != 0)
+      atomicAdd(stats + kStatPickupsBlue + off,
+                static_cast<unsigned long long>(a.pickup[k]));
+  }
+}
+
+template <int32_t C>
+__global__ void reset_match_kernel(SoaBuffer state, const uint8_t *mask,
+                                   uint32_t seed, int32_t num_blue,
+                                   int32_t num_cars, int32_t count) {
+  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  if (mask != nullptr && mask[i] == 0)
+    return;
+  const uint32_t mixed = seed ^ (static_cast<uint32_t>(i + 1) * 0x9e3779b9u);
+  ArenaMatch<C> a;
+  reset_match_kickoff<C>(a, mixed, num_blue, num_cars);
+  store_soa(state, i, a);
+}
+
+template <int32_t C>
+__global__ void
+set_state_match_kernel(SoaBuffer state, const float *ball_in,
+                       const float *cars_in, const int32_t *flags_in,
+                       const float *pads_in, const uint8_t *mask,
+                       int32_t num_cars, int32_t count) {
+  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  if (mask != nullptr && mask[i] == 0)
+    return;
+  ArenaMatchRaw<C> raw;
+  ArenaMatch<C> &a = raw_match<C>(raw);
+  load_soa(state, i, a);
+  const float *b = ball_in + i * kExport1v1BallWidth;
+  a.ball =
+      ball::from_uu({b[0], b[1], b[2]}, {b[3], b[4], b[5]}, {b[6], b[7], b[8]});
+  for (int32_t k = 0; k < num_cars; ++k) {
+    const float *ci = cars_in + (i * num_cars + k) * kExport1v1CarWidth;
+    car::State s;
+    s.pos = Vec3{ci[0], ci[1], ci[2]} * kUuToBt;
+    s.vel = Vec3{ci[3], ci[4], ci[5]} * kUuToBt;
+    s.ang_vel = Vec3{ci[6], ci[7], ci[8]};
+    s.basis = {{ci[9], ci[10], ci[11]},
+               {ci[12], ci[13], ci[14]},
+               {ci[15], ci[16], ci[17]}};
+    s.boost = ci[18];
+    s.demo_respawn_timer = ci[19];
+    if (flags_in != nullptr) {
+      const int32_t f = flags_in[i * num_cars + k];
+      s.is_on_ground = (f & kFlagOnGround) != 0;
+      s.has_jumped = (f & kFlagHasJumped) != 0;
+      s.has_double_jumped = (f & kFlagHasDoubleJumped) != 0;
+      s.has_flipped = (f & kFlagHasFlipped) != 0;
+      s.is_flipping = (f & kFlagIsFlipping) != 0;
+      s.is_jumping = (f & kFlagIsJumping) != 0;
+      s.is_supersonic = (f & kFlagIsSupersonic) != 0;
+      s.is_demoed = (f & kFlagIsDemoed) != 0;
+      s.world_contact = (f & kFlagWorldContact) != 0;
+    } else {
+      s.is_supersonic =
+          length2(s.vel) >= (2200.f * kUuToBt) * (2200.f * kUuToBt);
+    }
+    a.cars[k] = s;
+  }
+  if (pads_in != nullptr) {
+    const float *p = pads_in + i * pads::kNumPads;
+    for (int32_t j = 0; j < pads::kNumPads; ++j) {
+      a.pads.cooldown[j] = p[j];
+      a.pads.prev_locked[j] = 0;
+    }
+  }
+  clear_match_events<C>(a, num_cars);
+  store_soa(state, i, a);
+}
+
+template <int32_t C, int32_t HotBlocks>
+__global__ void __launch_bounds__(kMatchBlockSize, HotBlocks)
+    step_match_hot_kernel(SoaBuffer state, const float *controls,
+                          const __grid_constant__ Shared shared,
+                          unsigned long long *stats, int32_t *active_count,
+                          int32_t *active, uint8_t *remaining, int32_t num_blue,
+                          int32_t num_cars, int32_t count, int32_t ticks) {
+  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  ArenaMatchRaw<C> raw;
+  ArenaMatch<C> &a = raw_match<C>(raw);
+  load_soa(state, i, a);
+  const float *base = controls + i * (num_cars * kControlWidth);
+  car::Controls ctrls[C];
+  for (int32_t k = 0; k < num_cars; ++k)
+    ctrls[k] = decode_controls(base + k * kControlWidth);
+  const int32_t done =
+      step_match_hot_progress<C>(a, ctrls, shared, ticks, num_cars);
+  const bool need_cold = (done < ticks);
+  if (done == ticks) {
+    store_soa(state, i, a);
+    accumulate_match_stats<C>(a, num_blue, num_cars, stats);
+  } else {
+    if (done > 0)
+      store_soa(state, i, a);
+    remaining[i] = encode_remaining(ticks - done);
+  }
+  compact_push(need_cold, i, active_count, active);
+}
+
+template <int32_t C>
+__global__ void __launch_bounds__(kMatchBlockSize, 16)
+    step_match_cold_kernel(SoaBuffer state, const float *controls,
+                           const __grid_constant__ Shared shared,
+                           unsigned long long *stats,
+                           const int32_t *active_count, const int32_t *active,
+                           const uint8_t *remaining, int32_t num_blue,
+                           int32_t num_cars, int32_t ticks) {
+  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= *active_count)
+    return;
+  const int32_t idx = active[i];
+  ArenaMatchRaw<C> raw;
+  ArenaMatch<C> &a = raw_match<C>(raw);
+  load_soa(state, idx, a);
+  const float *base = controls + idx * (num_cars * kControlWidth);
+  car::Controls ctrls[C];
+  for (int32_t k = 0; k < num_cars; ++k)
+    ctrls[k] = decode_controls(base + k * kControlWidth);
+  const uint8_t saved = remaining[idx];
+  const int32_t rem = saved == 0 ? ticks : static_cast<int32_t>(saved);
+  if (rem == ticks)
+    clear_match_events<C>(a, num_cars);
+  step_match_ticks<C>(a, ctrls, shared, rem, num_blue, num_cars);
+  store_soa(state, idx, a);
+  accumulate_match_stats<C>(a, num_blue, num_cars, stats);
+}
+
+template <int32_t C>
+__global__ void export_match_kernel(const SoaBuffer state, int32_t num_cars,
+                                    float *ball_out, float *cars_out,
+                                    int32_t *flags_out, float *pads_out,
+                                    int32_t *events_out, int32_t count) {
+  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  ArenaMatchRaw<C> raw;
+  ArenaMatch<C> &a = raw_match<C>(raw);
+  load_soa(state, i, a);
+  export_match_state<C>(a, num_cars, ball_out + i * kExport1v1BallWidth,
+                        cars_out + i * num_cars * kExport1v1CarWidth,
+                        flags_out + i * num_cars, pads_out + i * pads::kNumPads,
+                        events_out + i * match_event_width(num_cars));
+}
+
+template <int32_t C>
+__global__ void export_obs_kernel(const SoaBuffer state, int32_t num_cars,
+                                  float *obs_out, int32_t count) {
+  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  ArenaMatchRaw<C> raw;
+  ArenaMatch<C> &a = raw_match<C>(raw);
+  load_soa(state, i, a);
+  export_match_obs<C>(a, num_cars, obs_out + i * match_obs_width(num_cars));
+}
+
+inline int32_t match_blocks_for(int32_t count) {
+  return (count + kMatchBlockSize - 1) / kMatchBlockSize;
+}
+
+template <int32_t C>
+cudaError_t launch_match_reset_t(SoaBuffer state, const uint8_t *mask,
+                                 uint32_t seed, int32_t num_blue,
+                                 int32_t num_cars, int32_t count,
+                                 cudaStream_t stream) {
+  if (count <= 0)
+    return cudaSuccess;
+  reset_match_kernel<C>
+      <<<match_blocks_for(count), kMatchBlockSize, 0, stream>>>(
+          state, mask, seed, num_blue, num_cars, count);
+  return cudaGetLastError();
+}
+
+template <int32_t C>
+cudaError_t
+launch_match_set_state_t(SoaBuffer state, const float *ball_in,
+                         const float *cars_in, const int32_t *flags_in,
+                         const float *pads_in, const uint8_t *mask,
+                         int32_t num_cars, int32_t count, cudaStream_t stream) {
+  if (count <= 0)
+    return cudaSuccess;
+  set_state_match_kernel<C>
+      <<<match_blocks_for(count), kMatchBlockSize, 0, stream>>>(
+          state, ball_in, cars_in, flags_in, pads_in, mask, num_cars, count);
+  return cudaGetLastError();
+}
+
+template <int32_t C>
+cudaError_t launch_match_step_t(SoaBuffer state, const float *controls,
+                                const Shared &shared, unsigned long long *stats,
+                                const StepScratch &scratch, int32_t num_blue,
+                                int32_t num_cars, int32_t count, int32_t ticks,
+                                cudaStream_t stream) {
+  if (count <= 0)
+    return cudaSuccess;
+  const int32_t blocks = match_blocks_for(count);
+  cudaError_t err =
+      cudaMemsetAsync(scratch.active_count, 0, sizeof(int32_t), stream);
+  if (err != cudaSuccess)
+    return err;
+  constexpr int32_t kHotBlocks = C <= 2 ? 20 : 16;
+  step_match_hot_kernel<C, kHotBlocks><<<blocks, kMatchBlockSize, 0, stream>>>(
+      state, controls, shared, stats, scratch.active_count, scratch.active,
+      scratch.remaining, num_blue, num_cars, count, ticks);
+  err = cudaGetLastError();
+  if (err != cudaSuccess)
+    return err;
+  step_match_cold_kernel<C><<<blocks, kMatchBlockSize, 0, stream>>>(
+      state, controls, shared, stats, scratch.active_count, scratch.active,
+      scratch.remaining, num_blue, num_cars, ticks);
+  return cudaGetLastError();
+}
+
+template <int32_t C>
+cudaError_t
+launch_match_export_t(const SoaBuffer state, int32_t num_cars, float *ball_out,
+                      float *cars_out, int32_t *flags_out, float *pads_out,
+                      int32_t *events_out, int32_t count, cudaStream_t stream) {
+  if (count <= 0)
+    return cudaSuccess;
+  export_match_kernel<C>
+      <<<match_blocks_for(count), kMatchBlockSize, 0, stream>>>(
+          state, num_cars, ball_out, cars_out, flags_out, pads_out, events_out,
+          count);
+  return cudaGetLastError();
+}
+
+template <int32_t C>
+cudaError_t launch_match_obs_t(const SoaBuffer state, int32_t num_cars,
+                               float *obs_out, int32_t count,
+                               cudaStream_t stream) {
+  if (count <= 0)
+    return cudaSuccess;
+  export_obs_kernel<C><<<match_blocks_for(count), kMatchBlockSize, 0, stream>>>(
+      state, num_cars, obs_out, count);
+  return cudaGetLastError();
+}
+
+} // namespace rsc::env

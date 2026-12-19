@@ -35,13 +35,15 @@ struct PadState {
   uint8_t prev_locked[kNumPads] = {};
 };
 
-struct PadLocks {
-  uint64_t mask[2] = {0, 0};
+template <int32_t MaxC = 2> struct PadLocksT {
+  uint64_t mask[MaxC] = {};
   uint64_t active = 0;
 };
 
+using PadLocks = PadLocksT<2>;
+
 struct CarRef {
-  car::State* state = nullptr;
+  car::State *state = nullptr;
   uint32_t id = 0;
   bool demoed = false;
 };
@@ -66,7 +68,8 @@ RSC_HD inline PadLayout make_pad_layout() {
       {940.f, 3308.f, 70.f},    {-1792.f, 4184.f, 70.f},
       {1792.f, 4184.f, 70.f},   {0.f, 4240.f, 70.f}};
   PadLayout l;
-  for (int32_t i = 0; i < kGridX * kGridY; ++i) l.grid[i] = -1;
+  for (int32_t i = 0; i < kGridX * kGridY; ++i)
+    l.grid[i] = -1;
   for (int32_t i = 0; i < kNumPads; ++i) {
     l.pos_uu[i] = i < kNumBig ? big[i] : small[i - kNumBig];
     const int32_t ix = static_cast<int32_t>(
@@ -85,16 +88,17 @@ RSC_HD inline int32_t grid_index(float v, int32_t cell, int32_t cells) {
                               static_cast<float>(cells / 2));
 }
 
-RSC_HD inline Vec3 pad_pos_bt(const PadLayout& l, int32_t i) {
+RSC_HD inline Vec3 pad_pos_bt(const PadLayout &l, int32_t i) {
   return l.pos_uu[i] * kUuToBt;
 }
 
-RSC_HD inline bool pad_active(const PadState& st, int32_t i) {
+RSC_HD inline bool pad_active(const PadState &st, int32_t i) {
   return st.cooldown[i] == 0.f;
 }
 
-RSC_HD inline void pre_tick(PadState& st, PadLocks& locks, float dt) {
-  locks = PadLocks{};
+template <int32_t MaxC>
+RSC_HD inline void pre_tick(PadState &st, PadLocksT<MaxC> &locks, float dt) {
+  locks = PadLocksT<MaxC>{};
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
@@ -103,11 +107,12 @@ RSC_HD inline void pre_tick(PadState& st, PadLocks& locks, float dt) {
       const float next = st.cooldown[i] - dt;
       st.cooldown[i] = next > 0.f ? next : 0.f;
     }
-    if (st.cooldown[i] == 0.f) locks.active |= (uint64_t{1} << i);
+    if (st.cooldown[i] == 0.f)
+      locks.active |= (uint64_t{1} << i);
   }
 }
 
-RSC_HD inline bool overlaps_box(const PadLayout& l, int32_t i, Vec3 car_lo,
+RSC_HD inline bool overlaps_box(const PadLayout &l, int32_t i, Vec3 car_lo,
                                 Vec3 car_hi) {
   const float rad = (is_big(i) ? kBoxRadBig : kBoxRadSmall) * kUuToBt;
   const Vec3 pos = pad_pos_bt(l, i);
@@ -117,18 +122,21 @@ RSC_HD inline bool overlaps_box(const PadLayout& l, int32_t i, Vec3 car_lo,
          box_min.x < car_hi.x && box_min.y < car_hi.y && box_min.z < car_hi.z;
 }
 
-RSC_HD inline bool in_cylinder(const PadLayout& l, int32_t i, Vec3 car_pos) {
+RSC_HD inline bool in_cylinder(const PadLayout &l, int32_t i, Vec3 car_pos) {
   const float rad = (is_big(i) ? kCylRadBig : kCylRadSmall) * kUuToBt;
   const Vec3 pos = pad_pos_bt(l, i);
   const float dx = car_pos.x - pos.x;
   const float dy = car_pos.y - pos.y;
-  if (!(dx * dx + dy * dy < rad * rad)) return false;
+  if (!(dx * dx + dy * dy < rad * rad))
+    return false;
   return car::abs_f(car_pos.z - pos.z) < kCylHeight * kUuToBt;
 }
 
-RSC_HD inline void check_pad(const PadLayout& l, const PadState& st,
-                             PadLocks& locks, int32_t pad, int32_t car_index,
-                             const CarRef& car, const car::Config& cfg) {
+template <int32_t MaxC>
+RSC_HD inline void check_pad(const PadLayout &l, const PadState &st,
+                             PadLocksT<MaxC> &locks, int32_t pad,
+                             int32_t car_index, const CarRef &car,
+                             const car::Config &cfg) {
   bool colliding;
   if (st.prev_locked[pad] == car.id) {
     Vec3 lo, hi;
@@ -137,19 +145,23 @@ RSC_HD inline void check_pad(const PadLayout& l, const PadState& st,
   } else {
     colliding = in_cylinder(l, pad, car.state->pos);
   }
-  if (!colliding) return;
+  if (!colliding)
+    return;
   const uint64_t bit = uint64_t{1} << pad;
-  locks.mask[0] &= ~bit;
-  locks.mask[1] &= ~bit;
+  for (int32_t c = 0; c < MaxC; ++c)
+    locks.mask[c] &= ~bit;
   locks.mask[car_index] |= bit;
 }
 
-RSC_HD inline void check_car(const PadLayout& l, const PadState& st,
-                             PadLocks& locks, int32_t car_index,
-                             const CarRef& car, const car::Config& cfg) {
-  if (car.demoed || car.state->boost >= kBoostMax) return;
+template <int32_t MaxC>
+RSC_HD inline void check_car(const PadLayout &l, const PadState &st,
+                             PadLocksT<MaxC> &locks, int32_t car_index,
+                             const CarRef &car, const car::Config &cfg) {
+  if (car.demoed || car.state->boost >= kBoostMax)
+    return;
   const Vec3 p = car.state->pos * kBtToUu;
-  if (p.z > kGridExtentZ) return;
+  if (p.z > kGridExtentZ)
+    return;
   const int32_t ix = grid_index(p.x, kCellSizeX, kGridX);
   const int32_t iy = grid_index(p.y, kCellSizeY, kGridY);
   const int32_t x0 = ix - 1 > 0 ? ix - 1 : 0;
@@ -159,13 +171,15 @@ RSC_HD inline void check_car(const PadLayout& l, const PadState& st,
   for (int32_t i = x0; i <= x1; ++i) {
     for (int32_t j = y0; j <= y1; ++j) {
       const int32_t pad = l.grid[i * kGridY + j];
-      if (pad >= 0) check_pad(l, st, locks, pad, car_index, car, cfg);
+      if (pad >= 0)
+        check_pad(l, st, locks, pad, car_index, car, cfg);
     }
   }
 }
 
-RSC_HD inline void post_tick(PadState& st, PadLocks& locks, const CarRef* cars,
-                             int32_t num_cars) {
+template <int32_t MaxC>
+RSC_HD inline void post_tick(PadState &st, PadLocksT<MaxC> &locks,
+                             const CarRef *cars, int32_t num_cars) {
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
@@ -173,10 +187,12 @@ RSC_HD inline void post_tick(PadState& st, PadLocks& locks, const CarRef* cars,
     const uint64_t bit = uint64_t{1} << i;
     uint32_t locked_id = 0;
     for (int32_t c = 0; c < num_cars; ++c) {
-      if ((locks.mask[c] & bit) == 0) continue;
+      if ((locks.mask[c] & bit) == 0)
+        continue;
       locked_id = cars[c].id;
-      if ((locks.active & bit) == 0) continue;
-      float& boost = cars[c].state->boost;
+      if ((locks.active & bit) == 0)
+        continue;
+      float &boost = cars[c].state->boost;
       const float sum = boost + (is_big(i) ? kAmountBig : kAmountSmall);
       boost = sum < kBoostMax ? sum : kBoostMax;
       locks.active &= ~bit;
@@ -186,4 +202,4 @@ RSC_HD inline void post_tick(PadState& st, PadLocks& locks, const CarRef* cars,
   }
 }
 
-}  // namespace rsc::pads
+} // namespace rsc::pads

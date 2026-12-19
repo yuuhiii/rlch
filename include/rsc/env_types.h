@@ -22,6 +22,16 @@ constexpr float kBallKickoffZUu = 92.75f;
 constexpr int32_t kExport1v1BallWidth = 9;
 constexpr int32_t kExport1v1CarWidth = 20;
 constexpr int32_t kExport1v1EventWidth = 7;
+constexpr int32_t kExportObsCarWidth = 19;
+constexpr int32_t kMaxMatchCars = 6;
+
+constexpr int32_t match_event_width(int32_t num_cars) {
+  return 1 + 3 * num_cars;
+}
+
+constexpr int32_t match_obs_width(int32_t num_cars) {
+  return kExport1v1BallWidth + kExportObsCarWidth * num_cars + pads::kNumPads;
+}
 
 enum CarFlagBits : int32_t {
   kFlagOnGround = 1 << 0,
@@ -35,18 +45,20 @@ enum CarFlagBits : int32_t {
   kFlagWorldContact = 1 << 8,
 };
 
-struct Arena1v1 {
+template <int32_t C> struct ArenaMatch {
   ball::BallState ball;
-  car::State cars[2];
+  car::State cars[C];
   pads::PadState pads;
   uint32_t tick = 2;
   uint32_t rng_state = 1;
   int32_t goal = 0;
-  int32_t touch[2] = {0, 0};
-  int32_t bump[2] = {0, 0};
-  int32_t demo[2] = {0, 0};
-  int32_t pickup[2] = {0, 0};
+  int32_t touch[C] = {};
+  int32_t bump[C] = {};
+  int32_t demo[C] = {};
+  int32_t pickup[C] = {};
 };
+
+using Arena1v1 = ArenaMatch<2>;
 
 template <class T>
 constexpr int32_t kStructWords =
@@ -64,12 +76,19 @@ struct SoaBuffer {
 using Arena1v1Soa = SoaBuffer;
 using ArenaSoa = SoaBuffer;
 
-struct alignas(Arena1v1) Arena1v1Raw {
-  uint32_t words[kArena1v1Words];
+template <int32_t C> struct alignas(ArenaMatch<C>) ArenaMatchRaw {
+  uint32_t words[kStructWords<ArenaMatch<C>>];
 };
 
+using Arena1v1Raw = ArenaMatchRaw<2>;
+
+template <int32_t C>
+RSC_HD inline ArenaMatch<C> &raw_match(ArenaMatchRaw<C> &raw) {
+  return *reinterpret_cast<ArenaMatch<C> *>(raw.words);
+}
+
 RSC_HD inline Arena1v1 &raw_arena(Arena1v1Raw &raw) {
-  return *reinterpret_cast<Arena1v1 *>(raw.words);
+  return raw_match<2>(raw);
 }
 
 template <class T>
