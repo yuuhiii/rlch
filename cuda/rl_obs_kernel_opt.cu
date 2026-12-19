@@ -56,6 +56,63 @@ __device__ inline float* opt_output_row(float* obs_base,
          static_cast<int64_t>(player) * slice.player_stride;
 }
 
+__device__ inline unsigned int opt_warp_active_rows(
+    bool active, const uint8_t* obs_mask, int32_t count, int32_t warp_base) {
+#if defined(RSC_CUDA_STUB_HOST) && !defined(__CUDA_ARCH__)
+  (void)active;
+  unsigned int rows = 0u;
+  for (int32_t r = 0; r < kWarpSize; ++r) {
+    const int32_t target = warp_base + r;
+    if (target < count && obs_mask[target] != 0) rows |= 1u << r;
+  }
+  return rows;
+#else
+  (void)obs_mask;
+  (void)count;
+  (void)warp_base;
+  return __ballot_sync(0xffffffffu, active);
+#endif
+}
+
+__device__ inline void opt_store_rows_plain(
+    float* obs_base, const OptOutputSlice& slice, int32_t count,
+    int32_t warp_base, int32_t player, int32_t write_index, int32_t col,
+    const float (*tile)[kTileCols]) {
+  for (int32_t r = 0; r < kWarpSize; ++r) {
+    const int32_t target = warp_base + r;
+    if (target >= count) break;
+    opt_output_row(obs_base, slice, target, player)[write_index] =
+        tile[r][col];
+  }
+}
+
+__device__ inline void opt_store_rows_masked(
+    float* obs_base, const OptOutputSlice& slice, int32_t warp_base,
+    int32_t player, int32_t write_index, int32_t col,
+    const float (*tile)[kTileCols], unsigned int active_rows) {
+  unsigned int rows = active_rows;
+  while (rows != 0u) {
+    const int32_t r = __ffsll(static_cast<long long>(rows)) - 1;
+    rows &= rows - 1u;
+    opt_output_row(obs_base, slice, warp_base + r, player)[write_index] =
+        tile[r][col];
+  }
+}
+
+__device__ inline void opt_store_rows(
+    float* obs_base, const OptOutputSlice& slice, int32_t count,
+    int32_t warp_base, int32_t player, int32_t write_index, int32_t col,
+    const float (*tile)[kTileCols], const uint8_t* obs_mask,
+    unsigned int active_rows) {
+  if (obs_mask == nullptr) {
+    opt_store_rows_plain(obs_base, slice, count, warp_base, player,
+                         write_index, col, tile);
+  } else {
+    opt_store_rows_masked(obs_base, slice, warp_base, player, write_index, col,
+                          tile, active_rows);
+  }
+}
+
 __device__ inline int32_t opt_episode_steps(env::RlStateSoa state,
                                             int32_t arena) {
   if (state.words == nullptr || arena < 0 || arena >= state.capacity) {
@@ -166,6 +223,13 @@ __global__ void __launch_bounds__(kBlockThreads) rl_obs_scalar_opt_kernel(
   const int32_t arena = warp_base + lane;
   const bool active = arena < count &&
                       (obs_mask == nullptr || obs_mask[arena] != 0);
+#if !defined(RSC_CUDA_STUB_HOST) || defined(__CUDA_ARCH__)
+  if (obs_mask != nullptr && !__any_sync(0xffffffffu, active)) return;
+#endif
+  unsigned int active_rows = 0u;
+  if (obs_mask != nullptr) {
+    active_rows = opt_warp_active_rows(active, obs_mask, count, warp_base);
+  }
   const typename Source::State state =
       source.load(rl_state, total_steps, arena, active);
   const int32_t feat_count =
@@ -185,13 +249,8 @@ __global__ void __launch_bounds__(kBlockThreads) rl_obs_scalar_opt_kernel(
     const bool write_ok =
         lane < feat_count && obs::row_index_ok(write_index, slice.width);
     if (write_ok) {
-      for (int32_t r = 0; r < kWarpSize; ++r) {
-        const int32_t target = warp_base + r;
-        if (target >= count) break;
-        if (obs_mask != nullptr && obs_mask[target] == 0) continue;
-        opt_output_row(obs_base, slice, target, p)[write_index] =
-            tile[warp][r][lane];
-      }
+      opt_store_rows(obs_base, slice, count, warp_base, p, write_index, lane,
+                     tile[warp], obs_mask, active_rows);
     }
     __syncwarp();
   }
@@ -236,6 +295,13 @@ __global__ void __launch_bounds__(kBlockThreads) rl_obs_entity_opt_kernel(
   const int32_t arena = warp_base + lane;
   const bool active = arena < count &&
                       (obs_mask == nullptr || obs_mask[arena] != 0);
+#if !defined(RSC_CUDA_STUB_HOST) || defined(__CUDA_ARCH__)
+  if (obs_mask != nullptr && !__any_sync(0xffffffffu, active)) return;
+#endif
+  unsigned int active_rows = 0u;
+  if (obs_mask != nullptr) {
+    active_rows = opt_warp_active_rows(active, obs_mask, count, warp_base);
+  }
   const typename Source::State state =
       source.load(rl_state, total_steps, arena, active);
   for (int32_t p = p_first; p <= p_last; ++p) {
@@ -270,13 +336,8 @@ __global__ void __launch_bounds__(kBlockThreads) rl_obs_entity_opt_kernel(
         const bool write_ok =
             lane < n && obs::row_index_ok(write_index, slice.width);
         if (write_ok) {
-          for (int32_t r = 0; r < kWarpSize; ++r) {
-            const int32_t target = warp_base + r;
-            if (target >= count) break;
-            if (obs_mask != nullptr && obs_mask[target] == 0) continue;
-            opt_output_row(obs_base, slice, target, p)[write_index] =
-                tile[warp][r][lane];
-          }
+          opt_store_rows(obs_base, slice, count, warp_base, p, write_index,
+                         lane, tile[warp], obs_mask, active_rows);
         }
         __syncwarp();
       }
@@ -321,6 +382,13 @@ __global__ void __launch_bounds__(kBlockThreads) rl_obs_pad_opt_kernel(
   const int32_t arena = warp_base + lane;
   const bool active = arena < count &&
                       (obs_mask == nullptr || obs_mask[arena] != 0);
+#if !defined(RSC_CUDA_STUB_HOST) || defined(__CUDA_ARCH__)
+  if (obs_mask != nullptr && !__any_sync(0xffffffffu, active)) return;
+#endif
+  unsigned int active_rows = 0u;
+  if (obs_mask != nullptr) {
+    active_rows = opt_warp_active_rows(active, obs_mask, count, warp_base);
+  }
   const typename Source::State state =
       source.load(rl_state, total_steps, arena, active);
   const int32_t pad_index = static_cast<int32_t>(section.pad_order[token]);
@@ -351,13 +419,8 @@ __global__ void __launch_bounds__(kBlockThreads) rl_obs_pad_opt_kernel(
       const bool write_ok =
           lane < n && obs::row_index_ok(write_index, slice.width);
       if (write_ok) {
-        for (int32_t r = 0; r < kWarpSize; ++r) {
-          const int32_t target = warp_base + r;
-          if (target >= count) break;
-          if (obs_mask != nullptr && obs_mask[target] == 0) continue;
-          opt_output_row(obs_base, slice, target, p)[write_index] =
-              tile[warp][r][lane];
-        }
+        opt_store_rows(obs_base, slice, count, warp_base, p, write_index,
+                       lane, tile[warp], obs_mask, active_rows);
       }
       __syncwarp();
     }
@@ -402,6 +465,13 @@ __global__ void __launch_bounds__(kBlockThreads) rl_obs_action_opt_kernel(
   const int32_t arena = warp_base + lane;
   const bool active = arena < count &&
                       (obs_mask == nullptr || obs_mask[arena] != 0);
+#if !defined(RSC_CUDA_STUB_HOST) || defined(__CUDA_ARCH__)
+  if (obs_mask != nullptr && !__any_sync(0xffffffffu, active)) return;
+#endif
+  unsigned int active_rows = 0u;
+  if (obs_mask != nullptr) {
+    active_rows = opt_warp_active_rows(active, obs_mask, count, warp_base);
+  }
   const typename Source::State state =
       source.load(rl_state, total_steps, arena, active);
   for (int32_t p = p_first; p <= p_last; ++p) {
@@ -422,13 +492,8 @@ __global__ void __launch_bounds__(kBlockThreads) rl_obs_action_opt_kernel(
     const bool write_ok =
         lane < features && obs::row_index_ok(write_index, slice.width);
     if (write_ok) {
-      for (int32_t r = 0; r < kWarpSize; ++r) {
-        const int32_t target = warp_base + r;
-        if (target >= count) break;
-        if (obs_mask != nullptr && obs_mask[target] == 0) continue;
-        opt_output_row(obs_base, slice, target, p)[write_index] =
-            tile[warp][r][lane];
-      }
+      opt_store_rows(obs_base, slice, count, warp_base, p, write_index, lane,
+                     tile[warp], obs_mask, active_rows);
     }
     __syncwarp();
   }
