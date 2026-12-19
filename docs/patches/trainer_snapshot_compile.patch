@@ -1,0 +1,174 @@
+diff --git a/python/rl_arch.py b/python/rl_arch.py
+index 08fa53e..07be096 100644
+--- a/python/rl_arch.py
++++ b/python/rl_arch.py
+@@ -336,6 +336,27 @@ class StrikerNet(nn.Module):
+         logits, _ = self.forward_all(obs)
+         return Categorical(logits=logits.float())
+ 
++    def actor_logits(self, obs: Mapping[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
++        """Actor-only forward: ``logits [B, A]`` without running the critic."""
++        core_feat, pads = self._features(obs)
++        h = self.fuse(torch.cat((self.core_in(core_feat), self.pad_in(pads)), dim=-1))
++        for blk in self.actor_blocks:
++            h = blk(h)
++        return self.actor_head(self.actor_norm(h))
++
++    def act_only(
++        self,
++        obs: Mapping[str, torch.Tensor] | torch.Tensor,
++        *,
++        deterministic: bool = False,
++    ) -> torch.Tensor:
++        """Eager actor-only sampling helper (Gumbel-max matches ``act_and_value``)."""
++        logp_all = F.log_softmax(self.actor_logits(obs).float(), dim=-1)
++        if deterministic:
++            return logp_all.argmax(dim=-1)
++        u = torch.rand_like(logp_all).clamp_(1e-20, 1.0)
++        return (logp_all - torch.log(-torch.log(u))).argmax(dim=-1)
++
+     def value(self, obs: Mapping[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
+         _, val = self.forward_all(obs)
+         return val.float()
+diff --git a/tests/test_train_d3.py b/tests/test_train_d3.py
+index bd46dfb..8aad892 100644
+--- a/tests/test_train_d3.py
++++ b/tests/test_train_d3.py
+@@ -148,5 +148,78 @@ class OpponentMaskTest(unittest.TestCase):
+         self.assertTrue(all(torch.isfinite(torch.tensor(stats))))
+ 
+ 
++class FakeSnapshotModel(FakeModel):
++    def __init__(self):
++        self.actor_logits_calls = 0
++        self.act_and_value_calls = 0
++        self.last_packed = False
++
++    def actor_logits(self, obs):
++        self.actor_logits_calls += 1
++        self.last_packed = (
++            "kvp" in obs
++            and tuple(obs["q"].shape[1:]) == (td.NEXTO_Q_DIM,)
++            and tuple(obs["kvp"].shape[1:]) == (td.PACKED_KV_DIM,)
++        )
++        return torch.zeros(obs["q"].shape[0], td.ACTION_DIM_90)
++
++    def act_and_value(self, obs):
++        self.act_and_value_calls += 1
++        v = self.value(obs)
++        return torch.zeros(v.shape[0], dtype=torch.int64), torch.zeros_like(v), v
++
++
++class SnapshotActorTest(unittest.TestCase):
++    def test_compiled_ready_packed_actor_logits_path_avoids_full_forward(self):
++        model = FakeSnapshotModel()
++        actor = td.SnapshotActor(model, None, compile=False)
++        q = torch.zeros(5, td.NEXTO_Q_DIM)
++        kv = torch.zeros(5, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM)
++        actions = actor.act(q, kv)
++        self.assertEqual(model.actor_logits_calls, 1)
++        self.assertEqual(model.act_and_value_calls, 0)
++        self.assertTrue(model.last_packed)
++        self.assertTrue(bool(((actions >= 0) & (actions < td.ACTION_DIM_90)).all()))
++
++    def test_fallback_without_actor_logits_uses_existing_full_forward(self):
++        model = FakeModel()
++        actor = td.SnapshotActor(model, None, compile=True)
++        q = torch.zeros(3, td.NEXTO_Q_DIM)
++        kv = torch.zeros(3, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM)
++        actions = actor.act(q, kv)
++        self.assertEqual(tuple(actions.shape), (3,))
++        self.assertTrue(bool((actions == 0).all()))
++
++    def test_snapshot_and_act_only_match_act_and_value_same_rng_and_deterministic(self):
++        torch.manual_seed(1)
++        net = td.StrikerNet(
++            d_model=32, d_pad=16, n_blocks=1, critic_d_model=64, critic_blocks=1
++        ).eval()
++        q = torch.randn(6, td.NEXTO_Q_DIM)
++        kv = torch.randn(6, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM)
++        full = {"q": q, "kv": kv}
++        packed = {"q": q, "kvp": td.pack_kv(kv)}
++        torch.manual_seed(123)
++        expected = net.act_and_value(full)[0]
++        state_full = torch.get_rng_state().clone()
++        actor = td.SnapshotActor(net, None, compile=False)
++        torch.manual_seed(123)
++        got = actor.act(q, kv)
++        self.assertTrue(torch.equal(got, expected))
++        self.assertTrue(torch.equal(torch.get_rng_state(), state_full))
++        torch.manual_seed(123)
++        got_only = net.act_only(packed)
++        self.assertTrue(torch.equal(got_only, expected))
++        torch.testing.assert_close(
++            net.actor_logits(packed), net.forward_all(full)[0]
++        )
++        self.assertTrue(torch.equal(
++            net.act_only(packed, deterministic=True),
++            net.act_and_value(full, deterministic=True)[0],
++        ))
++        eager_compiled = torch.compile(net.actor_logits, dynamic=False, backend="eager")
++        torch.testing.assert_close(eager_compiled(packed), net.actor_logits(packed))
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tools/train_d3_1v1.py b/tools/train_d3_1v1.py
+index f531594..5a8621d 100644
+--- a/tools/train_d3_1v1.py
++++ b/tools/train_d3_1v1.py
+@@ -135,12 +135,27 @@ class CompiledPolicy:
+ class SnapshotActor:
+     """``act(q, kv)`` for a frozen past StrikerNet driving opponent seats."""
+ 
+-    def __init__(self, model: StrikerNet, amp_dtype: torch.dtype | None) -> None:
++    def __init__(
++        self, model: StrikerNet, amp_dtype: torch.dtype | None, *, compile: bool = True
++    ) -> None:
+         self.model = model
+         self.amp_dtype = amp_dtype
++        self._actor_logits = getattr(model, "actor_logits", None)
++        self._compiled_actor_logits: Any = None
++        if callable(self._actor_logits) and compile:
++            self._compiled_actor_logits = torch.compile(self._actor_logits, dynamic=False)
+ 
+     @torch.no_grad()
+     def act(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
++        logits_fn = self._compiled_actor_logits or self._actor_logits
++        if callable(logits_fn):
++            q = q.reshape(-1, NEXTO_Q_DIM).float()
++            kvp = pack_kv(kv.reshape(-1, NEXTO_KV_TOKENS, NEXTO_KV_DIM)).float()
++            with torch.autocast("cuda", enabled=self.amp_dtype is not None, dtype=self.amp_dtype or torch.float32):
++                logits = logits_fn({"q": q, "kvp": kvp})
++                logp_all = F.log_softmax(logits.float(), dim=-1)
++                u = torch.rand_like(logp_all).clamp_(1e-20, 1.0)
++                return (logp_all - torch.log(-torch.log(u))).argmax(dim=-1)
+         with torch.autocast("cuda", enabled=self.amp_dtype is not None, dtype=self.amp_dtype or torch.float32):
+             return self.model.act_and_value({"q": q.float(), "kv": kv.float()})[0]
+ 
+@@ -785,6 +800,7 @@ def main(argv: list[str] | None = None) -> None:
+     print(f"[opponents] Nexto drives orange in {n_nexto}, ? in {n_qm}, past snapshots in {n_pool}, "
+           f"self-play in {env.count - n_nexto - n_qm - n_pool} of {env.count} arenas")
+     pool = OpponentPool(capacity=args.pool_size)
++    snap_actors: dict[int, SnapshotActor] = {}
+     if "pool" in resumed_extra:
+         pool.load_state_dict(resumed_extra["pool"], lambda: copy.deepcopy(model))
+     rng = random.Random(args.seed)
+@@ -872,7 +888,16 @@ def main(argv: list[str] | None = None) -> None:
+             snap = pool.pick(rng)
+             opp_model = snap.model if snap is not None else (prev_snapshot or getattr(train_model, "_orig_mod", train_model))
+             lo = n_nexto + n_qm
+-            opponents.append((lo, lo + n_pool, SnapshotActor(opp_model, amp_dtype)))
++            actor = snap_actors.get(id(opp_model))
++            if actor is None or actor.model is not opp_model:
++                actor = SnapshotActor(opp_model, amp_dtype, compile=args.compile)
++                snap_actors[id(opp_model)] = actor
++            live_ids = {id(s.model) for s in pool.snapshots}
++            live_ids.add(id(opp_model))
++            for key in list(snap_actors):
++                if key not in live_ids:
++                    del snap_actors[key]
++            opponents.append((lo, lo + n_pool, actor))
+         if slide is not None:
+             slide.set_update(update)
+         collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards, opponents, args.reward_scale,
