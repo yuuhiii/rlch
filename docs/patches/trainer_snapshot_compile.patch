@@ -1,10 +1,10 @@
 diff --git a/python/rl_arch.py b/python/rl_arch.py
-index 212fb5a..2bceba3 100644
+index 57fd833..0acb322 100644
 --- a/python/rl_arch.py
 +++ b/python/rl_arch.py
-@@ -355,6 +355,27 @@ class StrikerNet(nn.Module):
-             hc = blk(hc)
-         return self.critic_head(self.critic_norm(hc)).squeeze(-1).float()
+@@ -336,6 +336,27 @@ class StrikerNet(nn.Module):
+         logits, _ = self.forward_all(obs)
+         return Categorical(logits=logits.float())
  
 +    def actor_logits(self, obs: Mapping[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
 +        """Actor-only forward: ``logits [B, A]`` without running the critic."""
@@ -27,15 +27,15 @@ index 212fb5a..2bceba3 100644
 +        u = torch.rand_like(logp_all).clamp_(1e-20, 1.0)
 +        return (logp_all - torch.log(-torch.log(u))).argmax(dim=-1)
 +
-     def act_and_value(
-         self,
-         obs: Mapping[str, torch.Tensor] | torch.Tensor,
+     def value(self, obs: Mapping[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
+         _, val = self.forward_all(obs)
+         return val.float()
 diff --git a/tests/test_train_d3.py b/tests/test_train_d3.py
-index c2b99e0..7f758f5 100644
+index 3d13b9f..27d0e85 100644
 --- a/tests/test_train_d3.py
 +++ b/tests/test_train_d3.py
-@@ -180,6 +180,70 @@ class ValueForwardTest(unittest.TestCase):
-             torch.testing.assert_close(net.forward_value(packed), expected)
+@@ -148,5 +148,69 @@ class OpponentMaskTest(unittest.TestCase):
+         self.assertTrue(all(torch.isfinite(torch.tensor(stats))))
  
  
 +class FakeSnapshotModel(FakeModel):
@@ -102,14 +102,13 @@ index c2b99e0..7f758f5 100644
 +        ))
 +
 +
- 
- class GoalEnv(FakeEnv):
-     """Arena 0: ball in orange's half then a goal (blue scores); arena 1: blue's half then a goal."""
+ if __name__ == "__main__":
+     unittest.main()
 diff --git a/tools/train_d3_1v1.py b/tools/train_d3_1v1.py
-index 9d92ddb..893bfa7 100644
+index 8163649..4766a81 100644
 --- a/tools/train_d3_1v1.py
 +++ b/tools/train_d3_1v1.py
-@@ -140,12 +140,24 @@ class CompiledPolicy:
+@@ -134,12 +134,24 @@ class CompiledPolicy:
  class SnapshotActor:
      """``act(q, kv)`` for a frozen past StrikerNet driving opponent seats."""
  
@@ -135,7 +134,7 @@ index 9d92ddb..893bfa7 100644
          with torch.autocast("cuda", enabled=self.amp_dtype is not None, dtype=self.amp_dtype or torch.float32):
              return self.model.act_and_value({"q": q.float(), "kv": kv.float()})[0]
  
-@@ -837,6 +849,7 @@ def main(argv: list[str] | None = None) -> None:
+@@ -780,6 +792,7 @@ def main(argv: list[str] | None = None) -> None:
      print(f"[opponents] Nexto drives orange in {n_nexto}, ? in {n_qm}, past snapshots in {n_pool}, "
            f"self-play in {env.count - n_nexto - n_qm - n_pool} of {env.count} arenas")
      pool = OpponentPool(capacity=args.pool_size)
@@ -143,7 +142,7 @@ index 9d92ddb..893bfa7 100644
      if "pool" in resumed_extra:
          pool.load_state_dict(resumed_extra["pool"], lambda: copy.deepcopy(model))
      rng = random.Random(args.seed)
-@@ -921,7 +934,16 @@ def main(argv: list[str] | None = None) -> None:
+@@ -864,7 +877,16 @@ def main(argv: list[str] | None = None) -> None:
              snap = pool.pick(rng)
              opp_model = snap.model if snap is not None else (prev_snapshot or getattr(train_model, "_orig_mod", train_model))
              lo = n_nexto + n_qm
