@@ -5,7 +5,8 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_library(rsc_core src/cmf.cpp src/bvh.cpp)
+add_library(rsc_core src/cmf.cpp src/bvh.cpp src/rl_spec.cpp src/rl_obs_lower.cpp
+            src/rl_reward_lower.cpp src/rl_host_env.cpp src/rl_qm_profile.cpp)
 target_include_directories(rsc_core PUBLIC include)
 
 enable_testing()
@@ -84,3 +85,51 @@ add_test(NAME interior_identity COMMAND test_match ${RSC_MESH_DIR} --interior)
 if(RSC_MATCH_ORACLE)
   add_test(NAME match COMMAND test_match ${RSC_MESH_DIR} ${RSC_MATCH_ORACLE})
 endif()
+
+add_executable(test_rl_spec tests/test_rl_spec.cpp)
+target_link_libraries(test_rl_spec PRIVATE rsc_core)
+add_test(NAME rl_spec COMMAND test_rl_spec)
+
+add_executable(test_rl_soa tests/test_rl_soa.cpp)
+target_link_libraries(test_rl_soa PRIVATE rsc_core)
+add_test(NAME rl_soa COMMAND test_rl_soa)
+
+add_executable(test_rl_reward tests/test_rl_reward.cpp)
+target_link_libraries(test_rl_reward PRIVATE rsc_core)
+add_test(NAME rl_reward COMMAND test_rl_reward)
+
+add_executable(test_rl_obs tests/test_rl_obs.cpp)
+target_link_libraries(test_rl_obs PRIVATE rsc_core)
+add_test(NAME rl_obs COMMAND test_rl_obs)
+
+add_executable(test_rl_reset tests/test_rl_reset.cpp)
+target_link_libraries(test_rl_reset PRIVATE rsc_core)
+add_test(NAME rl_reset COMMAND test_rl_reset)
+
+add_executable(test_rl_step tests/test_rl_step.cpp)
+target_link_libraries(test_rl_step PRIVATE rsc_core)
+add_test(NAME rl_step COMMAND test_rl_step)
+
+add_executable(test_rl_obs_lower tests/test_rl_obs_lower.cpp)
+target_link_libraries(test_rl_obs_lower PRIVATE rsc_core)
+add_test(NAME rl_obs_lower COMMAND test_rl_obs_lower)
+
+add_executable(test_rl_reward_lower tests/test_rl_reward_lower.cpp)
+target_link_libraries(test_rl_reward_lower PRIVATE rsc_core)
+add_test(NAME rl_reward_lower COMMAND test_rl_reward_lower)
+
+add_executable(test_rl_device tests/test_rl_device.cpp)
+target_link_libraries(test_rl_device PRIVATE rsc_core)
+add_test(NAME rl_device COMMAND test_rl_device)
+
+add_executable(test_rl_host_env tests/test_rl_host_env.cpp)
+target_link_libraries(test_rl_host_env PRIVATE rsc_core)
+add_test(NAME rl_host_env COMMAND test_rl_host_env)
+
+add_executable(test_rl_obs_soa tests/test_rl_obs_soa.cpp)
+target_link_libraries(test_rl_obs_soa PRIVATE rsc_core)
+add_test(NAME rl_obs_soa COMMAND test_rl_obs_soa)
+
+add_executable(test_rl_qm_profile tests/test_rl_qm_profile.cpp)
+target_link_libraries(test_rl_qm_profile PRIVATE rsc_core)
+add_test(NAME rl_qm_profile COMMAND test_rl_qm_profile)

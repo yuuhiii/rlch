@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "env_kernel.h"
+#include "rl_binding.h"
 #include "rsc/arena_geom.h"
 #include "rsc/boost_pads.h"
 #include "rsc/broadphase.h"
@@ -574,4 +575,5 @@ PYBIND11_MODULE(rocketsim_cuda_ext, m) {
       .def("pop_stats", &Stepper1v1::pop_stats);
 
   m.attr("MatchStepper") = m.attr("Stepper1v1");
+  rsc::rl::register_rl(m);
 }
