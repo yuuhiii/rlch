@@ -86,6 +86,428 @@ _NEXTO_KV_FEATURES = 24
 _NEXTO_KV_FLAT = _NEXTO_KV_TOKENS * _NEXTO_KV_FEATURES  # 888
 _NEXTO_FLAT_FEATURES = _NEXTO_Q_FEATURES + _NEXTO_KV_FLAT  # 920
 _ACTION_WIDTH = 8
+_UNSET = object()
+_MISSING = object()
+
+# Constructor defaults mirror cuda/rl_binding.h exactly.
+_TRAINER_DEFAULTS: dict[str, Any] = {
+    "device_index": 0,
+    "seed": 0,
+    "obs_profile": "raw_flat",
+    "reward_profile": "nexto",
+    "reset_profile": "default",
+    "action_profile": "continuous",
+    "action_table": None,
+    "ticks": 8,
+    "max_episode_steps": 900,
+    "max_steps_since_touch": 225,
+    "collect_final_obs": False,
+    "obs_spec": None,
+    "reward_spec": None,
+    "reset_spec": None,
+    "action_spec": None,
+}
+_TRAINER_ARG_NAMES = tuple(_TRAINER_DEFAULTS)
+_NULLABLE_TRAINER_ARGS = frozenset(
+    {"action_table", "obs_spec", "reward_spec", "reset_spec", "action_spec"}
+)
+_ENV_ALIASES = {
+    "soccar": "soccar_dir",
+    "soccar_path": "soccar_dir",
+    "n_envs": "count",
+    "num_envs": "count",
+    "n_env": "count",
+}
+_PROFILE_KWARG_METHODS = (
+    "train_stepper_kwargs",
+    "trainer_kwargs",
+    "to_trainer_kwargs",
+    "env_kwargs",
+    "stepper_kwargs",
+    "trainer_env_kwargs",
+)
+_RUNTIME_KWARG_METHODS = (
+    "runtime_kwargs",
+    "runtime_updates",
+    "live_kwargs",
+    "live_updates",
+    "runtime_overrides",
+    "get_runtime_kwargs",
+    "get_runtime_updates",
+    "runtime_trainer_kwargs",
+)
+_RUNTIME_MAPPING_KEYS = (
+    "reward_weights",
+    "reward_term_weights",
+    "term_weights",
+    "reset_weights",
+    "reset_sampling_weights",
+    "kickoff_weight",
+    "reset_kickoff_weight",
+    "rebuild_required",
+    "requires_rebuild",
+    "needs_rebuild",
+    "structural_change",
+    "structural_changes",
+    "rebuild_reasons",
+)
+_PROFILE_NESTED_KEYS = (
+    "env",
+    "env_config",
+    "stepper",
+    "stepper_config",
+    "trainer_env",
+    "trainer",
+    "training",
+    "train",
+    "ppo",
+    "cli",
+    "defaults",
+    "hyperparams",
+    "trainer_defaults",
+    "train_config",
+)
+
+
+def _load_rl_profile_module():
+    """Lazily import ``python.rl_profile``; return None when it does not exist."""
+    try:
+        return importlib.import_module("python.rl_profile")
+    except ModuleNotFoundError as exc:
+        if exc.name in ("python.rl_profile", "rl_profile"):
+            return None
+        raise
+
+
+def _attr_or_call(obj: Any, name: str, default: Any = _MISSING) -> Any:
+    try:
+        value = getattr(obj, name)
+    except AttributeError:
+        return default
+    if callable(value):
+        try:
+            value = value()
+        except TypeError:
+            return default
+    return value
+
+
+def _call_profile_mapping_method(obj: Any, name: str) -> Any:
+    try:
+        attr = getattr(obj, name)
+    except AttributeError:
+        return None
+    if not callable(attr):
+        return dict(attr) if isinstance(attr, Mapping) else None
+    for args, kwargs in (((), {"action_table": None}), ((), {})):
+        try:
+            result = attr(*args, **kwargs)
+        except TypeError:
+            continue
+        if isinstance(result, Mapping):
+            return dict(result)
+    return None
+
+
+def _profile_raw_mapping(profile: Any) -> dict[str, Any]:
+    if profile is None:
+        return {}
+    if isinstance(profile, Mapping):
+        raw = dict(profile)
+    else:
+        raw = {}
+        for name in ("cli_defaults", "trainer_defaults", "training_kwargs",
+                     "train_defaults", "train_args"):
+            value = _attr_or_call(profile, name)
+            if isinstance(value, Mapping):
+                raw.update(value)
+        for name in _PROFILE_KWARG_METHODS:
+            value = _call_profile_mapping_method(profile, name)
+            if value:
+                for key, item in value.items():
+                    raw.setdefault(key, item)
+                break
+        if not raw:
+            module = _load_rl_profile_module()
+            if module is not None:
+                for name in ("trainer_kwargs", "train_stepper_kwargs",
+                             "profile_trainer_kwargs", "env_kwargs"):
+                    fn = getattr(module, name, None)
+                    if not callable(fn):
+                        continue
+                    try:
+                        value = fn(profile, action_table=None) if name == "train_stepper_kwargs" else fn(profile)
+                    except TypeError:
+                        continue
+                    if isinstance(value, Mapping):
+                        raw = dict(value)
+                        break
+        attr_keys = list(_TRAINER_DEFAULTS) + [
+            "soccar_dir", "soccar", "count", "n_envs", "num_envs", "n_env",
+            "action_table", *_RUNTIME_MAPPING_KEYS,
+        ]
+        for key in attr_keys:
+            if key not in raw:
+                value = _attr_or_call(profile, key)
+                if value is not _MISSING:
+                    raw[key] = value
+        if not raw:
+            value = _attr_or_call(profile, "to_dict")
+            if isinstance(value, Mapping):
+                raw = dict(value)
+    merged: dict[str, Any] = {}
+    for key in _PROFILE_NESTED_KEYS:
+        sub = raw.get(key)
+        if isinstance(sub, Mapping):
+            for k, v in sub.items():
+                merged.setdefault(k, v)
+    for key, value in raw.items():
+        if key not in _PROFILE_NESTED_KEYS:
+            merged[key] = value
+    return merged
+
+
+def _materialize_action_table(value: Any) -> Any:
+    if value is None or isinstance(value, torch.Tensor):
+        return value
+    if isinstance(value, Mapping):
+        for key in ("rows", "table", "data", "values", "action_table"):
+            if key in value:
+                value = value[key]
+                break
+        if isinstance(value, torch.Tensor):
+            return value
+    return torch.as_tensor(value, dtype=torch.float32)
+
+
+def _normalize_env_profile_raw(raw: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(raw)
+    for alias, target in _ENV_ALIASES.items():
+        if alias in out and out.get(target) is None:
+            out[target] = out[alias]
+    specs = out.get("specs")
+    if isinstance(specs, Mapping):
+        for prefix in ("obs", "reward", "reset", "action"):
+            if prefix in specs:
+                out.setdefault(f"{prefix}_spec", specs[prefix])
+    for prefix in ("obs", "reward", "reset", "action"):
+        value = out.get(prefix)
+        if isinstance(value, str):
+            out.setdefault(f"{prefix}_profile", value)
+        elif isinstance(value, Mapping):
+            prof = value.get("profile", value.get("name"))
+            if isinstance(prof, str):
+                out.setdefault(f"{prefix}_profile", prof)
+            spec = value.get("spec")
+            if spec is not None:
+                out.setdefault(f"{prefix}_spec", spec)
+            if prefix == "action":
+                table = value.get("action_table", value.get("table"))
+                if table is not None:
+                    out.setdefault("action_table", table)
+                if spec is None and prof is None and "table" not in value \
+                        and "action_table" not in value and "kind" in value:
+                    out.setdefault("action_spec", value)
+            elif spec is None and prof is None and any(
+                k in value for k in ("outputs", "terms", "scenarios")
+            ):
+                out.setdefault(f"{prefix}_spec", value)
+        elif value is not None and prefix != "action" and (
+            hasattr(value, "to_dict") or hasattr(value, "__dataclass_fields__")
+        ):
+            out.setdefault(f"{prefix}_spec", value)
+    return out
+
+
+def _env_config_from_profile(profile: Any) -> dict[str, Any]:
+    raw = _normalize_env_profile_raw(_profile_raw_mapping(profile))
+    cfg: dict[str, Any] = {}
+    for name in ("soccar_dir", "count"):
+        if raw.get(name) is not None:
+            cfg[name] = raw[name]
+    for name in _TRAINER_ARG_NAMES:
+        if name not in raw:
+            continue
+        value = raw[name]
+        if value is None and name not in _NULLABLE_TRAINER_ARGS:
+            continue
+        cfg[name] = value
+    if "action_table" in cfg:
+        cfg["action_table"] = _materialize_action_table(cfg["action_table"])
+    return cfg
+
+
+def resolve_profile_object(profile: Any, spec: Any) -> Any:
+    """Resolve a callable or ``module:attr`` / ``module.attr`` spec.
+
+    String specs are first offered to ``profile.resolve_object`` when
+    available, then imported lazily. Callables (including classes) are
+    returned unchanged; mappings may carry ``type``/``target``/``factory``
+    and optional ``kwargs``.
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        resolver = getattr(profile, "resolve_object", None)
+        if callable(resolver):
+            resolved = resolver(spec)
+            if resolved is not None:
+                return resolved
+        module_name, _, attr_path = spec.partition(":")
+        if not attr_path:
+            module_name, _, attr_path = spec.rpartition(".")
+        if not module_name or not attr_path:
+            raise ValueError(f"cannot resolve object spec {spec!r}")
+        target: Any = importlib.import_module(module_name)
+        for part in attr_path.split("."):
+            target = getattr(target, part)
+        return target
+    return spec
+
+
+_RUNTIME_REBUILD_KEYS = (
+    "rebuild_required",
+    "requires_rebuild",
+    "needs_rebuild",
+    "structural_change",
+    "requires_env_rebuild",
+)
+_RUNTIME_REBUILD_DETAIL_KEYS = (
+    "structural_changes",
+    "rebuild_reasons",
+    "structural_fields",
+    "rebuild_reason",
+    "changed_fields",
+)
+
+
+def _truthy_flag(value: Any) -> bool:
+    if callable(value):
+        try:
+            value = value()
+        except TypeError:
+            return False
+    return bool(value)
+
+
+def _rebuild_indication(source: Any) -> str | None:
+    if source is None:
+        return None
+    if isinstance(source, Mapping):
+        for key in _RUNTIME_REBUILD_KEYS:
+            if key in source and _truthy_flag(source[key]):
+                return f"{key}={source[key]!r}"
+        for key in _RUNTIME_REBUILD_DETAIL_KEYS:
+            value = source.get(key)
+            if _truthy_flag(value):
+                return f"{key}={value!r}"
+        return None
+    for key in _RUNTIME_REBUILD_KEYS:
+        value = _attr_or_call(source, key)
+        if value is not _MISSING and _truthy_flag(value):
+            return f"{key}={value!r}"
+    for key in _RUNTIME_REBUILD_DETAIL_KEYS:
+        value = _attr_or_call(source, key)
+        if value is not _MISSING and _truthy_flag(value):
+            return f"{key}={value!r}"
+    return None
+
+
+def _runtime_live_mapping(profile: Any) -> tuple[dict[str, Any], str | None]:
+    """Extract live-update kwargs and any structural rebuild indication."""
+    if profile is None:
+        return {}, None
+    rebuild = _rebuild_indication(profile)
+    raw: dict[str, Any] = {}
+    if isinstance(profile, Mapping):
+        raw = dict(profile)
+    else:
+        split = getattr(profile, "split_live_update", None)
+        if callable(split):
+            try:
+                result = split()
+            except TypeError:
+                result = _MISSING
+            if isinstance(result, Mapping):
+                raw = dict(result)
+            elif isinstance(result, (tuple, list)):
+                for index, item in enumerate(result):
+                    if index == 0 and isinstance(item, Mapping):
+                        raw = dict(item)
+                    elif index > 0 and item is not None and item is not False:
+                        if isinstance(item, bool):
+                            rebuild = rebuild or f"split_live_update[{index}]={item!r}"
+                        elif isinstance(item, Mapping):
+                            rebuild = rebuild or _rebuild_indication(item)
+                            if _truthy_flag(item):
+                                rebuild = rebuild or f"split_live_update[{index}]={item!r}"
+                        elif isinstance(item, (list, tuple)) and item:
+                            rebuild = rebuild or f"split_live_update[{index}]={item!r}"
+                        elif isinstance(item, str) and item:
+                            rebuild = rebuild or f"split_live_update[{index}]={item!r}"
+        if not raw:
+            for name in _RUNTIME_KWARG_METHODS:
+                value = _attr_or_call(profile, name)
+                if isinstance(value, Mapping):
+                    raw = dict(value)
+                    break
+        if not raw:
+            module = _load_rl_profile_module()
+            if module is not None:
+                for name in ("runtime_kwargs", "profile_runtime_kwargs",
+                             "runtime_updates", "live_kwargs"):
+                    fn = getattr(module, name, None)
+                    if callable(fn):
+                        try:
+                            value = fn(profile)
+                        except TypeError:
+                            continue
+                        if isinstance(value, Mapping):
+                            raw = dict(value)
+                            break
+    merged: dict[str, Any] = {}
+    for key in ("runtime", "live", "overrides", "runtime_overrides", "updates"):
+        sub = raw.get(key)
+        if isinstance(sub, Mapping):
+            merged.update(sub)
+    for key, value in raw.items():
+        if key not in ("runtime", "live", "overrides", "runtime_overrides", "updates"):
+            merged[key] = value
+    if not isinstance(profile, Mapping):
+        for key in _RUNTIME_MAPPING_KEYS:
+            if key not in merged:
+                value = _attr_or_call(profile, key)
+                if value is not _MISSING and value is not None:
+                    merged[key] = value
+    rebuild = rebuild or _rebuild_indication(merged)
+
+    def _first(*keys: str) -> Any:
+        for key in keys:
+            value = merged.get(key)
+            if value is not None:
+                return value
+        return None
+
+    reward = _first("reward_weights", "reward_term_weights", "term_weights")
+    reset = _first("reset_weights", "reset_sampling_weights")
+    kickoff = _first("kickoff_weight", "reset_kickoff_weight")
+    reward_group = merged.get("reward")
+    if isinstance(reward_group, Mapping):
+        if reward is None:
+            reward = reward_group.get("weights", reward_group.get("reward_weights"))
+    reset_group = merged.get("reset")
+    if isinstance(reset_group, Mapping):
+        if reset is None:
+            reset = reset_group.get("weights", reset_group.get("reset_weights"))
+        if kickoff is None:
+            kickoff = reset_group.get("kickoff_weight")
+    if isinstance(reward, Mapping):
+        reward = reward.get("weights", reward.get("reward_weights"))
+    if isinstance(reset, Mapping):
+        if kickoff is None:
+            kickoff = reset.get("kickoff_weight", reset.get("reset_kickoff_weight"))
+        reset = reset.get("weights", reset.get("reset_weights"))
+    return {"reward_weights": reward, "reset_weights": reset, "kickoff_weight": kickoff}, rebuild
 
 
 def _load_extension():
@@ -550,34 +972,91 @@ class RLTrainEnv:
 
     def __init__(
         self,
-        soccar_dir: str,
-        count: int,
-        device_index: int = 0,
-        seed: int = 0,
-        obs_profile: str = "raw_flat",
-        reward_profile: str = "nexto",
-        reset_profile: str = "default",
-        action_profile: str = "continuous",
-        action_table: torch.Tensor | None = None,
-        ticks: int = 8,
-        max_episode_steps: int = 900,
-        max_steps_since_touch: int = 225,
-        collect_final_obs: bool = False,
-        obs_spec: Any = None,
-        reward_spec: Any = None,
-        reset_spec: Any = None,
-        action_spec: Any = None,
+        soccar_dir: Any = _UNSET,
+        count: Any = _UNSET,
+        device_index: Any = _UNSET,
+        seed: Any = _UNSET,
+        obs_profile: Any = _UNSET,
+        reward_profile: Any = _UNSET,
+        reset_profile: Any = _UNSET,
+        action_profile: Any = _UNSET,
+        action_table: Any = _UNSET,
+        ticks: Any = _UNSET,
+        max_episode_steps: Any = _UNSET,
+        max_steps_since_touch: Any = _UNSET,
+        collect_final_obs: Any = _UNSET,
+        obs_spec: Any = _UNSET,
+        reward_spec: Any = _UNSET,
+        reset_spec: Any = _UNSET,
+        action_spec: Any = _UNSET,
+        profile: Any = None,
     ) -> None:
+        cfg: dict[str, Any] = dict(_TRAINER_DEFAULTS)
+        if profile is not None:
+            cfg.update(_env_config_from_profile(profile))
+        explicit = {
+            "soccar_dir": soccar_dir,
+            "count": count,
+            "device_index": device_index,
+            "seed": seed,
+            "obs_profile": obs_profile,
+            "reward_profile": reward_profile,
+            "reset_profile": reset_profile,
+            "action_profile": action_profile,
+            "action_table": action_table,
+            "ticks": ticks,
+            "max_episode_steps": max_episode_steps,
+            "max_steps_since_touch": max_steps_since_touch,
+            "collect_final_obs": collect_final_obs,
+            "obs_spec": obs_spec,
+            "reward_spec": reward_spec,
+            "reset_spec": reset_spec,
+            "action_spec": action_spec,
+        }
+        for name, value in explicit.items():
+            if value is not _UNSET:
+                cfg[name] = value
+        if cfg.get("soccar_dir") is None:
+            raise TypeError(
+                "RLTrainEnv() missing required argument: 'soccar_dir' "
+                "(pass it directly or supply it via profile)"
+            )
+        if cfg.get("count") is None:
+            raise TypeError(
+                "RLTrainEnv() missing required argument: 'count' "
+                "(pass it directly or supply it via profile)"
+            )
+        soccar_dir = cfg["soccar_dir"]
+        count = cfg["count"]
+        device_index = cfg["device_index"]
+        seed = cfg["seed"]
+        obs_profile = cfg["obs_profile"]
+        reward_profile = cfg["reward_profile"]
+        reset_profile = cfg["reset_profile"]
+        action_profile = cfg["action_profile"]
+        action_table = cfg["action_table"]
+        ticks = cfg["ticks"]
+        max_episode_steps = cfg["max_episode_steps"]
+        max_steps_since_touch = cfg["max_steps_since_touch"]
+        collect_final_obs = cfg["collect_final_obs"]
+        obs_spec = cfg["obs_spec"]
+        reward_spec = cfg["reward_spec"]
+        reset_spec = cfg["reset_spec"]
+        action_spec = cfg["action_spec"]
         ext = _load_extension()
         self._ext = ext
         self._soccar_dir = soccar_dir
         self._device_index = device_index
+        self._seed = seed
+        self._action_table = action_table
+        self._ticks = ticks
+        self._max_episode_steps = max_episode_steps
+        self._max_steps_since_touch = max_steps_since_touch
+        self._collect_final_obs = collect_final_obs
         self._obs_profile = obs_profile
         self._reward_profile = reward_profile
         self._reset_profile = reset_profile
         self._action_profile = action_profile
-        self._max_episode_steps = max_episode_steps
-        self._max_steps_since_touch = max_steps_since_touch
         self._obs_spec = obs_spec
         self._reward_spec = reward_spec
         self._reset_spec = reset_spec
@@ -601,6 +1080,18 @@ class RLTrainEnv:
             reset_spec=reset_spec,
             action_spec=action_spec,
         )
+
+    @classmethod
+    def from_profile(cls, profile: Any, **overrides: Any) -> "RLTrainEnv":
+        """Build an env from a TrainingProfile/dict/duck-typed profile.
+
+        The profile supplies ``soccar_dir``/``count`` and constructor kwargs
+        (specs and profiles are forwarded unchanged; an ``action_table`` given
+        as a tensor is forwarded as-is, nested lists are materialized as a
+        float32 tensor). Extra keyword ``overrides`` follow the constructor
+        names and take precedence over the profile.
+        """
+        return cls(profile=profile, **overrides)
 
     # -- lifecycle / stepping ------------------------------------------------
 
@@ -748,6 +1239,78 @@ class RLTrainEnv:
         Do not call inside an active CUDA stream capture.
         """
         return self._stepper.set_reward_weights(weights)
+
+    def apply_profile_runtime(
+        self,
+        updates_or_profile: Any = None,
+        reward_weights: Any = None,
+        reset_weights: Any = None,
+        kickoff_weight: float | None = None,
+    ) -> dict[str, Any]:
+        """Apply live reward/reset sampling overrides from a profile or mapping.
+
+        Live values are extracted from ``updates_or_profile`` (a mapping, a
+        TrainingProfile/duck object with ``runtime_kwargs()`` /
+        ``split_live_update()`` or runtime attributes). Explicit keyword
+        arguments override extracted values. Only live weights are applied,
+        through ``stepper.set_reward_weights`` and
+        ``stepper.set_reset_weights``; if the profile indicates a structural
+        change (``rebuild_required`` and friends), a ``ValueError`` is raised
+        before any stepper call because the caller must rebuild the env (e.g.
+        ``RLTrainEnv.from_profile(profile)``).
+
+        Returns an info dict with ``updated`` (list of applied field names),
+        ``rebuild_required`` (always False on success), ``rebuilt`` (False),
+        ``reward_weights`` / ``reset_weights`` (binding result dict or None when
+        that family was not updated), ``kickoff_weight`` and ``weights`` (the
+        reset values sent, or None).
+        """
+        live, rebuild = _runtime_live_mapping(updates_or_profile)
+        if rebuild:
+            raise ValueError(
+                "profile indicates structural changes that require rebuilding "
+                f"RLTrainEnv ({rebuild}); live reward/reset weight updates cannot "
+                "apply them. Rebuild the env from the profile (for example "
+                "RLTrainEnv.from_profile(profile)) and then call "
+                "apply_profile_runtime(profile)."
+            )
+        if reward_weights is not None:
+            reward = reward_weights
+        else:
+            reward = live.get("reward_weights")
+        if reset_weights is not None:
+            reset = reset_weights
+        else:
+            reset = live.get("reset_weights")
+        kickoff = kickoff_weight if kickoff_weight is not None else live.get("kickoff_weight")
+        if isinstance(reward, Mapping):
+            if "weights" not in reward and "reward_weights" not in reward:
+                raise ValueError("reward_weights mapping must contain 'weights'")
+            reward = reward.get("weights", reward.get("reward_weights"))
+        if isinstance(reset, Mapping):
+            if kickoff is None:
+                kickoff = reset.get("kickoff_weight", reset.get("reset_kickoff_weight"))
+            if "weights" not in reset and "reset_weights" not in reset:
+                raise ValueError("reset_weights mapping must contain 'weights'")
+            reset = reset.get("weights", reset.get("reset_weights"))
+        info: dict[str, Any] = {
+            "updated": [],
+            "rebuild_required": False,
+            "rebuilt": False,
+            "reward_weights": None,
+            "reset_weights": None,
+            "kickoff_weight": kickoff,
+            "weights": reset,
+        }
+        if reward is not None:
+            info["reward_weights"] = self.set_reward_weights(reward)
+            info["updated"].append("reward_weights")
+        if reset is not None or kickoff is not None:
+            info["reset_weights"] = self.set_reset_weights(
+                kickoff_weight=kickoff, weights=reset
+            )
+            info["updated"].append("reset_weights")
+        return info
 
     def flatten_obs(
         self,
