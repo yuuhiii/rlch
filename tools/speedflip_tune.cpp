@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 
@@ -48,6 +49,19 @@ float wrap_pi(float a) {
   return a;
 }
 
+// A game hitch: from tick `at`, `len` ticks pass with the last controls repeated.
+// mode 0 = no hitch, 1 = old behaviour (script clock jumps ahead with the game),
+// 2 = resync to the car's real state (what the RLBot bot does).
+struct Hitch {
+  int at = -1, len = 0, mode = 0;
+};
+
+// Mirror of SpeedflipKickoff.resync in the bot's kickoff.py: true = carry on with the
+// script (the flip was sent before the hitch), false = fall back to a plain kickoff.
+bool resync_continues(const Script& sc, int u_before) {
+  return u_before >= sc.jump_tick + sc.jump_hold + sc.gap + sc.flip_hold;
+}
+
 struct Result {
   int hit_tick = kMaxTicks;
   bool upright = true;
@@ -57,7 +71,10 @@ struct Result {
 // side = +1 flips to the car's left (toward +x ... handled by mirroring callers).
 // delay: the controls decided at tick t reach the car at t + delay (RLBot input lag).
 Result run(RocketSim::Arena* arena, RocketSim::Car* car, const Spawn& s,
-           const Script& sc, bool baseline, std::FILE* trace = nullptr, int delay = 0) {
+           const Script& sc, bool baseline, std::FILE* trace = nullptr, int delay = 0,
+           Hitch hitch = {}, int fallback_dodge = 0) {
+  int offset = 0;  // script tick u = game tick t - offset
+  bool fallback = false;
   RocketSim::CarControls queue[8];
   for (auto& q : queue) {
     q = RocketSim::CarControls();
@@ -86,6 +103,15 @@ Result run(RocketSim::Arena* arena, RocketSim::Car* car, const Spawn& s,
       r.hit_tick = t;
       break;
     }
+    if (hitch.mode != 0 && t >= hitch.at && t < hitch.at + hitch.len) {
+      arena->Step(1);  // no packets: the game keeps applying the last controls
+      continue;
+    }
+    if (hitch.mode == 2 && t == hitch.at + hitch.len && !resync_continues(sc, hitch.at - offset)) {
+      fallback = true;
+      dodge_tick = -1;
+    }
+    const int u = t - offset;
     RocketSim::CarControls c;
     c.throttle = 1.f;
     c.boost = true;
@@ -95,20 +121,24 @@ Result run(RocketSim::Arena* arena, RocketSim::Car* car, const Spawn& s,
     const float err = wrap_pi(want - std::atan2(fwd.y, fwd.x));
     const float dist = std::sqrt(to_ball.x * to_ball.x + to_ball.y * to_ball.y);
     const float chase_steer = std::fmax(-1.f, std::fmin(1.f, err * 3.f));
-    if (baseline) {
+    if (fallback) {  // plain kickoff: drive at the ball, front flip when close
       c.steer = chase_steer;
-      if (dodge_tick < 0 && dist < sc.dodge_dist && st.isOnGround) dodge_tick = t;
-    } else if (t < sc.jump_tick) {
-      c.steer = t < sc.steer_ticks ? -side * sc.steer : chase_steer;
-    } else if (t < sc.jump_tick + sc.jump_hold) {
+      c.boost = st.isOnGround;
+      if (dodge_tick < 0 && st.isOnGround && dist < fallback_dodge) dodge_tick = u;
+    } else if (baseline) {
+      c.steer = chase_steer;
+      if (dodge_tick < 0 && dist < sc.dodge_dist && st.isOnGround) dodge_tick = u;
+    } else if (u < sc.jump_tick) {
+      c.steer = u < sc.steer_ticks ? -side * sc.steer : chase_steer;
+    } else if (u < sc.jump_tick + sc.jump_hold) {
       c.jump = true;
-    } else if (t < flip_tick) {
+    } else if (u < flip_tick) {
       c.jump = false;
-    } else if (t < flip_tick + sc.flip_hold) {
+    } else if (u < flip_tick + sc.flip_hold) {
       c.jump = true;
       c.pitch = -1.f;
       c.yaw = side * sc.flip_yaw;
-    } else if (t < flip_tick + sc.cancel_ticks && !st.isOnGround) {
+    } else if (u < flip_tick + sc.cancel_ticks && !st.isOnGround) {
       c.pitch = 1.f;
       c.roll = side * sc.roll;
     } else {
@@ -116,10 +146,10 @@ Result run(RocketSim::Arena* arena, RocketSim::Car* car, const Spawn& s,
       c.steer = chase_steer;
       if (landed_after_flip && st.rotMat.up.z < 0.9f) r.upright = false;
       if (landed_after_flip && dodge_tick < 0 && sc.dodge_dist > 0 && dist < sc.dodge_dist && st.isOnGround)
-        dodge_tick = t;
+        dodge_tick = u;
     }
     if (dodge_tick >= 0) {
-      const int k = t - dodge_tick;
+      const int k = u - dodge_tick;
       if (k < 6) {
         c.jump = true;
       } else if (k < 10) {
@@ -180,6 +210,57 @@ int main(int argc, char** argv) {
     return 2;
   }
   RocketSim::Init(argv[1], true);
+  if (argc >= 3 && std::strcmp(argv[2], "hitch") == 0) {
+    // hitch: the shipped scripts (kickoff.py SCRIPTS) under a frozen-input hitch of 20/40/55
+    // ticks starting every 3 ticks of the kickoff; old catch-up vs resync to the car state.
+    const Script ships[] = {{1, 0.28f, 60, 12, 6, 3, 0.33f, 99, 0.61f, 287},
+                            {3, 0.93f, 53, 10, 4, 3, 0.34f, 96, 0.64f, 0},
+                            {21, 0.49f, 41, 11, 6, 3, 0.33f, 96, 0.40f, 254}};
+    RocketSim::Arena* arena = RocketSim::Arena::Create(RocketSim::GameMode::SOCCAR);
+    RocketSim::Car* car = arena->AddCar(RocketSim::Team::BLUE, RocketSim::CAR_CONFIG_OCTANE);
+    std::FILE* trace = argc >= 4 ? std::fopen(argv[3], "w") : nullptr;
+    const Hitch traced[] = {{150, 40, 2}, {20, 55, 2}, {40, 40, 2}};  // diagonal, offcenter, center
+    for (int i = 0; i < 3; ++i) {
+      const Result nominal = run(arena, car, kSpawns[i], ships[i], false);
+      int best_d = 0;
+      Result best_b;
+      for (int d = 250; d <= 1100; d += 10) {
+        Script b{};
+        b.dodge_dist = d;
+        Result r = run(arena, car, kSpawns[i], b, true);
+        if (r.upright && r.ball_vy > 0.f && r.hit_tick < best_b.hit_tick) best_b = r, best_d = d;
+      }
+      std::printf("%s plain kickoff: dodge at %d uu, hit %d\n", kSpawns[i].name, best_d, best_b.hit_tick);
+      if (trace) run(arena, car, kSpawns[i], ships[i], false, trace, 0, traced[i], best_d);
+      for (int len : {20, 40, 55}) {
+        int n = 0, lost[3] = {0, 0, 0}, late[3] = {0, 0, 0}, worst[3] = {0, 0, 0};
+        long sum[3] = {0, 0, 0};
+        for (int at = 1; at < nominal.hit_tick; at += 3, ++n) {
+          for (int mode = 1; mode <= 2; ++mode) {
+            Result r = run(arena, car, kSpawns[i], ships[i], false, nullptr, 0, Hitch{at, len, mode}, best_d);
+            const bool bad = r.hit_tick >= kMaxTicks || !r.upright || r.ball_vy <= 0.f;
+            lost[mode] += bad;
+            if (bad && std::getenv("HITCH_VERBOSE"))
+              std::printf("  lost %s len=%d mode=%d at=%d hit=%d upright=%d vy=%.0f\n", kSpawns[i].name, len, mode,
+                          at, r.hit_tick, r.upright ? 1 : 0, r.ball_vy);
+            late[mode] += !bad && r.hit_tick > nominal.hit_tick + 15;
+            if (!bad) {
+              sum[mode] += r.hit_tick;
+              worst[mode] = std::max(worst[mode], r.hit_tick);
+            }
+          }
+        }
+        for (int mode = 1; mode <= 2; ++mode) {
+          const int ok = n - lost[mode];
+          std::printf("%-9s nominal=%d hitch=%2d %-7s: lost %2d/%d, >15 ticks late %2d, mean hit %.0f, worst %d\n",
+                      kSpawns[i].name, nominal.hit_tick, len, mode == 1 ? "old" : "resync", lost[mode], n,
+                      late[mode], ok ? double(sum[mode]) / ok : 0.0, worst[mode]);
+        }
+      }
+    }
+    if (trace) std::fclose(trace);
+    return 0;
+  }
   const int samples = argc >= 3 ? std::atoi(argv[2]) : 20000;
   std::mt19937 rng(argc >= 4 ? std::atoi(argv[3]) : 1);
   std::FILE* trace = argc >= 5 ? std::fopen(argv[4], "w") : nullptr;
