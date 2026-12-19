@@ -309,14 +309,10 @@ RSC_HD inline void store_hot_car(const SoaBuffer &s, int32_t idx, int32_t k,
 }
 
 RSC_HD inline void hot_car_tick(car::State &c, const car::Controls &ctrl,
-                                const Shared &sh, bool world_free = true) {
+                                const Shared &sh) {
   car::Forces f;
   car::pre_tick(c, ctrl, sh.cfg, sh.arena, kDt, f, nullptr, nullptr, -1, 0);
-  if (world_free) {
-    car::integrate_free(c, sh.cfg, f, kDt);
-  } else {
-    step_car_world_slow(c, f, sh, kDt);
-  }
+  car::integrate_free(c, sh.cfg, f, kDt);
 }
 
 RSC_HD inline void hot_ball_tick(ball::BallState &b, int32_t &goal,
