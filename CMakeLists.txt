@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_library(rsc_core src/cmf.cpp src/bvh.cpp src/rl_spec.cpp src/rl_obs_lower.cpp
-            src/rl_reward_lower.cpp)
+            src/rl_reward_lower.cpp src/rl_host_env.cpp src/rl_qm_profile.cpp)
 target_include_directories(rsc_core PUBLIC include)
 
 enable_testing()
@@ -103,3 +103,19 @@ add_test(NAME rl_obs_lower COMMAND test_rl_obs_lower)
 add_executable(test_rl_reward_lower tests/test_rl_reward_lower.cpp)
 target_link_libraries(test_rl_reward_lower PRIVATE rsc_core)
 add_test(NAME rl_reward_lower COMMAND test_rl_reward_lower)
+
+add_executable(test_rl_device tests/test_rl_device.cpp)
+target_link_libraries(test_rl_device PRIVATE rsc_core)
+add_test(NAME rl_device COMMAND test_rl_device)
+
+add_executable(test_rl_host_env tests/test_rl_host_env.cpp)
+target_link_libraries(test_rl_host_env PRIVATE rsc_core)
+add_test(NAME rl_host_env COMMAND test_rl_host_env)
+
+add_executable(test_rl_obs_soa tests/test_rl_obs_soa.cpp)
+target_link_libraries(test_rl_obs_soa PRIVATE rsc_core)
+add_test(NAME rl_obs_soa COMMAND test_rl_obs_soa)
+
+add_executable(test_rl_qm_profile tests/test_rl_qm_profile.cpp)
+target_link_libraries(test_rl_qm_profile PRIVATE rsc_core)
+add_test(NAME rl_qm_profile COMMAND test_rl_qm_profile)

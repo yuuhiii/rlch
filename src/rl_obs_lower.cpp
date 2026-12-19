@@ -155,12 +155,26 @@ std::expected<SectionTransform, SpecError> make_transform(
   SectionTransform transform;
   transform.frame =
       static_cast<rsc::obs::ObsFrame>(static_cast<uint8_t>(frame));
-  if (frame == ObsFrame::kAnchorRelative && anchor != AnchorKind::kBall) {
-    return lower_error(SpecErrorCode::kTransformIncompatible,
-                       child(path, "anchor"),
-                       "anchor kind is not representable by obs descriptors");
+  switch (anchor) {
+    case AnchorKind::kBall:
+      transform.anchor.kind = rsc::obs::ObsAnchorKind::kBall;
+      break;
+    case AnchorKind::kBlueGoal:
+      transform.anchor.kind = rsc::obs::ObsAnchorKind::kBlueGoal;
+      break;
+    case AnchorKind::kOrangeGoal:
+      transform.anchor.kind = rsc::obs::ObsAnchorKind::kOrangeGoal;
+      break;
+    case AnchorKind::kSelfCar:
+      transform.anchor.kind = rsc::obs::ObsAnchorKind::kSelfCar;
+      break;
+    case AnchorKind::kOpponentCar:
+      transform.anchor.kind = rsc::obs::ObsAnchorKind::kOpponentCar;
+      break;
+    default:
+      return lower_error(SpecErrorCode::kInvalidAnchor,
+                         child(path, "anchor"), "unknown anchor kind");
   }
-  transform.anchor.kind = rsc::obs::ObsAnchorKind::kBall;
   transform.anchor.pos = {};
   return transform;
 }
@@ -168,10 +182,12 @@ std::expected<SectionTransform, SpecError> make_transform(
 std::expected<rsc::obs::ObsField, SpecError> lower_field(
     const ObsField& in, const SectionTransform& transform,
     const std::string& path) {
-  if (in.flags != 0u) {
-    return lower_error(
-        SpecErrorCode::kTransformIncompatible, child(path, "flags"),
-        "field mirror or mask flags are not representable by obs descriptors");
+  const uint32_t known_flags =
+      static_cast<uint32_t>(kObsFieldMirror) |
+      static_cast<uint32_t>(kObsFieldMask);
+  if ((in.flags & ~known_flags) != 0u) {
+    return lower_error(SpecErrorCode::kInvalidFieldFlag,
+                       child(path, "flags"), "unknown field flag bits");
   }
   rsc::obs::ObsField out{};
   out.frame = transform.frame;
@@ -179,6 +195,12 @@ std::expected<rsc::obs::ObsField, SpecError> lower_field(
   out.scale = in.scale;
   out.bias = in.bias;
   out.flags = 0u;
+  if ((in.flags & static_cast<uint32_t>(kObsFieldMirror)) != 0u) {
+    out.flags |= rsc::obs::kFieldMirror;
+  }
+  if ((in.flags & static_cast<uint32_t>(kObsFieldMask)) != 0u) {
+    out.flags |= rsc::obs::kFieldMask;
+  }
   bool ok = false;
   switch (in.source) {
     case ObsSource::kSelfCar:
@@ -216,6 +238,10 @@ std::expected<rsc::obs::ObsField, SpecError> lower_field(
         out.source = rsc::obs::ObsSource::kSelfCar;
         out.property = rsc::obs::ObsProperty::kTeamIndex;
         ok = true;
+      } else if (in.property == ObsProperty::kStepsSinceTouch) {
+        out.source = rsc::obs::ObsSource::kConstant;
+        out.property = rsc::obs::ObsProperty::kStepsSinceTouch;
+        ok = true;
       }
       break;
     case ObsSource::kPreviousAction:
@@ -236,13 +262,10 @@ std::expected<rsc::obs::ObsField, SpecError> lower_field(
       break;
   }
   if (!ok) {
-    const char* detail =
-        in.source == ObsSource::kEventContext &&
-                in.property == ObsProperty::kStepsSinceTouch
-            ? "steps_since_touch has no obs descriptor property"
-            : "observation field is not representable by obs descriptors";
     return lower_error(SpecErrorCode::kInvalidObsProperty,
-                       child(path, "property"), detail);
+                       child(path, "property"),
+                       "observation field is not representable by "
+                       "obs descriptors");
   }
   return out;
 }
@@ -312,18 +335,13 @@ std::expected<void, SpecError> lower_pad(const PadTokenSection& section,
 }
 
 std::expected<void, SpecError> lower_history(
-    const ActionHistorySection& section, size_t index, LoweredObs& lowered) {
-  const std::string path = section_path(index);
-  if (!section.reset_on_done) {
-    return lower_error(
-        SpecErrorCode::kTransformIncompatible, child(path, "reset_on_done"),
-        "reset_on_done=false is not representable by obs descriptors");
-  }
+    const ActionHistorySection& section, size_t, LoweredObs& lowered) {
   rsc::obs::ActionHistorySection dst{};
   dst.output_id = section.output_id;
   dst.start = section.start_offset;
   dst.scope = to_scope(section.scope);
   dst.lag_count = section.lags;
+  dst.reset_on_done = section.reset_on_done;
   for (int32_t i = 0; i < dst.lag_count; ++i) {
     dst.lag_order[i] = static_cast<uint8_t>(i);
   }
@@ -1041,6 +1059,11 @@ void fill_obs_snapshot(const env::Arena1v1& a, const env::RlStateSoa* state,
   fill_prev_actions(out, state, arena);
   out.episode_steps = episode_steps;
   out.total_steps = total_steps;
+  if (state != nullptr && state->words != nullptr && arena >= 0 &&
+      arena < state->capacity) {
+    out.steps_since_touch =
+        env::rl_state_view(*state, arena).steps_since_touch();
+  }
 }
 
 void fill_obs_snapshot_soa(const env::Arena1v1Soa& soa,
@@ -1062,6 +1085,11 @@ void fill_obs_snapshot_soa(const env::Arena1v1Soa& soa,
   fill_prev_actions(out, state, arena);
   out.episode_steps = episode_steps;
   out.total_steps = total_steps;
+  if (state != nullptr && state->words != nullptr && arena >= 0 &&
+      arena < state->capacity) {
+    out.steps_since_touch =
+        env::rl_state_view(*state, arena).steps_since_touch();
+  }
 }
 
 ObsSpec make_raw_flat_obs_spec() {

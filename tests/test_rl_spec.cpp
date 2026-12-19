@@ -1547,6 +1547,61 @@ void test_reward_valid_vocabulary() {
   expect_ok(validate_reward_spec(zero_weight), "zero reward weight valid");
 }
 
+void test_reward_public_extension_flags() {
+  CHECK(kRewardModActionAbsolute == (1u << 16));
+  CHECK(kRewardModTeamOrient == (1u << 17));
+  CHECK(kRewardModInvertCondition == (1u << 18));
+  CHECK(kRewardModTouchSnapshot == (1u << 19));
+  CHECK(kAllRewardModifiers == 0xF00FFu);
+  const uint32_t public_flags[] = {
+      kRewardModActionAbsolute, kRewardModTeamOrient,
+      kRewardModInvertCondition, kRewardModTouchSnapshot};
+  uint32_t combined = 0u;
+  for (uint32_t flag : public_flags) {
+    combined |= flag;
+    for (int32_t kind = 0;
+         kind <= static_cast<int32_t>(RewardKind::kActionCost); ++kind) {
+      RewardSpec spec = make_reward_with_one();
+      spec.terms[0].kind = static_cast<RewardKind>(kind);
+      spec.terms[0].modifier_mask = flag;
+      expect_ok(validate_reward_spec(spec), "public modifier flag valid");
+    }
+    RewardSpec with_legacy = make_reward_with_one();
+    with_legacy.terms[0].modifier_mask = flag | kRewardModEventEdge |
+                                         kRewardModBoostBurn;
+    expect_ok(validate_reward_spec(with_legacy),
+              "public modifier combines with legacy flags");
+  }
+  CHECK(combined == (kAllRewardModifiers & ~0xFFu));
+  RewardSpec all_new = make_reward_with_one();
+  all_new.terms[0].modifier_mask = combined;
+  expect_ok(validate_reward_spec(all_new), "all public modifier flags valid");
+  RewardSpec all_known = make_reward_with_one();
+  all_known.terms[0].modifier_mask = kAllRewardModifiers;
+  expect_ok(validate_reward_spec(all_known), "full known modifier mask valid");
+  RewardSpec base = make_reward_with_one();
+  for (int32_t bit = 8; bit < 32; ++bit) {
+    if (bit >= 16 && bit <= 19) continue;
+    mutate_reward(
+        base, [bit](RewardSpec& s) { s.terms[0].modifier_mask = 1u << bit; },
+        SpecErrorCode::kInvalidRewardMask, "unknown modifier bit rejected");
+  }
+  mutate_reward(
+      base,
+      [](RewardSpec& s) {
+        s.terms[0].modifier_mask = kRewardModTouchSnapshot | (1u << 20);
+      },
+      SpecErrorCode::kInvalidRewardMask,
+      "unknown high bit with public flag rejected");
+  mutate_reward(
+      base,
+      [](RewardSpec& s) {
+        s.terms[0].modifier_mask = kAllRewardModifiers | (1u << 8);
+      },
+      SpecErrorCode::kInvalidRewardMask,
+      "unknown gap bit with full known mask rejected");
+}
+
 void test_reward_error_bounds_and_enums() {
   RewardSpec base = make_reward_with_one();
   expect_ok(validate_reward_spec(base), "baseline reward valid");
@@ -1953,6 +2008,7 @@ int main() {
       {"action_history_errors", test_action_history_errors},
       {"action_history_valid_variants", test_action_history_valid_variants},
       {"reward_valid_vocabulary", test_reward_valid_vocabulary},
+      {"reward_public_extension_flags", test_reward_public_extension_flags},
       {"reward_error_bounds_and_enums", test_reward_error_bounds_and_enums},
       {"reward_finite_errors", test_reward_finite_errors},
       {"reset_validation_errors", test_reset_validation_errors},

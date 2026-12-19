@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -218,25 +219,99 @@ std::expected<void, SpecError> lower_touch_event(const RewardTerm& host,
                                                  const std::string& path,
                                                  reward::RewardTerm& out) {
   const uint32_t mask = host.modifier_mask;
+  const uint32_t snapshot_bit =
+      static_cast<uint32_t>(kRewardLowerModTouchSnapshot);
+  const bool snapshot = (mask & snapshot_bit) != 0u;
+  const uint32_t base_mask = mask & ~snapshot_bit;
   const uint32_t aerial_only = static_cast<uint32_t>(kRewardModAerial) |
                                static_cast<uint32_t>(kRewardModDirection);
   const uint32_t board = static_cast<uint32_t>(kRewardModBackboard);
   const uint32_t board_with_height =
       board | static_cast<uint32_t>(kRewardModAerial);
-  if (mask == 0u) return lower_touch_base(host, path, out);
-  if (mask == aerial_only) return lower_touch_aerial(host, path, out);
-  if (mask == board || mask == board_with_height) {
-    return lower_touch_backboard(host, path, out);
+  std::expected<void, SpecError> result;
+  if (base_mask == 0u) {
+    result = lower_touch_base(host, path, out);
+  } else if (base_mask == aerial_only) {
+    result = lower_touch_aerial(host, path, out);
+  } else if (base_mask == board || base_mask == board_with_height) {
+    result = lower_touch_backboard(host, path, out);
+  } else {
+    return make_error(SpecErrorCode::kInvalidRewardMask,
+                      child(path, "modifier_mask"),
+                      "touch modifier combination is not representable");
   }
-  return make_error(SpecErrorCode::kInvalidRewardMask,
-                    child(path, "modifier_mask"),
-                    "touch modifier combination is not representable");
+  if (!result) return result;
+  if (snapshot) out.flags |= reward::kRewardTouchSnapshot;
+  return {};
+}
+
+std::expected<void, SpecError> lower_pickup_condition(
+    const RewardTerm& host, size_t condition_index,
+    const RewardCondition& active, const std::string& path,
+    reward::RewardTerm& out) {
+  const uint32_t ball_pos = reward::kRewardConditionBallPos
+                            << reward::kRewardConditionSourceShift;
+  const uint32_t ball_vel = reward::kRewardConditionBallVel
+                            << reward::kRewardConditionSourceShift;
+  const uint32_t flag_shift = reward::kRewardConditionFlagShift;
+  bool below = false;
+  switch (active.kind) {
+    case RewardConditionKind::kAlways:
+      return {};
+    case RewardConditionKind::kBallAboveHeight:
+      out.flags |= ball_pos;
+      out.p[reward::kPickupConditionAxisParam] = 2.0f;
+      break;
+    case RewardConditionKind::kBallBelowHeight:
+      out.flags |= ball_pos;
+      out.p[reward::kPickupConditionAxisParam] = 2.0f;
+      below = true;
+      break;
+    case RewardConditionKind::kBallSpeedAbove:
+      out.flags |= ball_vel;
+      out.p[reward::kPickupConditionAxisParam] =
+          static_cast<float>(reward::kRewardConditionSpeedAxis);
+      break;
+    case RewardConditionKind::kBallSpeedBelow:
+      out.flags |= ball_vel;
+      out.p[reward::kPickupConditionAxisParam] =
+          static_cast<float>(reward::kRewardConditionSpeedAxis);
+      below = true;
+      break;
+    case RewardConditionKind::kCarIsFlipping:
+      out.flags |= reward::kRewardConditionFlagCarFlipping << flag_shift;
+      break;
+    case RewardConditionKind::kTouchedBall:
+      out.flags |= reward::kRewardConditionFlagTouch << flag_shift;
+      break;
+    case RewardConditionKind::kNoTouch:
+      out.flags |= reward::kRewardConditionFlagTouch << flag_shift;
+      below = true;
+      break;
+    default: {
+      const std::string cpath =
+          path + ".conditions[" + std::to_string(condition_index) + "].kind";
+      return make_error(SpecErrorCode::kInvalidRewardCondition, cpath,
+                        "condition kind is not representable by device "
+                        "pickup");
+    }
+  }
+  if ((host.modifier_mask &
+       static_cast<uint32_t>(kRewardLowerModInvertCondition)) != 0u) {
+    below = !below;
+  }
+  if (below) out.flags |= reward::kRewardInvertCondition;
+  out.p[reward::kPickupConditionThresholdParam] = active.threshold;
+  return {};
 }
 
 std::expected<void, SpecError> lower_boost_pickup(const RewardTerm& host,
                                                   const std::string& path,
                                                   reward::RewardTerm& out) {
-  auto mask = reject_mask(host, 0u, path);
+  const uint32_t allowed =
+      static_cast<uint32_t>(kRewardLowerModTeamOrient) |
+      static_cast<uint32_t>(kRewardLowerModInvertCondition);
+  auto mask = reject_mask(host, allowed, path);
   if (!mask) return mask;
   auto extra = reject_extra_params(host, 1, path,
                                    "boost pickup params[1..7] are reserved");
@@ -261,44 +336,55 @@ std::expected<void, SpecError> lower_boost_pickup(const RewardTerm& host,
   out = begin_term(host);
   out.kind = reward::kRewardBoostPickup;
   out.p[reward::kPickupScaleParam] = scale;
-  if (condition_index < 0) return {};
-  bool below = false;
-  if (active.kind == RewardConditionKind::kBallAboveHeight) {
-    below = false;
-  } else if (active.kind == RewardConditionKind::kBallBelowHeight) {
-    below = true;
-  } else {
-    const std::string cpath =
-        path + ".conditions[" + std::to_string(condition_index) + "].kind";
-    return make_error(SpecErrorCode::kInvalidRewardCondition, cpath,
-                      "condition kind is not representable by device pickup");
+  if ((host.modifier_mask &
+       static_cast<uint32_t>(kRewardLowerModTeamOrient)) != 0u) {
+    out.flags |= reward::kRewardTeamOrient;
   }
-  const uint32_t source = reward::kRewardConditionBallPos
-                          << reward::kRewardConditionSourceShift;
-  out.flags |= source;
-  if (below) out.flags |= reward::kRewardInvertCondition;
-  out.p[reward::kPickupConditionAxisParam] = 2.0f;
-  out.p[reward::kPickupConditionThresholdParam] = active.threshold;
-  return {};
+  if (condition_index < 0) {
+    if ((host.modifier_mask &
+         static_cast<uint32_t>(kRewardLowerModInvertCondition)) != 0u) {
+      return make_error(SpecErrorCode::kInvalidRewardCondition,
+                        child(path, "conditions"),
+                        "inverted boost pickup requires a condition");
+    }
+    return {};
+  }
+  return lower_pickup_condition(host, static_cast<size_t>(condition_index),
+                                active, path, out);
 }
 
 std::expected<void, SpecError> lower_boost_burn(const RewardTerm& host,
                                                 const std::string& path,
                                                 reward::RewardTerm& out) {
-  auto mask =
-      reject_mask(host, static_cast<uint32_t>(kRewardModBoostBurn), path);
+  const uint32_t allowed =
+      static_cast<uint32_t>(kRewardModBoostBurn) |
+      static_cast<uint32_t>(kRewardLowerModInvertCondition);
+  auto mask = reject_mask(host, allowed, path);
   if (!mask) return mask;
   auto extra = reject_extra_params(
-      host, 1, path, "boost burn accepts only distance threshold in params[0]");
+      host, 2, path,
+      "boost burn accepts distance threshold in params[0] and optional axis "
+      "in params[1]");
   if (!extra) return extra;
   const float threshold = host.params[0];
   if (!(threshold >= 0.0f)) {
     return fail_param(path, 0, "boost burn distance threshold must be >= 0");
   }
+  uint32_t axis_code = 0u;
+  if (!uint_param(host.params[1], 3u, axis_code)) {
+    return fail_param(path, 1,
+                      "boost burn axis must be 0 (default y) or 1..3 for "
+                      "x, y, z");
+  }
   out = begin_term(host);
   out.kind = reward::kRewardBoostBurnPenalty;
+  if ((host.modifier_mask &
+       static_cast<uint32_t>(kRewardLowerModInvertCondition)) != 0u) {
+    out.flags |= reward::kRewardInvertCondition;
+  }
   out.p[reward::kBurnDistanceThresholdParam] = threshold;
-  out.p[reward::kBurnAxisParam] = 1.0f;
+  out.p[reward::kBurnAxisParam] =
+      static_cast<float>(axis_code == 0u ? 1u : axis_code - 1u);
   return {};
 }
 
@@ -307,7 +393,9 @@ std::expected<void, SpecError> lower_zone_position(const RewardTerm& host,
                                                    reward::RewardTerm& out) {
   const uint32_t required = static_cast<uint32_t>(kRewardModOwnHalf) |
                             static_cast<uint32_t>(kRewardModGoalSide);
-  if (host.modifier_mask != required) {
+  const uint32_t invert =
+      static_cast<uint32_t>(kRewardLowerModInvertCondition);
+  if ((host.modifier_mask & ~invert) != required) {
     return make_error(SpecErrorCode::kInvalidRewardMask,
                       child(path, "modifier_mask"),
                       "zone requires own-half and goal-side modifiers");
@@ -318,6 +406,9 @@ std::expected<void, SpecError> lower_zone_position(const RewardTerm& host,
   out = begin_term(host);
   out.kind = reward::kRewardZonePosition;
   out.flags |= reward::kRewardTeamOrient;
+  if ((host.modifier_mask & invert) != 0u) {
+    out.flags |= reward::kRewardInvertCondition;
+  }
   out.p[reward::kZoneBallAxisParam] = 1.0f;
   out.p[reward::kZoneBallThresholdParam] = -host.params[0];
   out.p[reward::kZoneBallComparatorParam] =
@@ -333,7 +424,10 @@ std::expected<void, SpecError> lower_slow_whiff(const RewardTerm& host,
                                                 const std::string& path,
                                                 reward::RewardTerm& out) {
   auto mask =
-      reject_mask(host, static_cast<uint32_t>(kRewardModFlipWhiff), path);
+      reject_mask(host,
+                  static_cast<uint32_t>(kRewardModFlipWhiff) |
+                      static_cast<uint32_t>(kRewardLowerModInvertCondition),
+                  path);
   if (!mask) return mask;
   auto extra = reject_extra_params(
       host, 4, path, "slow whiff accepts four thresholds in params[0..3]");
@@ -348,6 +442,10 @@ std::expected<void, SpecError> lower_slow_whiff(const RewardTerm& host,
   if ((host.modifier_mask & static_cast<uint32_t>(kRewardModFlipWhiff)) != 0u) {
     out.flags |= reward::kRewardSlowWhiffFullSpeed;
   }
+  if ((host.modifier_mask &
+       static_cast<uint32_t>(kRewardLowerModInvertCondition)) != 0u) {
+    out.flags |= reward::kRewardInvertCondition;
+  }
   out.p[reward::kWhiffSpeedThresholdParam] = host.params[0];
   out.p[reward::kWhiffHeightThresholdParam] = host.params[1];
   out.p[reward::kWhiffOtherDistanceThresholdParam] = host.params[2];
@@ -359,12 +457,15 @@ std::expected<void, SpecError> lower_event_count(const RewardTerm& host,
                                                  const std::string& path,
                                                  reward::RewardTerm& out) {
   const uint32_t edge = static_cast<uint32_t>(kRewardModEventEdge);
-  auto mask = reject_mask(host, edge, path);
+  const bool flag = (host.modifier_mask & edge) != 0u;
+  const uint32_t invert =
+      static_cast<uint32_t>(kRewardLowerModInvertCondition);
+  const uint32_t allowed = edge | (flag ? invert : 0u);
+  auto mask = reject_mask(host, allowed, path);
   if (!mask) return mask;
   auto selector = require_uint(host, 0, 6u, path,
                                "event selector must be an integer in [0, 6]");
   if (!selector) return std::unexpected(selector.error());
-  const bool flag = (host.modifier_mask & edge) != 0u;
   const size_t extra_start = flag ? 2u : 1u;
   auto extra = reject_extra_params(host, extra_start, path,
                                    "event term has unsupported parameters");
@@ -380,13 +481,19 @@ std::expected<void, SpecError> lower_event_count(const RewardTerm& host,
   }
   out.kind = reward::kRewardEventFlag;
   out.p[reward::kEventFlagThresholdParam] = host.params[1];
+  if ((host.modifier_mask &
+       static_cast<uint32_t>(kRewardLowerModInvertCondition)) != 0u) {
+    out.flags |= reward::kRewardInvertCondition;
+  }
   return {};
 }
 
 std::expected<void, SpecError> lower_state_delta(const RewardTerm& host,
                                                  const std::string& path,
                                                  reward::RewardTerm& out) {
-  auto mask = reject_mask(host, 0u, path);
+  const uint32_t orient = static_cast<uint32_t>(kRewardModDirection) |
+                          static_cast<uint32_t>(kRewardLowerModTeamOrient);
+  auto mask = reject_mask(host, orient, path);
   if (!mask) return mask;
   auto extra = reject_extra_params(host, 4, path,
                                    "state delta accepts params[0..3] only");
@@ -405,6 +512,9 @@ std::expected<void, SpecError> lower_state_delta(const RewardTerm& host,
   }
   out = begin_term(host);
   out.kind = reward::kRewardStateDelta;
+  if ((host.modifier_mask & orient) != 0u) {
+    out.flags |= reward::kRewardTeamOrient;
+  }
   out.p[reward::kDeltaSelectorParam] = static_cast<float>(*selector);
   out.p[reward::kDeltaAxisParam] = static_cast<float>(*axis);
   out.p[reward::kDeltaScaleParam] = host.params[2];
@@ -414,7 +524,9 @@ std::expected<void, SpecError> lower_state_delta(const RewardTerm& host,
 
 std::expected<void, SpecError> lower_distance_condition(
     const RewardTerm& host, const std::string& path, reward::RewardTerm& out) {
-  auto mask = reject_mask(host, 0u, path);
+  const uint32_t invert =
+      static_cast<uint32_t>(kRewardLowerModInvertCondition);
+  auto mask = reject_mask(host, invert, path);
   if (!mask) return mask;
   auto extra = reject_extra_params(
       host, 3, path, "distance condition accepts params[0..2] only");
@@ -430,6 +542,9 @@ std::expected<void, SpecError> lower_distance_condition(
   if (!selector) return std::unexpected(selector.error());
   out = begin_term(host);
   out.kind = reward::kRewardDistanceCondition;
+  if ((host.modifier_mask & invert) != 0u) {
+    out.flags |= reward::kRewardInvertCondition;
+  }
   out.p[reward::kDistanceThresholdParam] = host.params[0];
   out.p[reward::kDistanceComparatorParam] = static_cast<float>(*comparator);
   out.p[reward::kDistanceSelectorParam] = static_cast<float>(*selector);
@@ -439,7 +554,9 @@ std::expected<void, SpecError> lower_distance_condition(
 std::expected<void, SpecError> lower_action_cost(const RewardTerm& host,
                                                  const std::string& path,
                                                  reward::RewardTerm& out) {
-  auto mask = reject_mask(host, 0u, path);
+  const uint32_t absolute =
+      static_cast<uint32_t>(kRewardLowerModActionAbsolute);
+  auto mask = reject_mask(host, absolute, path);
   if (!mask) return mask;
   auto extra = reject_extra_params(host, 2, path,
                                    "action cost accepts params[0..1] only");
@@ -452,6 +569,9 @@ std::expected<void, SpecError> lower_action_cost(const RewardTerm& host,
   }
   out = begin_term(host);
   out.kind = reward::kRewardActionCost;
+  if ((host.modifier_mask & absolute) != 0u) {
+    out.flags |= reward::kRewardActionAbsolute;
+  }
   out.p[reward::kActionComponentParam] = static_cast<float>(*component);
   out.p[reward::kActionDeadzoneParam] = host.params[1];
   return {};
@@ -527,6 +647,243 @@ reset::ResetRange make_range(float lo, float hi) {
   return reset::ResetRange{lo, hi};
 }
 
+std::expected<void, SpecError> reject_reset_extra(const ResetScenario& scenario,
+                                                  size_t first,
+                                                  const std::string& path) {
+  for (size_t i = first; i < scenario.params.size(); ++i) {
+    if (scenario.params[i] != 0.0f) {
+      const std::string ppath = path + ".params[" + std::to_string(i) + "]";
+      return make_error(SpecErrorCode::kInvalidResetKind, ppath,
+                        "reset parameter is not representable for this kind");
+    }
+  }
+  return {};
+}
+
+struct ResetRangeParamSpec {
+  size_t index;
+  float lo;
+  float hi;
+  reset::ResetRange reset::ResetScenarioParams::*field;
+  const char* name;
+};
+
+const ResetRangeParamSpec kAerialRangeParams[] = {
+    {kResetParamAerialAltBallPosY, -4900.f, 4900.f,
+     &reset::ResetScenarioParams::alt_ball_pos_y, "aerial alt_ball_pos_y"},
+    {kResetParamAerialAltBallPosZ, 550.f, 1500.f,
+     &reset::ResetScenarioParams::alt_ball_pos_z, "aerial alt_ball_pos_z"},
+    {kResetParamAerialAltBallVelX, 0.f, 3000.f,
+     &reset::ResetScenarioParams::alt_ball_vel_x, "aerial alt_ball_vel_x"},
+    {kResetParamAerialAltBallVelY, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::alt_ball_vel_y, "aerial alt_ball_vel_y"},
+    {kResetParamAerialAltBallVelZ, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::alt_ball_vel_z, "aerial alt_ball_vel_z"},
+    {kResetParamAerialBallPosX, -3900.f, 3900.f,
+     &reset::ResetScenarioParams::ball_pos_x, "aerial ball_pos_x"},
+    {kResetParamAerialBallPosY, -4900.f, 4900.f,
+     &reset::ResetScenarioParams::ball_pos_y, "aerial ball_pos_y"},
+    {kResetParamAerialBallPosZ, 550.f, 1500.f,
+     &reset::ResetScenarioParams::ball_pos_z, "aerial ball_pos_z"},
+    {kResetParamAerialBallVelX, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::ball_vel_x, "aerial ball_vel_x"},
+    {kResetParamAerialBallVelY, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::ball_vel_y, "aerial ball_vel_y"},
+    {kResetParamAerialBallVelZ, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::ball_vel_z, "aerial ball_vel_z"},
+    {kResetParamAerialCarOffsetX, -1500.f, 1500.f,
+     &reset::ResetScenarioParams::car_offset_x, "aerial car_offset_x"},
+    {kResetParamAerialCarOffsetY, 0.f, 2500.f,
+     &reset::ResetScenarioParams::car_offset_y, "aerial car_offset_y"},
+    {kResetParamAerialCarBoost, 0.f, 100.f,
+     &reset::ResetScenarioParams::car_boost, "aerial car_boost"},
+};
+
+const ResetRangeParamSpec kBackboardRangeParams[] = {
+    {kResetParamBackboardBallPosX, -3900.f, 3900.f,
+     &reset::ResetScenarioParams::ball_pos_x, "backboard ball_pos_x"},
+    {kResetParamBackboardBallPosZ, 92.75f, 1600.f,
+     &reset::ResetScenarioParams::ball_pos_z, "backboard ball_pos_z"},
+    {kResetParamBackboardBallVelX, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::ball_vel_x, "backboard ball_vel_x"},
+    {kResetParamBackboardBallVelY, 0.f, 3000.f,
+     &reset::ResetScenarioParams::ball_vel_y, "backboard ball_vel_y"},
+    {kResetParamBackboardBallVelZ, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::ball_vel_z, "backboard ball_vel_z"},
+    {kResetParamBackboardCarOffsetX, -1500.f, 1500.f,
+     &reset::ResetScenarioParams::car_offset_x, "backboard car_offset_x"},
+    {kResetParamBackboardCarOffsetY, 0.f, 5000.f,
+     &reset::ResetScenarioParams::car_offset_y, "backboard car_offset_y"},
+    {kResetParamBackboardCarSpeed, 0.f, 2300.f,
+     &reset::ResetScenarioParams::car_speed, "backboard car_speed"},
+    {kResetParamBackboardCarBoost, 0.f, 100.f,
+     &reset::ResetScenarioParams::car_boost, "backboard car_boost"},
+    {kResetParamBackboardDefenderRangeX, -3700.f, 3700.f,
+     &reset::ResetScenarioParams::defender_range_x,
+     "backboard defender_range_x"},
+    {kResetParamBackboardDefenderRangeY, 0.f, 4900.f,
+     &reset::ResetScenarioParams::defender_range_y,
+     "backboard defender_range_y"},
+    {kResetParamBackboardDefenderBoost, 0.f, 100.f,
+     &reset::ResetScenarioParams::defender_boost,
+     "backboard defender_boost"},
+};
+
+const ResetRangeParamSpec kSlowBallRangeParams[] = {
+    {kResetParamSlowBallPosX, -3900.f, 3900.f,
+     &reset::ResetScenarioParams::ball_pos_x, "slow_ball ball_pos_x"},
+    {kResetParamSlowBallPosY, -4900.f, 4900.f,
+     &reset::ResetScenarioParams::ball_pos_y, "slow_ball ball_pos_y"},
+    {kResetParamSlowBallPosZ, 92.75f, 550.f,
+     &reset::ResetScenarioParams::ball_pos_z, "slow_ball ball_pos_z"},
+    {kResetParamSlowBallVelX, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::ball_vel_x, "slow_ball ball_vel_x"},
+    {kResetParamSlowBallCarOffsetX, -1500.f, 1500.f,
+     &reset::ResetScenarioParams::car_offset_x, "slow_ball car_offset_x"},
+    {kResetParamSlowBallCarOffsetY, 0.f, 2500.f,
+     &reset::ResetScenarioParams::car_offset_y, "slow_ball car_offset_y"},
+    {kResetParamSlowBallCarBoost, 0.f, 100.f,
+     &reset::ResetScenarioParams::car_boost, "slow_ball car_boost"},
+    {kResetParamSlowBallDefenderRangeX, -1500.f, 1500.f,
+     &reset::ResetScenarioParams::defender_range_x,
+     "slow_ball defender_range_x"},
+    {kResetParamSlowBallDefenderRangeY, 0.f, 5000.f,
+     &reset::ResetScenarioParams::defender_range_y,
+     "slow_ball defender_range_y"},
+    {kResetParamSlowBallDefenderBoost, 0.f, 100.f,
+     &reset::ResetScenarioParams::defender_boost,
+     "slow_ball defender_boost"},
+};
+
+const ResetRangeParamSpec kCornerRangeParams[] = {
+    {kResetParamCornerAltBallPosX, 0.f, 3850.f,
+     &reset::ResetScenarioParams::alt_ball_pos_x,
+     "corner alt_ball_pos_x"},
+    {kResetParamCornerAltBallPosY, 0.f, 4800.f,
+     &reset::ResetScenarioParams::alt_ball_pos_y,
+     "corner alt_ball_pos_y"},
+    {kResetParamCornerAltBallPosZ, 92.75f, 550.f,
+     &reset::ResetScenarioParams::alt_ball_pos_z,
+     "corner alt_ball_pos_z"},
+    {kResetParamCornerAltBallVelX, 0.f, 3000.f,
+     &reset::ResetScenarioParams::alt_ball_vel_x,
+     "corner alt_ball_vel_x"},
+    {kResetParamCornerAltBallVelY, 0.f, 3000.f,
+     &reset::ResetScenarioParams::alt_ball_vel_y,
+     "corner alt_ball_vel_y"},
+    {kResetParamCornerAltBallVelZ, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::alt_ball_vel_z,
+     "corner alt_ball_vel_z"},
+    {kResetParamCornerBallPosX, -3900.f, 3900.f,
+     &reset::ResetScenarioParams::ball_pos_x, "corner ball_pos_x"},
+    {kResetParamCornerBallPosY, -4900.f, 4900.f,
+     &reset::ResetScenarioParams::ball_pos_y, "corner ball_pos_y"},
+    {kResetParamCornerBallPosZ, 92.75f, 550.f,
+     &reset::ResetScenarioParams::ball_pos_z, "corner ball_pos_z"},
+    {kResetParamCornerBallVelX, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::ball_vel_x, "corner ball_vel_x"},
+    {kResetParamCornerBallVelY, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::ball_vel_y, "corner ball_vel_y"},
+    {kResetParamCornerBallVelZ, -3000.f, 3000.f,
+     &reset::ResetScenarioParams::ball_vel_z, "corner ball_vel_z"},
+    {kResetParamCornerCarOffsetX, -1500.f, 1500.f,
+     &reset::ResetScenarioParams::car_offset_x, "corner car_offset_x"},
+    {kResetParamCornerCarBoost, 0.f, 100.f,
+     &reset::ResetScenarioParams::car_boost, "corner car_boost"},
+};
+
+std::expected<void, SpecError> apply_reset_range_override(
+    const ResetScenario& scenario, const std::string& path,
+    const ResetRangeParamSpec& spec, reset::ResetScenarioParams& params) {
+  const float value = scenario.params[spec.index];
+  if (value == 0.0f) return {};
+  if (!(value >= spec.lo && value <= spec.hi)) {
+    return make_error(SpecErrorCode::kInvalidResetKind,
+                      path + ".params[" + std::to_string(spec.index) + "]",
+                      std::string(spec.name) +
+                          " must be zero (default) or within the documented "
+                          "range");
+  }
+  params.*(spec.field) = make_range(value, value);
+  return {};
+}
+
+std::expected<void, SpecError> apply_reset_range_overrides(
+    const ResetScenario& scenario, const std::string& path,
+    reset::ResetScenarioParams& params,
+    std::span<const ResetRangeParamSpec> specs) {
+  for (const ResetRangeParamSpec& spec : specs) {
+    auto result = apply_reset_range_override(scenario, path, spec, params);
+    if (!result) return result;
+  }
+  return {};
+}
+
+std::expected<void, SpecError> apply_aerial_reset_params(
+    const ResetScenario& scenario, const std::string& path,
+    reset::ResetScenarioParams& p) {
+  if (!(scenario.params[kResetParamAerialModeProbability] >= 0.0f &&
+        scenario.params[kResetParamAerialModeProbability] <= 1.0f)) {
+    return make_error(SpecErrorCode::kInvalidResetKind, path + ".params[0]",
+                      "aerial mode probability must be in [0, 1]");
+  }
+  if (!(scenario.params[kResetParamAerialWallXUpper] >= 0.0f &&
+        scenario.params[kResetParamAerialWallXUpper] <= 3750.0f)) {
+    return make_error(SpecErrorCode::kInvalidResetKind, path + ".params[1]",
+                      "aerial wall x must be in [0, 3750]");
+  }
+  const float wall_x = scenario.params[kResetParamAerialWallXUpper];
+  p.mode_probability = scenario.params[kResetParamAerialModeProbability];
+  p.alt_ball_pos_x = make_range(wall_x, wall_x);
+  return apply_reset_range_overrides(scenario, path, p, kAerialRangeParams);
+}
+
+std::expected<void, SpecError> apply_backboard_reset_params(
+    const ResetScenario& scenario, const std::string& path,
+    reset::ResetScenarioParams& p) {
+  auto extras = reject_reset_extra(scenario, 13, path);
+  if (!extras) return extras;
+  const float hi = scenario.params[kResetParamBackboardBallPosYUpper];
+  if (!(hi >= 0.0f && hi <= 4900.0f)) {
+    return make_error(SpecErrorCode::kInvalidResetKind, path + ".params[0]",
+                      "backboard ball y maximum must be in [0, 4900]");
+  }
+  p.ball_pos_y = make_range(std::min(2200.0f, hi), hi);
+  return apply_reset_range_overrides(scenario, path, p,
+                                     kBackboardRangeParams);
+}
+
+std::expected<void, SpecError> apply_slow_ball_reset_params(
+    const ResetScenario& scenario, const std::string& path,
+    reset::ResetScenarioParams& p) {
+  auto extras = reject_reset_extra(scenario, 11, path);
+  if (!extras) return extras;
+  const float hi = scenario.params[kResetParamSlowBallVelYUpper];
+  if (!(hi >= 0.0f && hi <= 3000.0f)) {
+    return make_error(SpecErrorCode::kInvalidResetKind, path + ".params[0]",
+                      "slow ball y speed maximum must be in [0, 3000]");
+  }
+  p.ball_vel_y = make_range(std::min(50.0f, hi), hi);
+  return apply_reset_range_overrides(scenario, path, p,
+                                     kSlowBallRangeParams);
+}
+
+std::expected<void, SpecError> apply_corner_reset_params(
+    const ResetScenario& scenario, const std::string& path,
+    reset::ResetScenarioParams& p) {
+  if (!(scenario.params[kResetParamCornerModeProbability] >= 0.0f &&
+        scenario.params[kResetParamCornerModeProbability] <= 1.0f) ||
+      !(scenario.params[kResetParamCornerSignProbability] >= 0.0f &&
+        scenario.params[kResetParamCornerSignProbability] <= 1.0f)) {
+    return make_error(SpecErrorCode::kInvalidResetKind, path + ".params",
+                      "corner probabilities must be in [0, 1]");
+  }
+  p.mode_probability = scenario.params[kResetParamCornerModeProbability];
+  p.sign_probability = scenario.params[kResetParamCornerSignProbability];
+  return apply_reset_range_overrides(scenario, path, p,
+                                     kCornerRangeParams);
+}
+
 std::expected<reset::ResetScenarioKind, SpecError> lower_reset_kind(
     ResetKind kind, const std::string& path) {
   switch (kind) {
@@ -541,26 +898,11 @@ std::expected<reset::ResetScenarioKind, SpecError> lower_reset_kind(
     case ResetKind::kCorner:
       return reset::ResetScenarioKind::AwkwardCorner;
     case ResetKind::kRoofBall:
-      return make_error(SpecErrorCode::kInvalidResetKind, child(path, "kind"),
-                        "roof_ball reset is not supported by the device reset "
-                        "module");
+      return reset::ResetScenarioKind::RoofBall;
     default:
       return make_error(SpecErrorCode::kInvalidResetKind, child(path, "kind"),
                         "unknown reset kind");
   }
-}
-
-std::expected<void, SpecError> reject_reset_extra(const ResetScenario& scenario,
-                                                  size_t first,
-                                                  const std::string& path) {
-  for (size_t i = first; i < scenario.params.size(); ++i) {
-    if (scenario.params[i] != 0.0f) {
-      const std::string ppath = path + ".params[" + std::to_string(i) + "]";
-      return make_error(SpecErrorCode::kInvalidResetKind, ppath,
-                        "reset parameter is not representable for this kind");
-    }
-  }
-  return {};
 }
 
 std::expected<reset::ResetScenarioParams, SpecError> lower_reset_scenario(
@@ -584,6 +926,9 @@ std::expected<reset::ResetScenarioParams, SpecError> lower_reset_scenario(
     case reset::ResetScenarioKind::AwkwardCorner:
       p = reset::reset_corner_defaults();
       break;
+    case reset::ResetScenarioKind::RoofBall:
+      p = reset::reset_roof_ball_defaults();
+      break;
     default:
       break;
   }
@@ -599,46 +944,20 @@ std::expected<reset::ResetScenarioParams, SpecError> lower_reset_scenario(
     return p;
   }
   if (*kind == reset::ResetScenarioKind::AerialLift) {
-    auto extra = reject_reset_extra(scenario, 2, path);
-    if (!extra) return std::unexpected(extra.error());
-    if (!(scenario.params[0] >= 0.0f && scenario.params[0] <= 1.0f)) {
-      return make_error(SpecErrorCode::kInvalidResetKind, path + ".params[0]",
-                        "aerial mode probability must be in [0, 1]");
-    }
-    if (!(scenario.params[1] >= 0.0f && scenario.params[1] <= 3750.0f)) {
-      return make_error(SpecErrorCode::kInvalidResetKind, path + ".params[1]",
-                        "aerial wall x must be in [0, 3750]");
-    }
-    p.mode_probability = scenario.params[0];
-    p.alt_ball_pos_x = make_range(scenario.params[1], scenario.params[1]);
+    auto applied = apply_aerial_reset_params(scenario, path, p);
+    if (!applied) return std::unexpected(applied.error());
   } else if (*kind == reset::ResetScenarioKind::BackboardAttack) {
-    auto extra = reject_reset_extra(scenario, 1, path);
-    if (!extra) return std::unexpected(extra.error());
-    const float hi = scenario.params[0];
-    if (!(hi >= 0.0f && hi <= 4900.0f)) {
-      return make_error(SpecErrorCode::kInvalidResetKind, path + ".params[0]",
-                        "backboard ball y maximum must be in [0, 4900]");
-    }
-    p.ball_pos_y = make_range(std::min(2200.0f, hi), hi);
+    auto applied = apply_backboard_reset_params(scenario, path, p);
+    if (!applied) return std::unexpected(applied.error());
   } else if (*kind == reset::ResetScenarioKind::SlowBall) {
-    auto extra = reject_reset_extra(scenario, 1, path);
-    if (!extra) return std::unexpected(extra.error());
-    const float hi = scenario.params[0];
-    if (!(hi >= 0.0f && hi <= 3000.0f)) {
-      return make_error(SpecErrorCode::kInvalidResetKind, path + ".params[0]",
-                        "slow ball y speed maximum must be in [0, 3000]");
-    }
-    p.ball_vel_y = make_range(std::min(50.0f, hi), hi);
+    auto applied = apply_slow_ball_reset_params(scenario, path, p);
+    if (!applied) return std::unexpected(applied.error());
   } else if (*kind == reset::ResetScenarioKind::AwkwardCorner) {
-    auto extra = reject_reset_extra(scenario, 2, path);
+    auto applied = apply_corner_reset_params(scenario, path, p);
+    if (!applied) return std::unexpected(applied.error());
+  } else if (*kind == reset::ResetScenarioKind::RoofBall) {
+    auto extra = reject_reset_extra(scenario, 0, path);
     if (!extra) return std::unexpected(extra.error());
-    if (!(scenario.params[0] >= 0.0f && scenario.params[0] <= 1.0f) ||
-        !(scenario.params[1] >= 0.0f && scenario.params[1] <= 1.0f)) {
-      return make_error(SpecErrorCode::kInvalidResetKind, path + ".params",
-                        "corner probabilities must be in [0, 1]");
-    }
-    p.mode_probability = scenario.params[0];
-    p.sign_probability = scenario.params[1];
   }
   if (!reset::reset_scenario_params_valid(p)) {
     return make_error(SpecErrorCode::kInvalidResetKind, path,

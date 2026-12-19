@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <cmath>
 #include <cstdint>
@@ -88,6 +88,8 @@ enum RewardFlagBits : uint32_t {
   kRewardConditionSourceMask = 7u << kRewardConditionSourceShift,
   kRewardSlowWhiffFullSpeed = 1u << 11,
   kRewardActionAbsolute = 1u << 12,
+  kRewardConditionFlagShift = 13,
+  kRewardConditionFlagMask = 3u << kRewardConditionFlagShift,
 };
 
 constexpr uint32_t kRewardTargetBoth = kRewardTargetBlue | kRewardTargetOrange;
@@ -110,6 +112,14 @@ enum RewardComparator : uint32_t {
   kRewardCompareGreater = 2,
   kRewardCompareGreaterEqual = 3,
 };
+
+enum RewardConditionFlag : uint32_t {
+  kRewardConditionFlagNone = 0,
+  kRewardConditionFlagCarFlipping = 1,
+  kRewardConditionFlagTouch = 2,
+};
+
+constexpr uint32_t kRewardConditionSpeedAxis = 3u;
 
 enum RewardEventSelector : uint32_t {
   kRewardEventTouch = 0,
@@ -276,18 +286,34 @@ RSC_HD inline bool rl_pickup_condition_axis_valid(const RewardTerm& term,
   if (source == kRewardConditionAlways || source == kRewardConditionBoost) {
     return true;
   }
-  return rl_valid_param_uint(term.p[kPickupConditionAxisParam], 2u);
+  uint32_t axis = 0u;
+  if (!rl_param_uint(term.p[kPickupConditionAxisParam],
+                     kRewardConditionSpeedAxis, axis)) {
+    return false;
+  }
+  if (axis <= 2u) return true;
+  return source == kRewardConditionBallVel ||
+         source == kRewardConditionCarVel ||
+         source == kRewardConditionRelativeVel;
 }
 
 RSC_HD inline bool rl_pickup_term_valid(const RewardTerm& term) {
   const uint32_t allowed = kRewardTargetFlags | kRewardTeamOrient |
-                           kRewardInvertCondition | kRewardConditionSourceMask;
+                           kRewardInvertCondition | kRewardConditionSourceMask |
+                           kRewardConditionFlagMask;
   if (!rl_flags_allowed(term, allowed)) return false;
   if (!(term.p[kPickupScaleParam] > 0.f)) return false;
   const uint32_t source =
       (term.flags & kRewardConditionSourceMask) >> kRewardConditionSourceShift;
+  const uint32_t flag =
+      (term.flags & kRewardConditionFlagMask) >> kRewardConditionFlagShift;
+  if (flag > kRewardConditionFlagTouch) return false;
+  if (flag != kRewardConditionFlagNone && source != kRewardConditionAlways) {
+    return false;
+  }
   if ((term.flags & kRewardInvertCondition) != 0u &&
-      source == kRewardConditionAlways) {
+      source == kRewardConditionAlways &&
+      flag == kRewardConditionFlagNone) {
     return false;
   }
   return rl_pickup_condition_axis_valid(term, source);
@@ -463,7 +489,29 @@ RSC_HD inline float rl_condition_value(const RewardTerm& term,
       (term.flags & kRewardConditionSourceMask) >> kRewardConditionSourceShift;
   if (source == kRewardConditionBoost) return snapshot.cars[player].boost;
   uint32_t axis = 0u;
-  rl_param_uint(term.p[kPickupConditionAxisParam], 2u, axis);
+  rl_param_uint(term.p[kPickupConditionAxisParam], kRewardConditionSpeedAxis,
+                axis);
+  if (axis == kRewardConditionSpeedAxis) {
+    float vx = 0.f;
+    float vy = 0.f;
+    float vz = 0.f;
+    if (source == kRewardConditionBallVel) {
+      vx = snapshot.ball.vel[0];
+      vy = snapshot.ball.vel[1];
+      vz = snapshot.ball.vel[2];
+    } else if (source == kRewardConditionCarVel) {
+      vx = snapshot.cars[player].vel[0];
+      vy = snapshot.cars[player].vel[1];
+      vz = snapshot.cars[player].vel[2];
+    } else if (source == kRewardConditionRelativeVel) {
+      vx = snapshot.cars[player].vel[0] - snapshot.ball.vel[0];
+      vy = snapshot.cars[player].vel[1] - snapshot.ball.vel[1];
+      vz = snapshot.cars[player].vel[2] - snapshot.ball.vel[2];
+    } else {
+      return 0.f;
+    }
+    return std::sqrt(vx * vx + vy * vy + vz * vz);
+  }
   float value = 0.f;
   if (source == kRewardConditionBallPos) {
     value = snapshot.ball.pos[axis];
@@ -486,6 +534,18 @@ RSC_HD inline bool rl_optional_condition_met(const RewardTerm& term,
                                              uint32_t player) {
   const uint32_t source =
       (term.flags & kRewardConditionSourceMask) >> kRewardConditionSourceShift;
+  const uint32_t flag =
+      (term.flags & kRewardConditionFlagMask) >> kRewardConditionFlagShift;
+  if (flag != kRewardConditionFlagNone) {
+    bool met = false;
+    if (flag == kRewardConditionFlagCarFlipping) {
+      met = snapshot.cars[player].is_flipping != 0u;
+    } else if (flag == kRewardConditionFlagTouch) {
+      met = snapshot.events.touch[player] != 0u;
+    }
+    if ((term.flags & kRewardInvertCondition) != 0u) met = !met;
+    return met;
+  }
   if (source == kRewardConditionAlways) return true;
   const float value = rl_condition_value(term, snapshot, player);
   const float threshold = term.p[kPickupConditionThresholdParam];

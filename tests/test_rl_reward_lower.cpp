@@ -592,15 +592,18 @@ void test_velocity_touch_pickup_burn_zone_whiff() {
   }
   RewardTerm bad_cond = pickup;
   bad_cond.conditions.push_back(
-      make_reward_condition(RewardConditionKind::kBallSpeedAbove, 500.f));
+      make_reward_condition(RewardConditionKind::kCarAirborne, 0.f));
   expect_error(lower_reward_spec(make_term_spec(bad_cond)),
                SpecErrorCode::kInvalidRewardCondition,
-               "pickup speed condition rejected");
+               "pickup airborne condition rejected");
+  bad_cond = pickup;
   bad_cond.conditions.push_back(
-      make_reward_condition(RewardConditionKind::kCarAirborne));
+      make_reward_condition(RewardConditionKind::kBallAboveHeight, 100.f));
+  bad_cond.conditions.push_back(
+      make_reward_condition(RewardConditionKind::kNoTouch));
   expect_error(lower_reward_spec(make_term_spec(bad_cond)),
                SpecErrorCode::kInvalidRewardCondition,
-               "pickup unsupported condition rejected");
+               "pickup multiple conditions rejected");
   RewardTerm non_pickup = velocity;
   non_pickup.conditions.push_back(
       make_reward_condition(RewardConditionKind::kBallAboveHeight, 100.f));
@@ -787,6 +790,665 @@ void test_event_delta_distance_action() {
                "action absolute not silently enabled");
 }
 
+void test_extended_modifier_lowering() {
+  RewardTerm action =
+      make_reward_term(RewardKind::kActionCost, RewardTarget::kBoth, -2.f);
+  action.params[0] = 4.f;
+  action.params[1] = 0.f;
+  action.modifier_mask = kRewardLowerModActionAbsolute;
+  auto action_cfg = lower_reward_spec(make_term_spec(action));
+  check(action_cfg.has_value(), "action absolute extension lowers");
+  if (action_cfg) {
+    const reward::RewardTerm& t = action_cfg->terms[0];
+    check(reward::validate_reward_config(*action_cfg) == 0u,
+          "action absolute extension valid");
+    check((t.flags & reward::kRewardActionAbsolute) != 0u,
+          "action absolute device flag set");
+    check((t.flags & reward::kRewardTeamOrient) == 0u,
+          "action absolute leaves orientation unset");
+    reward::RewardSnapshot snap{};
+    snap.history.prev_actions[0][4] = -0.3f;
+    snap.history.prev_actions[1][4] = -0.25f;
+    const Pair p = eval(*action_cfg, snap);
+    near(p.blue, -0.6f, 1e-6f, "action absolute blue penalty");
+    near(p.orange, -0.5f, 1e-6f, "action absolute orange negative penalty");
+  }
+  StepperSpec action_stepper;
+  action_stepper.reward = make_term_spec(action);
+  action_stepper.max_episode_steps = 5;
+  action_stepper.max_steps_since_touch = 3;
+  action_stepper.ticks_per_step = 8;
+  auto stepper_cfg = lower_stepper_reward(action_stepper);
+  check(stepper_cfg.has_value() &&
+            (stepper_cfg->terms[0].flags & reward::kRewardActionAbsolute) != 0u,
+        "stepper accepts action absolute extension");
+  action.modifier_mask = 1u << 20;
+  expect_error(lower_reward_spec(make_term_spec(action)),
+               SpecErrorCode::kInvalidRewardMask,
+               "action unknown high modifier rejected");
+  action.modifier_mask = kRewardLowerModTeamOrient;
+  expect_error(lower_reward_spec(make_term_spec(action)),
+               SpecErrorCode::kInvalidRewardMask,
+               "action team orientation extension rejected");
+  RewardTerm constant =
+      make_reward_term(RewardKind::kConstant, RewardTarget::kBoth, 1.f);
+  constant.modifier_mask = kRewardLowerModTouchSnapshot;
+  expect_error(lower_reward_spec(make_term_spec(constant)),
+               SpecErrorCode::kInvalidRewardMask,
+               "constant snapshot extension rejected");
+  RewardTerm delta =
+      make_reward_term(RewardKind::kStateDifference, RewardTarget::kBoth, 0.5f);
+  delta.params[0] = static_cast<float>(reward::kRewardStateCarVel);
+  delta.params[1] = 1.f;
+  delta.params[2] = 10.f;
+  delta.params[3] = 0.f;
+  delta.modifier_mask = kRewardModDirection;
+  auto delta_cfg = lower_reward_spec(make_term_spec(delta));
+  check(delta_cfg.has_value(), "state delta direction modifier lowers");
+  if (delta_cfg) {
+    const reward::RewardTerm& t = delta_cfg->terms[0];
+    check(reward::validate_reward_config(*delta_cfg) == 0u,
+          "state delta oriented config valid");
+    check((t.flags & reward::kRewardTeamOrient) != 0u,
+          "state delta direction maps to team orient");
+    reward::RewardSnapshot snap{};
+    snap.history.prev_car_vel[0][1] = 50.f;
+    snap.cars[0].vel[1] = 110.f;
+    snap.history.prev_car_vel[1][1] = 50.f;
+    snap.cars[1].vel[1] = 30.f;
+    const Pair p = eval(*delta_cfg, snap);
+    near(p.blue, 3.f, 1e-6f, "state delta oriented blue");
+    near(p.orange, 1.f, 1e-6f, "state delta oriented orange mirrored");
+  }
+  delta.modifier_mask = kRewardLowerModTeamOrient;
+  auto delta_ext_cfg = lower_reward_spec(make_term_spec(delta));
+  check(delta_ext_cfg.has_value() &&
+            (delta_ext_cfg->terms[0].flags & reward::kRewardTeamOrient) != 0u,
+        "state delta team orient extension lowers");
+  delta.modifier_mask = kRewardLowerModInvertCondition;
+  expect_error(lower_reward_spec(make_term_spec(delta)),
+               SpecErrorCode::kInvalidRewardMask,
+               "state delta invert extension rejected");
+  const float host_axes[4] = {0.f, 1.f, 2.f, 3.f};
+  const float device_axes[4] = {1.f, 0.f, 1.f, 2.f};
+  for (size_t i = 0; i < 4; ++i) {
+    RewardTerm burn = make_reward_term(RewardKind::kBoostBurnPenalty,
+                                       RewardTarget::kBoth, -0.015f);
+    burn.modifier_mask = kRewardModBoostBurn;
+    burn.params[0] = 2200.f;
+    burn.params[1] = host_axes[i];
+    auto burn_cfg = lower_reward_spec(make_term_spec(burn));
+    check(burn_cfg.has_value(), "burn axis lowers");
+    if (!burn_cfg) continue;
+    check(reward::validate_reward_config(*burn_cfg) == 0u,
+          "burn axis config valid");
+    near(burn_cfg->terms[0].p[reward::kBurnAxisParam], device_axes[i], 0.f,
+         "burn axis host encoding mapped");
+  }
+  RewardTerm burn = make_reward_term(RewardKind::kBoostBurnPenalty,
+                                     RewardTarget::kBoth, -0.015f);
+  burn.modifier_mask = kRewardModBoostBurn;
+  burn.params[0] = 100.f;
+  burn.params[1] = kRewardLowerBurnAxisX;
+  auto burn_x_cfg = lower_reward_spec(make_term_spec(burn));
+  check(burn_x_cfg.has_value(), "burn x axis lowers");
+  if (burn_x_cfg) {
+    reward::RewardSnapshot snap{};
+    snap.ball.pos[0] = 500.f;
+    snap.cars[0].pos[0] = 100.f;
+    snap.cars[0].boost = 20.f;
+    snap.history.prev_boost[0] = 50.f;
+    near(eval(*burn_x_cfg, snap).blue, -0.015f, 1e-7f, "burn x axis eval");
+  }
+  burn.params[1] = kRewardLowerBurnAxisZ;
+  auto burn_z_cfg = lower_reward_spec(make_term_spec(burn));
+  check(burn_z_cfg.has_value(), "burn z axis lowers");
+  if (burn_z_cfg) {
+    reward::RewardSnapshot snap{};
+    snap.ball.pos[2] = 500.f;
+    snap.cars[0].pos[2] = 100.f;
+    snap.cars[0].boost = 20.f;
+    snap.history.prev_boost[0] = 50.f;
+    near(eval(*burn_z_cfg, snap).blue, -0.015f, 1e-7f, "burn z axis eval");
+  }
+  burn.params[1] = 4.f;
+  expect_error(lower_reward_spec(make_term_spec(burn)),
+               SpecErrorCode::kNonFiniteValue, "burn invalid axis rejected");
+  burn.params[1] = 1.5f;
+  expect_error(lower_reward_spec(make_term_spec(burn)),
+               SpecErrorCode::kNonFiniteValue,
+               "burn fractional axis rejected");
+  burn.params[1] = kRewardLowerBurnAxisDefault;
+  burn.modifier_mask = kRewardModBoostBurn | kRewardLowerModInvertCondition;
+  auto burn_inv_cfg = lower_reward_spec(make_term_spec(burn));
+  check(burn_inv_cfg.has_value(), "burn inverted extension lowers");
+  if (burn_inv_cfg) {
+    const reward::RewardTerm& t = burn_inv_cfg->terms[0];
+    check(reward::validate_reward_config(*burn_inv_cfg) == 0u,
+          "burn inverted config valid");
+    check((t.flags & reward::kRewardInvertCondition) != 0u,
+          "burn invert device flag set");
+    reward::RewardSnapshot snap{};
+    snap.cars[0].boost = 50.f;
+    snap.history.prev_boost[0] = 50.f;
+    near(eval(*burn_inv_cfg, snap).blue, -0.015f, 1e-7f,
+         "burn inverted triggers without burn");
+    snap.cars[0].boost = 20.f;
+    snap.history.prev_boost[0] = 50.f;
+    snap.ball.pos[1] = 5000.f;
+    near(eval(*burn_inv_cfg, snap).blue, 0.f, 0.f,
+         "burn inverted suppresses burning far");
+  }
+  RewardTerm aerial =
+      make_reward_term(RewardKind::kTouchEvent, RewardTarget::kBoth, 2.f);
+  aerial.modifier_mask = kRewardModAerial | kRewardModDirection;
+  aerial.params = {250.f, 1400.f, 1.2f, 0.4f, 0.5f, 2300.f, 0.15f, 0.f};
+  auto aerial_plain = lower_reward_spec(make_term_spec(aerial));
+  aerial.modifier_mask |= kRewardLowerModTouchSnapshot;
+  auto aerial_snap = lower_reward_spec(make_term_spec(aerial));
+  check(aerial_plain.has_value() && aerial_snap.has_value(),
+        "touch snapshot extension lowers");
+  if (aerial_plain && aerial_snap) {
+    const reward::RewardTerm& plain = aerial_plain->terms[0];
+    const reward::RewardTerm& forced = aerial_snap->terms[0];
+    check(reward::validate_reward_config(*aerial_snap) == 0u,
+          "touch snapshot config valid");
+    check((plain.flags & reward::kRewardTouchSnapshot) == 0u,
+          "touch default does not force snapshot");
+    check((forced.flags & reward::kRewardTouchSnapshot) != 0u,
+          "touch snapshot extension sets device flag");
+    reward::RewardSnapshot snap{};
+    snap.cars[0].boost = 80.f;
+    snap.history.prev_boost[0] = 50.f;
+    snap.ball.pos[2] = 100.f;
+    snap.events.touch[0] = 1u;
+    snap.events.touch_state_mask = 1u;
+    snap.events.touch_max_ball_z[0] = 800.f;
+    snap.events.touch_ball_pos[0][1] = 0.f;
+    snap.events.touch_ball_pos[0][2] = 800.f;
+    snap.events.touch_ball_vel[0][1] = 0.f;
+    const float h = (800.f - 250.f) / 1400.f;
+    near(eval(*aerial_plain, snap).blue, 0.15f + 2.f * (0.4f + h) * 0.5f,
+         1e-5f, "touch default uses step touch state");
+    near(eval(*aerial_snap, snap).blue, 0.15f, 1e-6f,
+         "touch snapshot extension uses current snapshot");
+  }
+  RewardTerm zone =
+      make_reward_term(RewardKind::kZonePosition, RewardTarget::kBoth, 0.004f);
+  zone.modifier_mask = kRewardModOwnHalf | kRewardModGoalSide |
+                       kRewardLowerModInvertCondition;
+  zone.params[0] = 800.f;
+  auto zone_inv = lower_reward_spec(make_term_spec(zone));
+  check(zone_inv.has_value() &&
+            (zone_inv->terms[0].flags & reward::kRewardInvertCondition) != 0u,
+        "zone invert extension lowers");
+  if (zone_inv) {
+    check(reward::validate_reward_config(*zone_inv) == 0u,
+          "zone inverted config valid");
+    reward::RewardSnapshot snap{};
+    snap.ball.pos[1] = -900.f;
+    snap.cars[0].pos[1] = -1000.f;
+    near(eval(*zone_inv, snap).blue, 0.f, 0.f,
+         "zone inverted suppresses matching blue");
+    snap.ball.pos[1] = 0.f;
+    near(eval(*zone_inv, snap).blue, 0.004f, 1e-7f,
+         "zone inverted rewards nonmatching blue");
+  }
+  RewardTerm whiff =
+      make_reward_term(RewardKind::kSlowBallWhiff, RewardTarget::kBoth, -0.35f);
+  whiff.params = {450.f, 220.f, 350.f, 900.f, 0.f, 0.f, 0.f, 0.f};
+  whiff.modifier_mask = kRewardLowerModInvertCondition;
+  auto whiff_inv = lower_reward_spec(make_term_spec(whiff));
+  check(whiff_inv.has_value() &&
+            (whiff_inv->terms[0].flags & reward::kRewardInvertCondition) != 0u,
+        "whiff invert extension lowers");
+  if (whiff_inv) {
+    check(reward::validate_reward_config(*whiff_inv) == 0u,
+          "whiff inverted config valid");
+    reward::RewardSnapshot snap{};
+    snap.ball.pos[2] = 100.f;
+    snap.ball.vel[0] = 100.f;
+    snap.cars[0].is_flipping = 1u;
+    snap.cars[0].pos[0] = 800.f;
+    snap.cars[0].pos[2] = 100.f;
+    snap.cars[1].pos[0] = 300.f;
+    snap.cars[1].pos[2] = 100.f;
+    near(eval(*whiff_inv, snap).blue, 0.f, 0.f,
+         "whiff inverted suppresses whiff");
+    snap.ball.pos[2] = 500.f;
+    near(eval(*whiff_inv, snap).blue, -0.35f, 1e-7f,
+         "whiff inverted rewards non-whiff");
+  }
+  RewardTerm event =
+      make_reward_term(RewardKind::kEventCount, RewardTarget::kBoth, 0.5f);
+  event.modifier_mask = kRewardModEventEdge;
+  event.params[0] = 2.f;
+  event.params[1] = 1.f;
+  auto event_count_inv = lower_reward_spec(make_term_spec(event));
+  check(event_count_inv.has_value(), "event flag still lowers");
+  event.modifier_mask = kRewardLowerModInvertCondition;
+  event.params[0] = 0.f;
+  event.params[1] = 0.f;
+  expect_error(lower_reward_spec(make_term_spec(event)),
+               SpecErrorCode::kInvalidRewardMask,
+               "event count invert extension rejected");
+  event.modifier_mask = kRewardModEventEdge | kRewardLowerModInvertCondition;
+  event.params[0] = 2.f;
+  event.params[1] = 1.f;
+  auto event_inv = lower_reward_spec(make_term_spec(event));
+  check(event_inv.has_value() &&
+            (event_inv->terms[0].flags & reward::kRewardInvertCondition) != 0u,
+        "event flag invert extension lowers");
+  if (event_inv) {
+    check(reward::validate_reward_config(*event_inv) == 0u,
+          "event flag inverted config valid");
+    reward::RewardSnapshot snap{};
+    snap.events.demo[1] = 1u;
+    near(eval(*event_inv, snap).orange, 0.f, 0.f,
+         "event flag inverted suppresses met");
+    snap.events.demo[1] = 0u;
+    near(eval(*event_inv, snap).orange, 0.5f, 1e-6f,
+         "event flag inverted rewards unmet orange");
+  }
+  RewardTerm distance = make_reward_term(RewardKind::kDistanceCondition,
+                                         RewardTarget::kBoth, 2.f);
+  distance.params[0] = 300.f;
+  distance.params[1] = static_cast<float>(reward::kRewardCompareLessEqual);
+  distance.params[2] = static_cast<float>(reward::kRewardDistanceCarBall);
+  distance.modifier_mask = kRewardLowerModInvertCondition;
+  auto distance_inv = lower_reward_spec(make_term_spec(distance));
+  check(distance_inv.has_value() &&
+            (distance_inv->terms[0].flags & reward::kRewardInvertCondition) !=
+                0u,
+        "distance invert extension lowers");
+  if (distance_inv) {
+    check(reward::validate_reward_config(*distance_inv) == 0u,
+          "distance inverted config valid");
+    reward::RewardSnapshot snap{};
+    snap.cars[0].pos[0] = 300.f;
+    near(eval(*distance_inv, snap).blue, 0.f, 0.f,
+         "distance inverted suppresses match");
+  }
+}
+
+void test_extended_pickup_conditions() {
+  RewardTerm pickup =
+      make_reward_term(RewardKind::kBoostPickup, RewardTarget::kBoth, 0.15f);
+  pickup.params[0] = 100.f;
+  auto make_pickup_snap = []() {
+    reward::RewardSnapshot snap{};
+    snap.cars[0].boost = 80.f;
+    snap.cars[1].boost = 60.f;
+    snap.history.prev_boost[0] = 50.f;
+    snap.history.prev_boost[1] = 50.f;
+    return snap;
+  };
+  RewardTerm speed = pickup;
+  speed.conditions.push_back(
+      make_reward_condition(RewardConditionKind::kBallSpeedAbove, 4.f));
+  auto speed_cfg = lower_reward_spec(make_term_spec(speed));
+  check(speed_cfg.has_value(), "pickup ball speed above lowers");
+  if (speed_cfg) {
+    const reward::RewardTerm& t = speed_cfg->terms[0];
+    check(reward::validate_reward_config(*speed_cfg) == 0u,
+          "pickup ball speed above config valid");
+    check((t.flags & reward::kRewardConditionSourceMask) ==
+              (reward::kRewardConditionBallVel
+               << reward::kRewardConditionSourceShift),
+          "pickup ball speed uses ball velocity source");
+    check(t.p[reward::kPickupConditionAxisParam] ==
+              static_cast<float>(reward::kRewardConditionSpeedAxis),
+          "pickup ball speed maps magnitude axis");
+    check((t.flags & reward::kRewardInvertCondition) == 0u,
+          "pickup ball speed above not inverted");
+    reward::RewardSnapshot snap = make_pickup_snap();
+    snap.ball.vel[0] = 3.f;
+    snap.ball.vel[1] = 4.f;
+    const Pair p = eval(*speed_cfg, snap);
+    near(p.blue, 0.045f, 1e-6f, "pickup ball speed above blue pass");
+    near(p.orange, 0.015f, 1e-6f, "pickup ball speed above orange pass");
+    snap.ball.vel[0] = -2.f;
+    snap.ball.vel[1] = 1.f;
+    const Pair fail = eval(*speed_cfg, snap);
+    near(fail.blue, 0.f, 0.f, "pickup ball speed above slow blue");
+    near(fail.orange, 0.f, 0.f, "pickup ball speed above slow orange");
+  }
+  RewardTerm below = pickup;
+  below.conditions.push_back(
+      make_reward_condition(RewardConditionKind::kBallSpeedBelow, 5.f));
+  auto below_cfg = lower_reward_spec(make_term_spec(below));
+  check(below_cfg.has_value(), "pickup ball speed below lowers");
+  if (below_cfg) {
+    const reward::RewardTerm& t = below_cfg->terms[0];
+    check(reward::validate_reward_config(*below_cfg) == 0u,
+          "pickup ball speed below config valid");
+    check((t.flags & reward::kRewardInvertCondition) != 0u,
+          "pickup ball speed below inverted");
+    reward::RewardSnapshot snap = make_pickup_snap();
+    snap.ball.vel[0] = 3.f;
+    snap.ball.vel[1] = 4.f;
+    const Pair boundary = eval(*below_cfg, snap);
+    near(boundary.blue, 0.f, 0.f, "pickup ball speed below boundary blue");
+    near(boundary.orange, 0.f, 0.f, "pickup ball speed below boundary orange");
+    snap.ball.vel[0] = 3.f;
+    snap.ball.vel[1] = 3.f;
+    snap.ball.vel[2] = 0.f;
+    const Pair pass = eval(*below_cfg, snap);
+    near(pass.blue, 0.045f, 1e-6f, "pickup ball speed below slow blue");
+    near(pass.orange, 0.015f, 1e-6f, "pickup ball speed below slow orange");
+  }
+  RewardTerm flip = pickup;
+  flip.conditions.push_back(
+      make_reward_condition(RewardConditionKind::kCarIsFlipping, 123.f));
+  auto flip_cfg = lower_reward_spec(make_term_spec(flip));
+  check(flip_cfg.has_value(), "pickup car flipping condition lowers");
+  if (flip_cfg) {
+    check(reward::validate_reward_config(*flip_cfg) == 0u,
+          "pickup car flipping config valid");
+    reward::RewardSnapshot snap = make_pickup_snap();
+    snap.cars[0].is_flipping = 1u;
+    snap.cars[1].is_flipping = 0u;
+    const Pair p = eval(*flip_cfg, snap);
+    near(p.blue, 0.045f, 1e-6f, "pickup car flipping blue pass");
+    near(p.orange, 0.f, 0.f, "pickup car flipping orange fail");
+  }
+  RewardTerm touched = pickup;
+  touched.conditions.push_back(
+      make_reward_condition(RewardConditionKind::kTouchedBall));
+  auto touched_cfg = lower_reward_spec(make_term_spec(touched));
+  check(touched_cfg.has_value(), "pickup touched ball condition lowers");
+  if (touched_cfg) {
+    check(reward::validate_reward_config(*touched_cfg) == 0u,
+          "pickup touched ball config valid");
+    reward::RewardSnapshot snap = make_pickup_snap();
+    snap.events.touch[0] = 2u;
+    snap.events.touch[1] = 0u;
+    const Pair p = eval(*touched_cfg, snap);
+    near(p.blue, 0.045f, 1e-6f, "pickup touched blue pass");
+    near(p.orange, 0.f, 0.f, "pickup touched orange fail");
+  }
+  RewardTerm no_touch = pickup;
+  no_touch.conditions.push_back(
+      make_reward_condition(RewardConditionKind::kNoTouch));
+  auto no_touch_cfg = lower_reward_spec(make_term_spec(no_touch));
+  check(no_touch_cfg.has_value(), "pickup no touch condition lowers");
+  if (no_touch_cfg) {
+    check(reward::validate_reward_config(*no_touch_cfg) == 0u,
+          "pickup no touch config valid");
+    reward::RewardSnapshot snap = make_pickup_snap();
+    snap.events.touch[0] = 1u;
+    snap.events.touch[1] = 0u;
+    const Pair p = eval(*no_touch_cfg, snap);
+    near(p.blue, 0.f, 0.f, "pickup no touch blue fail");
+    near(p.orange, 0.015f, 1e-6f, "pickup no touch orange pass");
+  }
+  RewardTerm no_cond = pickup;
+  no_cond.modifier_mask = kRewardLowerModInvertCondition;
+  expect_error(lower_reward_spec(make_term_spec(no_cond)),
+               SpecErrorCode::kInvalidRewardCondition,
+               "pickup invert extension without condition rejected");
+  RewardTerm inv_above = pickup;
+  inv_above.modifier_mask = kRewardLowerModInvertCondition;
+  inv_above.conditions.push_back(
+      make_reward_condition(RewardConditionKind::kBallAboveHeight, 500.f));
+  auto inv_above_cfg = lower_reward_spec(make_term_spec(inv_above));
+  check(inv_above_cfg.has_value(), "pickup inverted above condition lowers");
+  if (inv_above_cfg) {
+    const reward::RewardTerm& t = inv_above_cfg->terms[0];
+    check(reward::validate_reward_config(*inv_above_cfg) == 0u,
+          "pickup inverted above config valid");
+    check((t.flags & reward::kRewardInvertCondition) != 0u,
+          "pickup invert extension toggles above to below");
+    reward::RewardSnapshot snap = make_pickup_snap();
+    snap.ball.pos[2] = 499.f;
+    near(eval(*inv_above_cfg, snap).blue, 0.045f, 1e-6f,
+         "pickup inverted above passes below");
+    snap.ball.pos[2] = 500.f;
+    near(eval(*inv_above_cfg, snap).blue, 0.f, 0.f,
+         "pickup inverted above boundary fails");
+  }
+  RewardTerm inv_below = pickup;
+  inv_below.modifier_mask = kRewardLowerModInvertCondition;
+  inv_below.conditions.push_back(
+      make_reward_condition(RewardConditionKind::kBallBelowHeight, 500.f));
+  auto inv_below_cfg = lower_reward_spec(make_term_spec(inv_below));
+  check(inv_below_cfg.has_value(), "pickup inverted below condition lowers");
+  if (inv_below_cfg) {
+    const reward::RewardTerm& t = inv_below_cfg->terms[0];
+    check((t.flags & reward::kRewardInvertCondition) == 0u,
+          "pickup invert extension toggles below to above");
+    reward::RewardSnapshot snap = make_pickup_snap();
+    snap.ball.pos[2] = 500.f;
+    near(eval(*inv_below_cfg, snap).blue, 0.045f, 1e-6f,
+         "pickup inverted below boundary passes");
+  }
+  RewardTerm oriented = pickup;
+  oriented.modifier_mask = kRewardLowerModTeamOrient;
+  oriented.conditions.push_back(
+      make_reward_condition(RewardConditionKind::kBallAboveHeight, 500.f));
+  auto oriented_cfg = lower_reward_spec(make_term_spec(oriented));
+  check(oriented_cfg.has_value() &&
+            (oriented_cfg->terms[0].flags & reward::kRewardTeamOrient) != 0u,
+        "pickup team orientation extension lowers");
+  if (oriented_cfg) {
+    check(reward::validate_reward_config(*oriented_cfg) == 0u,
+          "pickup oriented config valid");
+  }
+  const RewardConditionKind unsupported[2] = {
+      RewardConditionKind::kCarAirborne, RewardConditionKind::kCarOnGround};
+  for (RewardConditionKind kind : unsupported) {
+    RewardTerm bad = pickup;
+    bad.conditions.push_back(make_reward_condition(kind));
+    expect_error(lower_reward_spec(make_term_spec(bad)),
+                 SpecErrorCode::kInvalidRewardCondition,
+                 "pickup unsupported condition kind rejected");
+  }
+}
+
+void test_public_extension_flags() {
+  check(kRewardModActionAbsolute == (1u << 16), "public action absolute bit");
+  check(kRewardModTeamOrient == (1u << 17), "public team orient bit");
+  check(kRewardModInvertCondition == (1u << 18),
+        "public invert condition bit");
+  check(kRewardModTouchSnapshot == (1u << 19),
+        "public touch snapshot bit");
+  check(kRewardLowerModActionAbsolute == kRewardModActionAbsolute,
+        "lower action absolute alias matches host flag");
+  check(kRewardLowerModTeamOrient == kRewardModTeamOrient,
+        "lower team orient alias matches host flag");
+  check(kRewardLowerModInvertCondition == kRewardModInvertCondition,
+        "lower invert condition alias matches host flag");
+  check(kRewardLowerModTouchSnapshot == kRewardModTouchSnapshot,
+        "lower touch snapshot alias matches host flag");
+  check(kRewardLowerModifierMask == 0xF0000u,
+        "lower extension mask equals four public bits");
+  check((kAllRewardModifiers & kRewardLowerModifierMask) ==
+            kRewardLowerModifierMask,
+        "host known mask includes lower extension bits");
+  check(kAllRewardModifiers == 0xF00FFu, "host known mask value");
+
+  RewardTerm action =
+      make_reward_term(RewardKind::kActionCost, RewardTarget::kBoth, -2.f);
+  action.params[0] = 4.f;
+  action.params[1] = 0.f;
+  action.modifier_mask = kRewardModActionAbsolute;
+  RewardSpec action_spec = make_term_spec(action);
+  check(validate_reward_spec(action_spec).has_value(),
+        "host validator accepts public action absolute");
+  auto action_cfg = lower_reward_spec(action_spec);
+  check(action_cfg.has_value(), "public action absolute lowers");
+  if (action_cfg) {
+    const reward::RewardTerm& t = action_cfg->terms[0];
+    check(reward::validate_reward_config(*action_cfg) == 0u,
+          "public action absolute config valid");
+    check(t.kind == reward::kRewardActionCost &&
+              (t.flags & reward::kRewardActionAbsolute) != 0u,
+          "public action absolute sets device flag");
+    reward::RewardSnapshot snap{};
+    snap.history.prev_actions[0][4] = -0.3f;
+    snap.history.prev_actions[1][4] = 0.25f;
+    const Pair p = eval(*action_cfg, snap);
+    near(p.blue, -0.6f, 1e-6f, "public action absolute blue penalty");
+    near(p.orange, -0.5f, 1e-6f, "public action absolute orange penalty");
+  }
+  const uint32_t action_bad_masks[] = {
+      kRewardModInvertCondition, kRewardModActionAbsolute |
+                                      kRewardModInvertCondition,
+      kRewardModTeamOrient, kRewardModActionAbsolute | kRewardModTeamOrient,
+      kRewardModTouchSnapshot,
+      kRewardModActionAbsolute | kRewardModTouchSnapshot};
+  for (uint32_t mask : action_bad_masks) {
+    action.modifier_mask = mask;
+    expect_error(lower_reward_spec(make_term_spec(action)),
+                 SpecErrorCode::kInvalidRewardMask,
+                 "action cost rejects non-absolute public flags");
+  }
+  for (int32_t kind = 0;
+       kind <= static_cast<int32_t>(RewardKind::kActionCost); ++kind) {
+    if (static_cast<RewardKind>(kind) == RewardKind::kActionCost) continue;
+    RewardTerm wrong = make_reward_term(static_cast<RewardKind>(kind),
+                                        RewardTarget::kBoth, -1.f);
+    wrong.modifier_mask = kRewardModActionAbsolute;
+    expect_error(lower_reward_spec(make_term_spec(wrong)),
+                 SpecErrorCode::kInvalidRewardMask,
+                 "action absolute rejected on other reward kinds");
+  }
+
+  RewardTerm pickup =
+      make_reward_term(RewardKind::kBoostPickup, RewardTarget::kBoth, 0.15f);
+  pickup.params[0] = 100.f;
+  pickup.conditions.push_back(
+      make_reward_condition(RewardConditionKind::kBallSpeedBelow, 5.f));
+  pickup.modifier_mask = kRewardModTeamOrient;
+  RewardSpec pickup_spec = make_term_spec(pickup);
+  check(validate_reward_spec(pickup_spec).has_value(),
+        "host validator accepts public team orient");
+  auto pickup_orient = lower_reward_spec(pickup_spec);
+  check(pickup_orient.has_value() &&
+            (pickup_orient->terms[0].flags & reward::kRewardTeamOrient) != 0u,
+        "public team orient lowers on pickup");
+  if (pickup_orient) {
+    check(reward::validate_reward_config(*pickup_orient) == 0u,
+          "public oriented pickup config valid");
+    reward::RewardSnapshot snap{};
+    snap.cars[0].boost = 80.f;
+    snap.cars[1].boost = 60.f;
+    snap.history.prev_boost[0] = 50.f;
+    snap.history.prev_boost[1] = 50.f;
+    snap.ball.vel[0] = 3.f;
+    near(eval(*pickup_orient, snap).blue, 0.045f, 1e-6f,
+         "public oriented pickup blue eval");
+    near(eval(*pickup_orient, snap).orange, 0.015f, 1e-6f,
+         "public oriented pickup orange eval");
+  }
+  pickup.modifier_mask = kRewardModInvertCondition;
+  RewardSpec inv_no_cond_spec = make_term_spec(pickup);
+  check(validate_reward_spec(inv_no_cond_spec).has_value(),
+        "host validator accepts public invert condition bit");
+  RewardTerm inv_no_cond = pickup;
+  inv_no_cond.conditions.clear();
+  expect_error(lower_reward_spec(make_term_spec(inv_no_cond)),
+               SpecErrorCode::kInvalidRewardCondition,
+               "public invert requires pickup condition");
+  inv_no_cond.conditions.push_back(
+      make_reward_condition(RewardConditionKind::kAlways));
+  expect_error(lower_reward_spec(make_term_spec(inv_no_cond)),
+               SpecErrorCode::kInvalidRewardCondition,
+               "public invert ignores always condition");
+  pickup.modifier_mask =
+      kRewardModTeamOrient | kRewardModInvertCondition;
+  auto pickup_inv = lower_reward_spec(make_term_spec(pickup));
+  check(pickup_inv.has_value(), "public pickup orient plus invert lowers");
+  if (pickup_inv) {
+    const reward::RewardTerm& t = pickup_inv->terms[0];
+    check(reward::validate_reward_config(*pickup_inv) == 0u,
+          "public inverted oriented pickup config valid");
+    check((t.flags & reward::kRewardTeamOrient) != 0u,
+          "public pickup invert keeps team orient");
+    check((t.flags & reward::kRewardInvertCondition) == 0u,
+          "public pickup invert toggles below to above");
+    reward::RewardSnapshot snap{};
+    snap.cars[0].boost = 80.f;
+    snap.cars[1].boost = 60.f;
+    snap.history.prev_boost[0] = 50.f;
+    snap.history.prev_boost[1] = 50.f;
+    snap.ball.vel[0] = 5.f;
+    const Pair boundary = eval(*pickup_inv, snap);
+    near(boundary.blue, 0.045f, 1e-6f,
+         "public pickup invert above includes boundary");
+    snap.ball.vel[0] = 4.5f;
+    near(eval(*pickup_inv, snap).blue, 0.f, 0.f,
+         "public pickup invert above suppresses slow ball");
+  }
+  const RewardKind pickup_bad_kinds[] = {
+      RewardKind::kConstant, RewardKind::kGoalEvent,
+      RewardKind::kBallVelocityToGoal, RewardKind::kActionCost};
+  for (RewardKind kind : pickup_bad_kinds) {
+    RewardTerm bad_oriented =
+        make_reward_term(kind, RewardTarget::kBoth, 0.1f);
+    bad_oriented.modifier_mask = kRewardModTeamOrient;
+    expect_error(lower_reward_spec(make_term_spec(bad_oriented)),
+                 SpecErrorCode::kInvalidRewardMask,
+                 "team orient rejected where not representable");
+    RewardTerm bad_inverted = bad_oriented;
+    bad_inverted.modifier_mask = kRewardModInvertCondition;
+    expect_error(lower_reward_spec(make_term_spec(bad_inverted)),
+                 SpecErrorCode::kInvalidRewardMask,
+                 "invert rejected on non-invertible kinds");
+  }
+  RewardTerm touch =
+      make_reward_term(RewardKind::kTouchEvent, RewardTarget::kBoth, 0.2f);
+  touch.modifier_mask = kRewardModTouchSnapshot;
+  RewardSpec touch_spec = make_term_spec(touch);
+  check(validate_reward_spec(touch_spec).has_value(),
+        "host validator accepts public touch snapshot");
+  auto touch_snapshot = lower_reward_spec(touch_spec);
+  check(touch_snapshot.has_value(), "public touch snapshot lowers");
+  if (touch_snapshot) {
+    const reward::RewardTerm& t = touch_snapshot->terms[0];
+    check(reward::validate_reward_config(*touch_snapshot) == 0u,
+          "public touch snapshot config valid");
+    check(t.kind == reward::kRewardTouchEvent &&
+              (t.flags & reward::kRewardTouchSnapshot) != 0u,
+          "public touch snapshot sets device flag");
+    reward::RewardSnapshot snap{};
+    snap.events.touch[0] = 1u;
+    snap.events.touch_state_mask = 1u;
+    snap.events.touch_max_ball_z[0] = 900.f;
+    near(eval(*touch_snapshot, snap).blue, 0.2f, 1e-6f,
+         "public touch snapshot base touch eval");
+  }
+  StepperSpec touch_stepper;
+  touch_stepper.reward = touch_spec;
+  touch_stepper.max_episode_steps = 5;
+  touch_stepper.max_steps_since_touch = 3;
+  touch_stepper.ticks_per_step = 8;
+  auto touch_stepper_cfg = lower_stepper_reward(touch_stepper);
+  check(touch_stepper_cfg.has_value() &&
+            (touch_stepper_cfg->terms[0].flags &
+             reward::kRewardTouchSnapshot) != 0u,
+        "stepper keeps public touch snapshot flag");
+  for (int32_t kind = 0;
+       kind <= static_cast<int32_t>(RewardKind::kActionCost); ++kind) {
+    if (static_cast<RewardKind>(kind) == RewardKind::kTouchEvent) continue;
+    RewardTerm wrong = make_reward_term(static_cast<RewardKind>(kind),
+                                        RewardTarget::kBoth, 0.1f);
+    wrong.modifier_mask = kRewardModTouchSnapshot;
+    expect_error(lower_reward_spec(make_term_spec(wrong)),
+                 SpecErrorCode::kInvalidRewardMask,
+                 "touch snapshot rejected on non-touch rewards");
+  }
+  for (int32_t kind = 0;
+       kind <= static_cast<int32_t>(RewardKind::kActionCost); ++kind) {
+    RewardTerm wrong = make_reward_term(static_cast<RewardKind>(kind),
+                                        RewardTarget::kBoth, 0.1f);
+    wrong.modifier_mask = kRewardModInvertCondition;
+    RewardSpec wrong_spec = make_term_spec(wrong);
+    check(validate_reward_spec(wrong_spec).has_value(),
+          "host validator accepts invert bit for all kinds");
+  }
+}
+
 void test_dense_example_lowers() {
   auto cfg = lower_reward_spec(make_dense_shaping_example());
   check(cfg.has_value(), "dense shaping example lowers");
@@ -849,6 +1511,8 @@ bool range_near(reset::ResetRange range, float lo, float hi) {
 
 void test_default_reset_lowering() {
   const ResetSpec spec = make_default_reset_spec();
+  check(spec.scenarios.size() == 5,
+        "default host reset spec keeps five scenarios");
   check(validate_reset_spec(spec).has_value(), "default reset spec valid");
   auto lowered = lower_reset_spec(spec);
   check(lowered.has_value(), "default reset spec lowers");
@@ -858,11 +1522,18 @@ void test_default_reset_lowering() {
     return;
   }
   const reset::ResetConfig ref = reset::make_reset_config();
+  check(ref.num_scenarios == 6 &&
+            ref.scenarios[5].kind == reset::ResetScenarioKind::RoofBall &&
+            near_f(ref.scenarios[5].weight, 0.f),
+        "device reference config appends zero-weight roof ball slot");
+  reset::ResetConfig expected = ref;
+  expected.num_scenarios = 5;
+  expected.scenarios[5] = reset::ResetScenarioParams{};
   const reset::DeviceResetParams ref_params =
-      reset::make_device_reset_params(ref);
-  check(lowered->config.num_scenarios == ref.num_scenarios,
+      reset::make_device_reset_params(expected);
+  check(lowered->config.num_scenarios == expected.num_scenarios,
         "default scenario count");
-  check(std::memcmp(&lowered->config, &ref, sizeof(ref)) == 0,
+  check(std::memcmp(&lowered->config, &expected, sizeof(expected)) == 0,
         "default reset config matches reference bitwise");
   check(std::memcmp(&lowered->params, &ref_params, sizeof(ref_params)) == 0,
         "default device reset params match reference bitwise");
@@ -873,6 +1544,8 @@ void test_default_reset_lowering() {
   near(lowered->params.weights[2], 0.20f, 1e-6f, "default backboard weight");
   near(lowered->params.weights[3], 0.15f, 1e-6f, "default slow weight");
   near(lowered->params.weights[4], 0.15f, 1e-6f, "default corner weight");
+  near(lowered->params.weights[5], 0.f, 1e-6f,
+       "default roof slot weight stays zero");
   for (uint32_t seed = 1; seed <= 80; ++seed) {
     env::Arena1v1 a;
     env::Arena1v1 b;
@@ -962,14 +1635,64 @@ void test_curriculum_and_custom_reset_lowering() {
   ResetSpec roof_spec;
   roof_spec.scenarios.push_back(
       make_reset_scenario("roof", ResetKind::kRoofBall, 1.f));
-  expect_error(lower_reset_spec(roof_spec), SpecErrorCode::kInvalidResetKind,
-               "roof ball reset explicitly unsupported");
+  auto roof_lower = lower_reset_spec(roof_spec);
+  check(roof_lower.has_value(), "roof ball reset lowers");
+  if (roof_lower) {
+    reset::ResetScenarioParams expected = reset::reset_roof_ball_defaults();
+    expected.weight = 1.f;
+    check(roof_lower->config.num_scenarios == 1,
+          "roof ball lowers to one scenario slot");
+    check(std::memcmp(&roof_lower->config.scenarios[0], &expected,
+                      sizeof(expected)) == 0,
+          "roof ball lowered params match reference branch defaults");
+    check(roof_lower->config.scenarios[0].kind ==
+                  reset::ResetScenarioKind::RoofBall &&
+              near_f(roof_lower->params.kickoff_weight, 0.f) &&
+              near_f(roof_lower->params.weights[0], 1.f) &&
+              roof_lower->params.scenarios[0].kind ==
+                  reset::ResetScenarioKind::RoofBall,
+          "roof ball lowered config and mutable weight slot");
+    check(reset::validate_device_reset_params(roof_lower->config,
+                                              roof_lower->params),
+          "roof ball lowered reset validates");
+    bool roof_ok = true;
+    for (uint32_t seed = 1; seed <= 128; ++seed) {
+      env::Arena1v1 a;
+      const reset::ResetScenarioKind kind =
+          reset::reset_arena(a, roof_lower->config, roof_lower->params, seed);
+      const Vec3 bp = a.ball.pos * kBtToUu;
+      const Vec3 bv = a.ball.vel * kBtToUu;
+      if (kind != reset::ResetScenarioKind::RoofBall) roof_ok = false;
+      if (!(bp.x >= -2200.f - 1e-2f && bp.x <= 2200.f + 1e-2f &&
+            bp.y >= -2600.f - 1e-2f && bp.y <= 2600.f + 1e-2f &&
+            bp.z >= 260.f - 1e-2f && bp.z <= 520.f + 1e-2f &&
+            bv.x >= -150.f - 1e-2f && bv.x <= 150.f + 1e-2f &&
+            bv.y >= -150.f - 1e-2f && bv.y <= 150.f + 1e-2f &&
+            bv.z >= -120.f - 1e-2f && bv.z <= 180.f + 1e-2f)) {
+        roof_ok = false;
+      }
+      for (int32_t k = 0; k < 2; ++k) {
+        const Vec3 cp = a.cars[k].pos * kBtToUu;
+        if (!std::isfinite(cp.x) || !std::isfinite(cp.y) ||
+            !std::isfinite(cp.z) || !std::isfinite(a.cars[k].boost) ||
+            a.cars[k].boost < 10.f - 1e-3f ||
+            a.cars[k].boost > 80.f + 1e-3f) {
+          roof_ok = false;
+        }
+      }
+      if (!roof_ok) break;
+    }
+    check(roof_ok, "roof ball lowered resets stay in reference ranges");
+  }
+  ResetSpec roof_extra = roof_spec;
+  roof_extra.scenarios[0].params[0] = 1.f;
+  expect_error(lower_reset_spec(roof_extra), SpecErrorCode::kInvalidResetKind,
+               "roof ball rejects unmapped nonzero parameter");
   ResetSpec bad_extra;
-  ResetScenario aerial = make_reset_scenario("aerial", ResetKind::kAerial, 1.f);
-  aerial.params[0] = 0.4f;
-  aerial.params[1] = 3750.f;
-  aerial.params[2] = 0.25f;
-  bad_extra.scenarios.push_back(aerial);
+  ResetScenario slow_extra =
+      make_reset_scenario("slow_ball", ResetKind::kSlowBall, 1.f);
+  slow_extra.params[kResetParamSlowBallDefenderBoost + 1] = 0.25f;
+  bad_extra.scenarios.push_back(slow_extra);
   expect_error(lower_reset_spec(bad_extra), SpecErrorCode::kInvalidResetKind,
                "unsupported extra reset parameter errors");
   ResetSpec bad_prob;
@@ -1032,6 +1755,236 @@ void test_curriculum_and_custom_reset_lowering() {
               std::memcmp(&a, &ref, sizeof(a)) == 0,
           "empty reset falls back to deterministic kickoff");
   }
+}
+
+void test_reset_optional_param_mapping() {
+  check(kResetParamAerialModeProbability == 0 &&
+            kResetParamAerialWallXUpper == 1 &&
+            kResetParamAerialAltBallPosY == 2 &&
+            kResetParamAerialCarBoost == 15,
+        "aerial reset param index constants stable");
+  check(kResetParamBackboardBallPosYUpper == 0 &&
+            kResetParamBackboardDefenderBoost == 12 &&
+            kResetParamSlowBallVelYUpper == 0 &&
+            kResetParamSlowBallDefenderBoost == 10 &&
+            kResetParamCornerModeProbability == 0 &&
+            kResetParamCornerSignProbability == 1 &&
+            kResetParamCornerCarBoost == 15,
+        "backboard slow corner reset param index constants stable");
+  ResetSpec aerial_spec;
+  ResetScenario aerial =
+      make_reset_scenario("aerial", ResetKind::kAerial, 1.f);
+  aerial.params[kResetParamAerialAltBallPosY] = 0.25f;
+  aerial.params[kResetParamAerialAltBallPosZ] = 900.f;
+  aerial.params[kResetParamAerialAltBallVelX] = 300.f;
+  aerial.params[kResetParamAerialAltBallVelY] = -200.f;
+  aerial.params[kResetParamAerialAltBallVelZ] = 400.f;
+  aerial.params[kResetParamAerialBallPosX] = -1000.f;
+  aerial.params[kResetParamAerialBallPosY] = 500.f;
+  aerial.params[kResetParamAerialBallPosZ] = 800.f;
+  aerial.params[kResetParamAerialBallVelX] = -50.f;
+  aerial.params[kResetParamAerialBallVelY] = 60.f;
+  aerial.params[kResetParamAerialBallVelZ] = 120.f;
+  aerial.params[kResetParamAerialCarOffsetX] = -100.f;
+  aerial.params[kResetParamAerialCarOffsetY] = 1000.f;
+  aerial.params[kResetParamAerialCarBoost] = 75.f;
+  aerial_spec.scenarios.push_back(aerial);
+  auto aerial_lower = lower_reset_spec(aerial_spec);
+  check(aerial_lower.has_value(), "aerial trailing params lower");
+  if (aerial_lower) {
+    const reset::ResetScenarioParams& p = aerial_lower->config.scenarios[0];
+    check(p.mode_probability == 0.f &&
+              range_near(p.alt_ball_pos_x, 0.f, 0.f),
+          "aerial legacy zero params keep old behavior");
+    check(range_near(p.alt_ball_pos_y, 0.25f, 0.25f) &&
+              range_near(p.alt_ball_pos_z, 900.f, 900.f) &&
+              range_near(p.alt_ball_vel_x, 300.f, 300.f) &&
+              range_near(p.alt_ball_vel_y, -200.f, -200.f) &&
+              range_near(p.alt_ball_vel_z, 400.f, 400.f),
+          "aerial alt overrides map to point ranges");
+    check(range_near(p.ball_pos_x, -1000.f, -1000.f) &&
+              range_near(p.ball_pos_y, 500.f, 500.f) &&
+              range_near(p.ball_pos_z, 800.f, 800.f) &&
+              range_near(p.ball_vel_x, -50.f, -50.f) &&
+              range_near(p.ball_vel_y, 60.f, 60.f) &&
+              range_near(p.ball_vel_z, 120.f, 120.f),
+          "aerial base ball overrides map to point ranges");
+    check(range_near(p.car_offset_x, -100.f, -100.f) &&
+              range_near(p.car_offset_y, 1000.f, 1000.f) &&
+              range_near(p.car_boost, 75.f, 75.f) &&
+              range_near(p.car_speed, 600.f, 600.f),
+          "aerial car overrides map and car_speed stays default");
+  }
+  ResetScenario bad_aerial = aerial;
+  bad_aerial.params[kResetParamAerialAltBallVelX] = -1.f;
+  aerial_spec.scenarios[0] = bad_aerial;
+  expect_error(lower_reset_spec(aerial_spec), SpecErrorCode::kInvalidResetKind,
+               "aerial mapped param rejects out of range value");
+  bad_aerial = aerial;
+  bad_aerial.params[kResetParamAerialCarBoost] = 101.f;
+  aerial_spec.scenarios[0] = bad_aerial;
+  expect_error(lower_reset_spec(aerial_spec), SpecErrorCode::kInvalidResetKind,
+               "aerial boost override rejects out of range value");
+
+  ResetSpec backboard_spec;
+  ResetScenario backboard =
+      make_reset_scenario("backboard", ResetKind::kBackboard, 1.f);
+  backboard.params[kResetParamBackboardBallPosYUpper] = 3600.f;
+  backboard.params[kResetParamBackboardBallPosX] = -500.f;
+  backboard.params[kResetParamBackboardBallPosZ] = 1200.f;
+  backboard.params[kResetParamBackboardBallVelX] = 100.f;
+  backboard.params[kResetParamBackboardBallVelY] = 900.f;
+  backboard.params[kResetParamBackboardBallVelZ] = 50.f;
+  backboard.params[kResetParamBackboardCarOffsetX] = -200.f;
+  backboard.params[kResetParamBackboardCarOffsetY] = 1200.f;
+  backboard.params[kResetParamBackboardCarSpeed] = 800.f;
+  backboard.params[kResetParamBackboardCarBoost] = 80.f;
+  backboard.params[kResetParamBackboardDefenderRangeX] = -700.f;
+  backboard.params[kResetParamBackboardDefenderRangeY] = 4500.f;
+  backboard.params[kResetParamBackboardDefenderBoost] = 70.f;
+  backboard_spec.scenarios.push_back(backboard);
+  auto backboard_lower = lower_reset_spec(backboard_spec);
+  check(backboard_lower.has_value(), "backboard trailing params lower");
+  if (backboard_lower) {
+    const reset::ResetScenarioParams& p = backboard_lower->config.scenarios[0];
+    check(range_near(p.ball_pos_y, 2200.f, 3600.f),
+          "backboard legacy upper bound unchanged");
+    check(range_near(p.ball_pos_x, -500.f, -500.f) &&
+              range_near(p.ball_pos_z, 1200.f, 1200.f) &&
+              range_near(p.ball_vel_x, 100.f, 100.f) &&
+              range_near(p.ball_vel_y, 900.f, 900.f) &&
+              range_near(p.ball_vel_z, 50.f, 50.f),
+          "backboard ball overrides map to point ranges");
+    check(range_near(p.car_offset_x, -200.f, -200.f) &&
+              range_near(p.car_offset_y, 1200.f, 1200.f) &&
+              range_near(p.car_speed, 800.f, 800.f) &&
+              range_near(p.car_boost, 80.f, 80.f),
+          "backboard car overrides map to point ranges");
+    check(range_near(p.defender_range_x, -700.f, -700.f) &&
+              range_near(p.defender_range_y, 4500.f, 4500.f) &&
+              range_near(p.defender_boost, 70.f, 70.f),
+          "backboard defender overrides map to point ranges");
+  }
+  ResetScenario bad_backboard = backboard;
+  bad_backboard.params[13] = 1.f;
+  backboard_spec.scenarios[0] = bad_backboard;
+  expect_error(lower_reset_spec(backboard_spec),
+               SpecErrorCode::kInvalidResetKind,
+               "backboard rejects unmapped nonzero trailing param");
+  bad_backboard = backboard;
+  bad_backboard.params[kResetParamBackboardDefenderRangeY] = 5000.f;
+  backboard_spec.scenarios[0] = bad_backboard;
+  expect_error(lower_reset_spec(backboard_spec),
+               SpecErrorCode::kInvalidResetKind,
+               "backboard defender y rejects out of range override");
+
+  ResetSpec slow_spec;
+  ResetScenario slow =
+      make_reset_scenario("slow_ball", ResetKind::kSlowBall, 1.f);
+  slow.params[kResetParamSlowBallVelYUpper] = 320.f;
+  slow.params[kResetParamSlowBallPosX] = -1200.f;
+  slow.params[kResetParamSlowBallPosY] = 1500.f;
+  slow.params[kResetParamSlowBallPosZ] = 200.f;
+  slow.params[kResetParamSlowBallVelX] = 100.f;
+  slow.params[kResetParamSlowBallCarOffsetX] = -50.f;
+  slow.params[kResetParamSlowBallCarOffsetY] = 200.f;
+  slow.params[kResetParamSlowBallCarBoost] = 55.f;
+  slow.params[kResetParamSlowBallDefenderRangeX] = -300.f;
+  slow.params[kResetParamSlowBallDefenderRangeY] = 1200.f;
+  slow.params[kResetParamSlowBallDefenderBoost] = 65.f;
+  slow_spec.scenarios.push_back(slow);
+  auto slow_lower = lower_reset_spec(slow_spec);
+  check(slow_lower.has_value(), "slow ball trailing params lower");
+  if (slow_lower) {
+    const reset::ResetScenarioParams& p = slow_lower->config.scenarios[0];
+    check(range_near(p.ball_vel_y, 50.f, 320.f),
+          "slow ball legacy upper bound unchanged");
+    check(range_near(p.ball_pos_x, -1200.f, -1200.f) &&
+              range_near(p.ball_pos_y, 1500.f, 1500.f) &&
+              range_near(p.ball_pos_z, 200.f, 200.f) &&
+              range_near(p.ball_vel_x, 100.f, 100.f),
+          "slow ball ball overrides map to point ranges");
+    check(range_near(p.car_offset_x, -50.f, -50.f) &&
+              range_near(p.car_offset_y, 200.f, 200.f) &&
+              range_near(p.car_boost, 55.f, 55.f),
+          "slow ball car overrides map to point ranges");
+    check(range_near(p.defender_range_x, -300.f, -300.f) &&
+              range_near(p.defender_range_y, 1200.f, 1200.f) &&
+              range_near(p.defender_boost, 65.f, 65.f),
+          "slow ball defender overrides map to point ranges");
+  }
+  ResetScenario bad_slow = slow;
+  bad_slow.params[kResetParamSlowBallDefenderRangeX] = 2000.f;
+  slow_spec.scenarios[0] = bad_slow;
+  expect_error(lower_reset_spec(slow_spec), SpecErrorCode::kInvalidResetKind,
+               "slow ball defender x rejects out of range override");
+  bad_slow = slow;
+  bad_slow.params[11] = 1.f;
+  slow_spec.scenarios[0] = bad_slow;
+  expect_error(lower_reset_spec(slow_spec), SpecErrorCode::kInvalidResetKind,
+               "slow ball rejects unmapped nonzero trailing param");
+
+  ResetSpec corner_spec;
+  ResetScenario corner =
+      make_reset_scenario("corner", ResetKind::kCorner, 1.f);
+  corner.params[kResetParamCornerModeProbability] = 0.65f;
+  corner.params[kResetParamCornerSignProbability] = 0.35f;
+  corner.params[kResetParamCornerAltBallPosX] = 3000.f;
+  corner.params[kResetParamCornerAltBallPosY] = 3600.f;
+  corner.params[kResetParamCornerAltBallPosZ] = 400.f;
+  corner.params[kResetParamCornerAltBallVelX] = 200.f;
+  corner.params[kResetParamCornerAltBallVelY] = 300.f;
+  corner.params[kResetParamCornerAltBallVelZ] = 100.f;
+  corner.params[kResetParamCornerBallPosX] = -1500.f;
+  corner.params[kResetParamCornerBallPosY] = 1800.f;
+  corner.params[kResetParamCornerBallPosZ] = 350.f;
+  corner.params[kResetParamCornerBallVelX] = 180.f;
+  corner.params[kResetParamCornerBallVelY] = -190.f;
+  corner.params[kResetParamCornerBallVelZ] = 140.f;
+  corner.params[kResetParamCornerCarOffsetX] = 80.f;
+  corner.params[kResetParamCornerCarBoost] = 45.f;
+  corner_spec.scenarios.push_back(corner);
+  auto corner_lower = lower_reset_spec(corner_spec);
+  check(corner_lower.has_value(), "corner trailing params lower");
+  if (corner_lower) {
+    const reset::ResetScenarioParams& p = corner_lower->config.scenarios[0];
+    check(near_f(p.mode_probability, 0.65f) &&
+              near_f(p.sign_probability, 0.35f) &&
+              near_f(p.aux_sign_probability, 0.5f),
+          "corner legacy probabilities unchanged");
+    check(range_near(p.alt_ball_pos_x, 3000.f, 3000.f) &&
+              range_near(p.alt_ball_pos_y, 3600.f, 3600.f) &&
+              range_near(p.alt_ball_pos_z, 400.f, 400.f) &&
+              range_near(p.alt_ball_vel_x, 200.f, 200.f) &&
+              range_near(p.alt_ball_vel_y, 300.f, 300.f) &&
+              range_near(p.alt_ball_vel_z, 100.f, 100.f),
+          "corner alt overrides map to point ranges");
+    check(range_near(p.ball_pos_x, -1500.f, -1500.f) &&
+              range_near(p.ball_pos_y, 1800.f, 1800.f) &&
+              range_near(p.ball_pos_z, 350.f, 350.f) &&
+              range_near(p.ball_vel_x, 180.f, 180.f) &&
+              range_near(p.ball_vel_y, -190.f, -190.f) &&
+              range_near(p.ball_vel_z, 140.f, 140.f),
+          "corner base ball overrides map to point ranges");
+    check(range_near(p.car_offset_x, 80.f, 80.f) &&
+              range_near(p.car_boost, 45.f, 45.f) &&
+              range_near(p.car_offset_y, 300.f, 1100.f) &&
+              range_near(p.car_speed, 100.f, 500.f),
+          "corner car overrides map and unmapped car ranges stay default");
+  }
+  ResetScenario bad_corner = corner;
+  bad_corner.params[kResetParamCornerAltBallPosX] = -1.f;
+  corner_spec.scenarios[0] = bad_corner;
+  expect_error(lower_reset_spec(corner_spec), SpecErrorCode::kInvalidResetKind,
+               "corner magnitude override rejects negative value");
+  ResetSpec kickoff_extra;
+  ResetScenario kickoff =
+      make_reset_scenario("kickoff", ResetKind::kKickoff, 1.f);
+  kickoff.params[0] = 1.f;
+  kickoff_extra.scenarios.push_back(kickoff);
+  expect_error(lower_reset_spec(kickoff_extra),
+               SpecErrorCode::kInvalidResetKind,
+               "kickoff still rejects nonzero parameters");
 }
 
 void fill_random_state(env::RlStateSoa& state, int32_t index, Rng& rng) {
@@ -1417,10 +2370,14 @@ int main() {
   test_targets_and_simple_terms();
   test_velocity_touch_pickup_burn_zone_whiff();
   test_event_delta_distance_action();
+  test_extended_modifier_lowering();
+  test_extended_pickup_conditions();
+  test_public_extension_flags();
   test_dense_example_lowers();
   test_stepper_reward_mapping();
   test_default_reset_lowering();
   test_curriculum_and_custom_reset_lowering();
+  test_reset_optional_param_mapping();
   test_snapshot_builder_randomized();
   test_history_store_roundtrip();
   test_initialize_history_from_state();

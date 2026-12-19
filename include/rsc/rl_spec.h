@@ -403,9 +403,17 @@ enum RewardModifier : uint32_t {
   kRewardModBoostBurn = 1u << 5,
   kRewardModFlipWhiff = 1u << 6,
   kRewardModEventEdge = 1u << 7,
+  kRewardModActionAbsolute = 1u << 16,
+  kRewardModTeamOrient = 1u << 17,
+  kRewardModInvertCondition = 1u << 18,
+  kRewardModTouchSnapshot = 1u << 19,
 };
 
-inline constexpr uint32_t kAllRewardModifiers = 0xFFu;
+inline constexpr uint32_t kAllRewardModifiers =
+    static_cast<uint32_t>(kRewardModActionAbsolute) |
+    static_cast<uint32_t>(kRewardModTeamOrient) |
+    static_cast<uint32_t>(kRewardModInvertCondition) |
+    static_cast<uint32_t>(kRewardModTouchSnapshot) | 0xFFu;
 
 struct RewardCondition {
   RewardConditionKind kind = RewardConditionKind::kAlways;

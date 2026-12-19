@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <cmath>
 #include <cstdint>
@@ -16,7 +16,8 @@ enum class ResetScenarioKind : int32_t {
   BackboardAttack = 2,
   SlowBall = 3,
   AwkwardCorner = 4,
-  Count = 5,
+  RoofBall = 5,
+  Count = 6,
 };
 
 constexpr int32_t kResetScenarioKindCount =
@@ -240,6 +241,23 @@ RSC_HD inline ResetScenarioParams reset_corner_defaults() {
   return p;
 }
 
+RSC_HD inline ResetScenarioParams reset_roof_ball_defaults() {
+  ResetScenarioParams p{};
+  p.kind = ResetScenarioKind::RoofBall;
+  p.weight = 0.f;
+  p.ball_pos_x = {-2200.f, 2200.f};
+  p.ball_pos_y = {-2600.f, 2600.f};
+  p.ball_pos_z = {260.f, 520.f};
+  p.ball_vel_x = {-150.f, 150.f};
+  p.ball_vel_y = {-150.f, 150.f};
+  p.ball_vel_z = {-120.f, 180.f};
+  p.car_offset_x = {-600.f, 600.f};
+  p.car_offset_y = {300.f, 1100.f};
+  p.car_speed = {100.f, 500.f};
+  p.car_boost = {10.f, 80.f};
+  return p;
+}
+
 RSC_HD inline ResetConfig make_reset_config() {
   ResetConfig config{};
   config.num_scenarios = kResetScenarioKindCount;
@@ -248,6 +266,7 @@ RSC_HD inline ResetConfig make_reset_config() {
   config.scenarios[2] = reset_backboard_defaults();
   config.scenarios[3] = reset_slow_ball_defaults();
   config.scenarios[4] = reset_corner_defaults();
+  config.scenarios[5] = reset_roof_ball_defaults();
   return config;
 }
 
@@ -573,6 +592,42 @@ RSC_HD inline void reset_slow_ball(uint32_t& state, env::Arena1v1& a,
   reset_set_ground_car(a.cars[defender], dp, dyaw, Vec3{}, dboost);
 }
 
+RSC_HD inline void reset_roof_ball_cars(uint32_t& state, env::Arena1v1& a,
+                                        Vec3 bp,
+                                        const ResetScenarioParams& p) {
+  for (int32_t k = 0; k < 2; ++k) {
+    const float dir = k == 0 ? -1.f : 1.f;
+    Vec3 cp;
+    cp.x = reset_clamp(
+        bp.x + reset_sample_range(state, p.car_offset_x, -1500.f, 1500.f),
+        -3700.f, 3700.f);
+    cp.y = reset_clamp(
+        bp.y + dir * reset_sample_range(state, p.car_offset_y, 0.f, 2500.f),
+        -4700.f, 4700.f);
+    cp.z = 17.f;
+    const float yaw = std::atan2(bp.y - cp.y, bp.x - cp.x);
+    const float speed_x = reset_sample_range(state, p.car_speed, 0.f, 2300.f);
+    const float speed_y = reset_sample_range(state, p.car_speed, 0.f, 2300.f);
+    const Vec3 cv = {std::cos(yaw) * speed_x, std::sin(yaw) * speed_y, 0.f};
+    const float boost = reset_sample_range(state, p.car_boost, 0.f, 100.f);
+    reset_set_ground_car(a.cars[k], cp, yaw, cv, boost);
+  }
+}
+
+RSC_HD inline void reset_roof_ball(uint32_t& state, env::Arena1v1& a,
+                                   const ResetScenarioParams& p) {
+  Vec3 bp;
+  Vec3 bv;
+  bp.x = reset_sample_range(state, p.ball_pos_x, -3900.f, 3900.f);
+  bp.y = reset_sample_range(state, p.ball_pos_y, -4900.f, 4900.f);
+  bp.z = reset_sample_range(state, p.ball_pos_z, 92.75f, 550.f);
+  bv.x = reset_sample_range(state, p.ball_vel_x, -3000.f, 3000.f);
+  bv.y = reset_sample_range(state, p.ball_vel_y, -3000.f, 3000.f);
+  bv.z = reset_sample_range(state, p.ball_vel_z, -3000.f, 3000.f);
+  a.ball = ball::from_uu(bp, bv, {});
+  reset_roof_ball_cars(state, a, bp, p);
+}
+
 RSC_HD inline void reset_awkward_corner(uint32_t& state, env::Arena1v1& a,
                                         const ResetScenarioParams& p) {
   const float mode = reset_safe_probability(p.mode_probability);
@@ -597,23 +652,7 @@ RSC_HD inline void reset_awkward_corner(uint32_t& state, env::Arena1v1& a,
     bv.z = reset_sample_range(state, p.ball_vel_z, -3000.f, 3000.f);
   }
   a.ball = ball::from_uu(bp, bv, {});
-  for (int32_t k = 0; k < 2; ++k) {
-    const float dir = k == 0 ? -1.f : 1.f;
-    Vec3 cp;
-    cp.x = reset_clamp(
-        bp.x + reset_sample_range(state, p.car_offset_x, -1500.f, 1500.f),
-        -3700.f, 3700.f);
-    cp.y = reset_clamp(
-        bp.y + dir * reset_sample_range(state, p.car_offset_y, 0.f, 2500.f),
-        -4700.f, 4700.f);
-    cp.z = 17.f;
-    const float yaw = std::atan2(bp.y - cp.y, bp.x - cp.x);
-    const float speed_x = reset_sample_range(state, p.car_speed, 0.f, 2300.f);
-    const float speed_y = reset_sample_range(state, p.car_speed, 0.f, 2300.f);
-    const Vec3 cv = {std::cos(yaw) * speed_x, std::sin(yaw) * speed_y, 0.f};
-    const float boost = reset_sample_range(state, p.car_boost, 0.f, 100.f);
-    reset_set_ground_car(a.cars[k], cp, yaw, cv, boost);
-  }
+  reset_roof_ball_cars(state, a, bp, p);
 }
 
 RSC_HD inline void reset_init_scenario(env::Arena1v1& a, ResetScenarioKind kind,
@@ -630,6 +669,9 @@ RSC_HD inline void reset_init_scenario(env::Arena1v1& a, ResetScenarioKind kind,
       break;
     case ResetScenarioKind::AwkwardCorner:
       reset_awkward_corner(a.rng_state, a, p);
+      break;
+    case ResetScenarioKind::RoofBall:
+      reset_roof_ball(a.rng_state, a, p);
       break;
     default:
       env::reset_1v1_kickoff(a, a.rng_state);

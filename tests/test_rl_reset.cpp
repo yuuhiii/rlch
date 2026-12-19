@@ -1,4 +1,5 @@
-﻿#include <cfloat>
+#include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -336,6 +337,24 @@ bool corner_valid(const Arena1v1& a) {
          corner_car_valid(a.cars[1], bp, 1.f);
 }
 
+bool roof_ball_valid(const Arena1v1& a) {
+  const Vec3 bp = ball_pos_uu(a);
+  const Vec3 bv = ball_vel_uu(a);
+  if (!within(bp.x, -2200.f, 2200.f)) return false;
+  if (!within(bp.y, -2600.f, 2600.f)) return false;
+  if (!within(bp.z, 260.f, 520.f)) return false;
+  if (!within(bv.x, -150.f, 150.f)) return false;
+  if (!within(bv.y, -150.f, 150.f)) return false;
+  return within(bv.z, -120.f, 180.f);
+}
+
+bool roof_valid(const Arena1v1& a) {
+  if (!roof_ball_valid(a)) return false;
+  const Vec3 bp = ball_pos_uu(a);
+  return corner_car_valid(a.cars[0], bp, -1.f) &&
+         corner_car_valid(a.cars[1], bp, 1.f);
+}
+
 bool scenario_valid(ResetScenarioKind kind, const Arena1v1& a) {
   if (!arena_common_valid(a)) return false;
   switch (kind) {
@@ -349,15 +368,19 @@ bool scenario_valid(ResetScenarioKind kind, const Arena1v1& a) {
       return slow_valid(a);
     case ResetScenarioKind::AwkwardCorner:
       return corner_valid(a);
+    case ResetScenarioKind::RoofBall:
+      return roof_valid(a);
     default:
       return false;
   }
 }
 
-const ResetScenarioKind kAllKinds[5] = {
+constexpr int32_t kKindCount = 6;
+
+const ResetScenarioKind kAllKinds[kKindCount] = {
     ResetScenarioKind::Kickoff, ResetScenarioKind::AerialLift,
     ResetScenarioKind::BackboardAttack, ResetScenarioKind::SlowBall,
-    ResetScenarioKind::AwkwardCorner};
+    ResetScenarioKind::AwkwardCorner, ResetScenarioKind::RoofBall};
 
 int32_t kind_slot(const ResetConfig& cfg, ResetScenarioKind kind) {
   for (int32_t i = 0; i < cfg.num_scenarios; ++i) {
@@ -489,7 +512,7 @@ void test_determinism_and_seed_variation() {
   const ResetConfig cfg = rsc::reset::make_reset_config();
   bool same_ok = true;
   bool varied_ok = true;
-  for (int32_t ki = 0; ki < 5; ++ki) {
+  for (int32_t ki = 0; ki < kKindCount; ++ki) {
     const ResetScenarioKind kind = kAllKinds[ki];
     const DeviceResetParams p = one_hot(cfg, kind);
     Arena1v1 first;
@@ -517,7 +540,7 @@ void test_determinism_and_seed_variation() {
 void test_all_scenarios_valid_over_draws() {
   const ResetConfig cfg = rsc::reset::make_reset_config();
   bool ok = true;
-  for (int32_t ki = 0; ki < 5; ++ki) {
+  for (int32_t ki = 0; ki < kKindCount; ++ki) {
     const ResetScenarioKind kind = kAllKinds[ki];
     const DeviceResetParams p = one_hot(cfg, kind);
     for (uint32_t seed = 1; seed <= 4000; ++seed) {
@@ -535,7 +558,7 @@ void test_all_scenarios_valid_over_draws() {
 void test_zero_weights_disable_and_fallback() {
   const ResetConfig cfg = rsc::reset::make_reset_config();
   bool ok = true;
-  for (int32_t ki = 0; ki < 5; ++ki) {
+  for (int32_t ki = 0; ki < kKindCount; ++ki) {
     const ResetScenarioKind kind = kAllKinds[ki];
     const DeviceResetParams p = one_hot(cfg, kind);
     for (uint32_t seed = 1; seed <= 200; ++seed) {
@@ -578,8 +601,8 @@ void test_mutable_weight_frequencies() {
   const ResetConfig cfg = rsc::reset::make_reset_config();
   DeviceResetParams p = rsc::reset::make_device_reset_params(cfg);
   const int32_t n = 30000;
-  auto count = [&](uint32_t seed, int32_t out[5]) {
-    for (int32_t i = 0; i < 5; ++i) out[i] = 0;
+  auto count = [&](uint32_t seed, int32_t out[kKindCount]) {
+    for (int32_t i = 0; i < kKindCount; ++i) out[i] = 0;
     uint32_t state = seed;
     for (int32_t i = 0; i < n; ++i) {
       const ResetScenarioKind k = rsc::reset::select_reset_scenario(state, cfg, p);
@@ -589,16 +612,16 @@ void test_mutable_weight_frequencies() {
   for (int32_t i = 0; i < rsc::reset::kMaxResetScenarios; ++i) p.weights[i] = 0.f;
   p.kickoff_weight = 0.7f;
   p.weights[kind_slot(cfg, ResetScenarioKind::AerialLift)] = 0.3f;
-  int32_t c1[5];
+  int32_t c1[kKindCount];
   count(0xC0FFEEu, c1);
   const double k1 = static_cast<double>(c1[0]) / n;
   const double a1 = static_cast<double>(c1[1]) / n;
   expect(std::fabs(k1 - 0.7) < 0.015, "0.7 kickoff weight frequency");
   expect(std::fabs(a1 - 0.3) < 0.015, "0.3 aerial weight frequency");
-  expect(c1[2] + c1[3] + c1[4] == 0, "zero-weight kinds absent");
+  expect(c1[2] + c1[3] + c1[4] + c1[5] == 0, "zero-weight kinds absent");
   p.kickoff_weight = 0.2f;
   p.weights[kind_slot(cfg, ResetScenarioKind::AerialLift)] = 0.8f;
-  int32_t c2[5];
+  int32_t c2[kKindCount];
   count(0xC0FFEEu, c2);
   const double k2 = static_cast<double>(c2[0]) / n;
   const double a2 = static_cast<double>(c2[1]) / n;
@@ -606,7 +629,7 @@ void test_mutable_weight_frequencies() {
   expect(std::fabs(a2 - 0.8) < 0.015, "mutated aerial weight frequency");
   p.kickoff_weight = 3.f;
   p.weights[kind_slot(cfg, ResetScenarioKind::AerialLift)] = 1.f;
-  int32_t c3[5];
+  int32_t c3[kKindCount];
   count(0x1234u, c3);
   const double k3 = static_cast<double>(c3[0]) / n;
   const double a3 = static_cast<double>(c3[1]) / n;
@@ -614,6 +637,166 @@ void test_mutable_weight_frequencies() {
          "unnormalized weights normalize to 0.75");
   expect(std::fabs(a3 - 0.25) < 0.015,
          "unnormalized weights normalize to 0.25");
+}
+
+void test_roof_ball_defaults_and_frequency() {
+  const ResetConfig cfg = rsc::reset::make_reset_config();
+  expect(cfg.num_scenarios == 6,
+         "default reset config exposes six scenario slots");
+  const ResetScenarioParams& roof = cfg.scenarios[5];
+  expect(roof.kind == ResetScenarioKind::RoofBall &&
+             near(roof.weight, 0.f),
+         "roof ball is sixth slot with default zero weight");
+  const bool ranges_ok =
+      near(roof.ball_pos_x.lo, -2200.f) &&
+      near(roof.ball_pos_x.hi, 2200.f) &&
+      near(roof.ball_pos_y.lo, -2600.f) &&
+      near(roof.ball_pos_y.hi, 2600.f) &&
+      near(roof.ball_pos_z.lo, 260.f) && near(roof.ball_pos_z.hi, 520.f) &&
+      near(roof.ball_vel_x.lo, -150.f) &&
+      near(roof.ball_vel_x.hi, 150.f) &&
+      near(roof.ball_vel_y.lo, -150.f) &&
+      near(roof.ball_vel_y.hi, 150.f) &&
+      near(roof.ball_vel_z.lo, -120.f) &&
+      near(roof.ball_vel_z.hi, 180.f) &&
+      near(roof.car_offset_x.lo, -600.f) &&
+      near(roof.car_offset_x.hi, 600.f) &&
+      near(roof.car_offset_y.lo, 300.f) &&
+      near(roof.car_offset_y.hi, 1100.f) &&
+      near(roof.car_speed.lo, 100.f) &&
+      near(roof.car_speed.hi, 500.f) &&
+      near(roof.car_boost.lo, 10.f) && near(roof.car_boost.hi, 80.f);
+  expect(ranges_ok, "roof ball defaults match the reference branch ranges");
+  const DeviceResetParams p = rsc::reset::make_device_reset_params(cfg);
+  expect(p.scenarios[5].kind == ResetScenarioKind::RoofBall &&
+             near(p.weights[5], 0.f),
+         "roof ball parameter and mutable weight slot exposed");
+  uint32_t state = 0x51A7E5u;
+  int32_t counts[kKindCount] = {};
+  const int32_t n = 30000;
+  for (int32_t i = 0; i < n; ++i) {
+    const ResetScenarioKind kind =
+        rsc::reset::select_reset_scenario(state, cfg, p);
+    ++counts[static_cast<int32_t>(kind)];
+  }
+  expect(counts[5] == 0, "zero-weight roof slot is never selected by default");
+  const double want[5] = {0.25, 0.25, 0.20, 0.15, 0.15};
+  for (int32_t k = 0; k < 5; ++k) {
+    const double freq = static_cast<double>(counts[k]) / n;
+    expect(std::fabs(freq - want[k]) < 0.015,
+           "default reset kind frequency unchanged");
+  }
+  DeviceResetParams mix = p;
+  for (int32_t i = 0; i < rsc::reset::kMaxResetScenarios; ++i) {
+    mix.weights[i] = 0.f;
+  }
+  mix.kickoff_weight = 0.f;
+  const int32_t corner_slot = kind_slot(cfg, ResetScenarioKind::AwkwardCorner);
+  mix.weights[corner_slot] = 0.3f;
+  mix.weights[5] = 0.7f;
+  uint32_t state_a = 0xC0FFEEu;
+  int32_t roof_count = 0;
+  int32_t corner_count = 0;
+  for (int32_t i = 0; i < n; ++i) {
+    const ResetScenarioKind kind =
+        rsc::reset::select_reset_scenario(state_a, cfg, mix);
+    if (kind == ResetScenarioKind::RoofBall) ++roof_count;
+    if (kind == ResetScenarioKind::AwkwardCorner) ++corner_count;
+  }
+  expect(std::fabs(static_cast<double>(roof_count) / n - 0.7) < 0.015,
+         "roof ball mutable weight frequency 0.7");
+  expect(std::fabs(static_cast<double>(corner_count) / n - 0.3) < 0.015,
+         "corner weight frequency 0.3 beside roof ball");
+  mix.weights[corner_slot] = 0.8f;
+  mix.weights[5] = 0.2f;
+  uint32_t state_b = 0xC0FFEEu;
+  roof_count = 0;
+  corner_count = 0;
+  for (int32_t i = 0; i < n; ++i) {
+    const ResetScenarioKind kind =
+        rsc::reset::select_reset_scenario(state_b, cfg, mix);
+    if (kind == ResetScenarioKind::RoofBall) ++roof_count;
+    if (kind == ResetScenarioKind::AwkwardCorner) ++corner_count;
+  }
+  expect(std::fabs(static_cast<double>(roof_count) / n - 0.2) < 0.015,
+         "mutated roof ball weight frequency 0.2");
+  expect(std::fabs(static_cast<double>(corner_count) / n - 0.8) < 0.015,
+         "mutated corner weight frequency 0.8");
+}
+
+void test_roof_ball_range_coverage() {
+  const ResetConfig cfg = rsc::reset::make_reset_config();
+  const DeviceResetParams p = one_hot(cfg, ResetScenarioKind::RoofBall);
+  float min_bx = FLT_MAX, max_bx = -FLT_MAX;
+  float min_by = FLT_MAX, max_by = -FLT_MAX;
+  float min_bz = FLT_MAX, max_bz = -FLT_MAX;
+  float min_vx = FLT_MAX, max_vx = -FLT_MAX;
+  float min_vy = FLT_MAX, max_vy = -FLT_MAX;
+  float min_vz = FLT_MAX, max_vz = -FLT_MAX;
+  float min_boost = FLT_MAX, max_boost = -FLT_MAX;
+  bool ok = true;
+  for (uint32_t seed = 1; seed <= 4000; ++seed) {
+    Arena1v1 a;
+    const ResetScenarioKind kind =
+        rsc::reset::reset_arena(a, cfg, p, seed);
+    if (kind != ResetScenarioKind::RoofBall || !roof_valid(a)) {
+      ok = false;
+      break;
+    }
+    const Vec3 bp = ball_pos_uu(a);
+    const Vec3 bv = ball_vel_uu(a);
+    min_bx = std::min(min_bx, bp.x);
+    max_bx = std::max(max_bx, bp.x);
+    min_by = std::min(min_by, bp.y);
+    max_by = std::max(max_by, bp.y);
+    min_bz = std::min(min_bz, bp.z);
+    max_bz = std::max(max_bz, bp.z);
+    min_vx = std::min(min_vx, bv.x);
+    max_vx = std::max(max_vx, bv.x);
+    min_vy = std::min(min_vy, bv.y);
+    max_vy = std::max(max_vy, bv.y);
+    min_vz = std::min(min_vz, bv.z);
+    max_vz = std::max(max_vz, bv.z);
+    min_boost = std::min(min_boost, a.cars[0].boost);
+    max_boost = std::max(max_boost, a.cars[0].boost);
+  }
+  expect(ok, "roof ball one-hot states stay in reference ranges");
+  expect(min_bx < -2100.f && max_bx > 2100.f &&
+             min_by < -2450.f && max_by > 2450.f &&
+             min_bz < 280.f && max_bz > 500.f,
+         "roof ball positions cover reference extents");
+  expect(min_vx < -140.f && max_vx > 140.f &&
+             min_vy < -140.f && max_vy > 140.f &&
+             min_vz < -108.f && max_vz > 168.f,
+         "roof ball velocities cover reference extents");
+  expect(min_boost < 13.f && max_boost > 77.f,
+         "roof ball car boost covers reference extents");
+}
+
+void test_corner_defaults_unchanged() {
+  const ResetConfig cfg = rsc::reset::make_reset_config();
+  const ResetScenarioParams& corner = cfg.scenarios[4];
+  expect(corner.kind == ResetScenarioKind::AwkwardCorner &&
+             near(corner.mode_probability, 0.65f) &&
+             near(corner.sign_probability, 0.5f) &&
+             near(corner.aux_sign_probability, 0.5f),
+         "corner default probabilities remain unchanged");
+  const DeviceResetParams p = one_hot(cfg, ResetScenarioKind::AwkwardCorner);
+  int32_t corner_modes = 0;
+  const int32_t n = 8000;
+  for (uint32_t seed = 1; seed <= static_cast<uint32_t>(n); ++seed) {
+    Arena1v1 a;
+    if (rsc::reset::reset_arena(a, cfg, p, seed) !=
+        ResetScenarioKind::AwkwardCorner) {
+      expect(false, "corner one-hot selection remains AwkwardCorner");
+      return;
+    }
+    const Vec3 bp = ball_pos_uu(a);
+    if (std::fabs(bp.x) > 2500.f) ++corner_modes;
+  }
+  const double freq = static_cast<double>(corner_modes) / n;
+  expect(std::fabs(freq - 0.65) < 0.025,
+         "corner default 0.65 corner-mode frequency unchanged");
 }
 
 void test_history_context_reset() {
@@ -672,7 +855,7 @@ void test_history_context_reset() {
 void test_dirty_arena_clears_pads_and_events() {
   const ResetConfig cfg = rsc::reset::make_reset_config();
   bool ok = true;
-  for (int32_t ki = 0; ki < 5; ++ki) {
+  for (int32_t ki = 0; ki < kKindCount; ++ki) {
     const ResetScenarioKind kind = kAllKinds[ki];
     const DeviceResetParams p = one_hot(cfg, kind);
     for (uint32_t seed = 1; seed <= 12; ++seed) {
@@ -716,6 +899,77 @@ void corrupt_scenario(ResetScenarioParams& p) {
   p.defender_boost = {-50.f, 500.f};
 }
 
+void zero_all_ranges(ResetScenarioParams& p) {
+  p.ball_pos_x = {};
+  p.ball_pos_y = {};
+  p.ball_pos_z = {};
+  p.ball_vel_x = {};
+  p.ball_vel_y = {};
+  p.ball_vel_z = {};
+  p.alt_ball_pos_x = {};
+  p.alt_ball_pos_y = {};
+  p.alt_ball_pos_z = {};
+  p.alt_ball_vel_x = {};
+  p.alt_ball_vel_y = {};
+  p.alt_ball_vel_z = {};
+  p.car_offset_x = {};
+  p.car_offset_y = {};
+  p.car_speed = {};
+  p.car_boost = {};
+  p.defender_range_x = {};
+  p.defender_range_y = {};
+  p.defender_boost = {};
+}
+
+void test_zeroed_ranges_and_roof_sanitize() {
+  const ResetConfig cfg = rsc::reset::make_reset_config();
+  bool ok = true;
+  for (int32_t ki = 1; ki < kKindCount; ++ki) {
+    const ResetScenarioKind kind = kAllKinds[ki];
+    DeviceResetParams p = one_hot(cfg, kind);
+    const int32_t slot = kind_slot(cfg, kind);
+    zero_all_ranges(p.scenarios[slot]);
+    if (!rsc::reset::validate_device_reset_params(cfg, p)) ok = false;
+    DeviceResetParams clean;
+    rsc::reset::sanitize_device_reset_params(cfg, p, clean);
+    if (!rsc::reset::validate_device_reset_params(cfg, clean)) ok = false;
+    if (clean.scenarios[slot].kind != kind) ok = false;
+    for (uint32_t seed = 1; seed <= 80; ++seed) {
+      Arena1v1 a;
+      const ResetScenarioKind got =
+          rsc::reset::reset_arena(a, cfg, clean, seed);
+      if (got != kind || !arena_common_valid(a)) {
+        ok = false;
+        break;
+      }
+    }
+  }
+  expect(ok, "zeroed device ranges validate sanitize and stay finite");
+  const int32_t roof_slot = kind_slot(cfg, ResetScenarioKind::RoofBall);
+  DeviceResetParams raw = one_hot(cfg, ResetScenarioKind::RoofBall);
+  raw.scenarios[roof_slot].kind = ResetScenarioKind::Kickoff;
+  raw.scenarios[roof_slot].weight = -3.f;
+  corrupt_scenario(raw.scenarios[roof_slot]);
+  DeviceResetParams clean;
+  rsc::reset::sanitize_device_reset_params(cfg, raw, clean);
+  expect(rsc::reset::validate_device_reset_params(cfg, clean),
+         "sanitized roof params validate");
+  expect(clean.scenarios[roof_slot].kind == ResetScenarioKind::RoofBall &&
+             clean.scenarios[roof_slot].weight == 0.f,
+         "sanitize locks roof kind and cleans weight");
+  bool roof_ok = true;
+  for (uint32_t seed = 1; seed <= 80; ++seed) {
+    Arena1v1 a;
+    const ResetScenarioKind got =
+        rsc::reset::reset_arena(a, cfg, clean, seed);
+    if (got != ResetScenarioKind::RoofBall || !arena_common_valid(a)) {
+      roof_ok = false;
+      break;
+    }
+  }
+  expect(roof_ok, "sanitized roof params produce finite roof states");
+}
+
 void test_validation_defaults_and_rejects() {
   const ResetConfig cfg = rsc::reset::make_reset_config();
   expect(rsc::reset::validate_reset_config(cfg), "default config validates");
@@ -724,8 +978,12 @@ void test_validation_defaults_and_rejects() {
          "default device reset params validate");
   expect(near(p.kickoff_weight, 0.25f) && near(p.weights[0], 0.25f) &&
              near(p.weights[1], 0.25f) && near(p.weights[2], 0.20f) &&
-             near(p.weights[3], 0.15f) && near(p.weights[4], 0.15f),
+             near(p.weights[3], 0.15f) && near(p.weights[4], 0.15f) &&
+             near(p.weights[5], 0.f),
          "default reset weights match reference probabilities");
+  expect(cfg.scenarios[5].kind == ResetScenarioKind::RoofBall &&
+             p.scenarios[5].kind == ResetScenarioKind::RoofBall,
+         "default config and params carry RoofBall kind");
   const float q = std::numeric_limits<float>::quiet_NaN();
   ResetConfig bad = cfg;
   bad.num_scenarios = 0;
@@ -798,7 +1056,7 @@ void test_sanitize_dirty_params() {
 void test_bad_params_clamped_in_generator() {
   const ResetConfig cfg = rsc::reset::make_reset_config();
   bool ok = true;
-  for (int32_t ki = 1; ki < 5; ++ki) {
+  for (int32_t ki = 1; ki < kKindCount; ++ki) {
     const ResetScenarioKind kind = kAllKinds[ki];
     DeviceResetParams p = one_hot(cfg, kind);
     const int32_t slot = kind_slot(cfg, kind);
@@ -864,11 +1122,15 @@ int main() {
   test_all_scenarios_valid_over_draws();
   test_zero_weights_disable_and_fallback();
   test_mutable_weight_frequencies();
+  test_roof_ball_defaults_and_frequency();
+  test_roof_ball_range_coverage();
+  test_corner_defaults_unchanged();
   test_history_context_reset();
   test_dirty_arena_clears_pads_and_events();
   test_validation_defaults_and_rejects();
   test_sanitize_dirty_params();
   test_bad_params_clamped_in_generator();
+  test_zeroed_ranges_and_roof_sanitize();
   test_rng_helpers();
   if (failures == 0) std::printf("rl_reset passed\n");
   return failures == 0 ? 0 : 1;
