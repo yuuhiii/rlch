@@ -309,14 +309,92 @@ RSC_HD inline bool car_aabb_world_contact_free(Vec3 alo, Vec3 ahi,
   return true;
 }
 
+RSC_HD inline bool car_obb_tri_near(const car::State &c, Vec3 center, Vec3 half,
+                                    const Tri &t, Vec3 lo, Vec3 hi,
+                                    float threshold) {
+  if (world::is_flat_plane_tri(t))
+    return false;
+  const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
+  const Vec3 tlo = vmin(vmin(t.a, t.b), t.c);
+  const Vec3 thi = vmax(vmax(t.a, t.b), t.c);
+  if (!boxes_overlap(tlo, thi, lo - eps, hi + eps))
+    return false;
+  const Vec3 n_raw = cross(t.b - t.a, t.c - t.a);
+  const float nl2 = length2(n_raw);
+  if (nl2 > 1e-12f) {
+    const Vec3 n = n_raw * (1.f / std::sqrt(nl2));
+    const float r = car::abs_f(dot(n, c.basis.c0)) * half.x +
+                    car::abs_f(dot(n, c.basis.c1)) * half.y +
+                    car::abs_f(dot(n, c.basis.c2)) * half.z;
+    if (car::abs_f(dot(n, center - t.a)) > r + threshold + 1e-4f)
+      return false;
+  }
+  return true;
+}
+
+RSC_HD inline bool car_obb_world_contact_free(const car::State &c, Vec3 center,
+                                              Vec3 half, Vec3 alo, Vec3 ahi,
+                                              float plane_thresh,
+                                              float threshold,
+                                              const Shared &sh) {
+  const float kx = 4096.f * kUuToBt;
+  const float kz = 2048.f * kUuToBt;
+  if (alo.z <= plane_thresh || ahi.z >= kz - plane_thresh ||
+      alo.x <= -kx + plane_thresh || ahi.x >= kx - plane_thresh) {
+    return false;
+  }
+  const Vec3 pad = {threshold, threshold, threshold};
+  const Vec3 lo = alo - pad;
+  const Vec3 hi = ahi + pad;
+  if (interior_contains(sh.car_free, lo, hi))
+    return true;
+  bool hit = false;
+  if (for_grid_aabb_any(
+          sh.arena.grid, lo, hi,
+          [&](int32_t tri_index) {
+            return car_obb_tri_near(c, center, half, sh.arena.tris[tri_index],
+                                    lo, hi, threshold);
+          },
+          hit)) {
+    return !hit;
+  }
+#if !defined(__CUDACC__)
+  uint8_t pairs[kMaxStatics];
+  const int32_t num_pairs = find_pairs(sh.bp, lo, hi, pairs);
+  for (int32_t slot = 0; slot < num_pairs; ++slot) {
+    const int32_t index = pairs[slot];
+    if (index >= sh.bp.num_meshes)
+      continue;
+    bool touching = false;
+    walk_mesh_leaves(sh.arena.meshes[index], sh.arena.subtrees, sh.arena.leaves,
+                     lo, hi, [&](int32_t tri_index) {
+                       if (touching)
+                         return;
+                       if (car_obb_tri_near(c, center, half,
+                                            sh.arena.tris[tri_index], lo, hi,
+                                            threshold)) {
+                         touching = true;
+                       }
+                     });
+    if (touching)
+      return false;
+  }
+#endif
+  return true;
+}
+
 RSC_HD inline bool car_world_contact_free(const car::State &s,
                                           const car::Config &cfg,
                                           const Shared &sh) {
+  const car::BoxDims dims = car::box_dims(cfg);
+  const Vec3 half = dims.core + Vec3{dims.margin, dims.margin, dims.margin};
+  const Vec3 center = s.pos + car::apply(s.basis, cfg.hitbox_offset * kUuToBt);
   Vec3 lo;
   Vec3 hi;
   car::aabb(s, cfg, lo, hi);
-  return car_aabb_world_contact_free(lo, hi, world::car_breaking_threshold(cfg),
-                                     sh);
+  const float bt = world::car_breaking_threshold(cfg);
+  return car_obb_world_contact_free(s, center, half, lo, hi, bt + 1e-4f, bt,
+                                    sh);
 }
 
 RSC_HD inline bool hot_car_eligible(const car::State &c,
@@ -328,8 +406,12 @@ RSC_HD inline bool hot_car_eligible(const car::State &c,
   const Vec3 center = c.pos + car::apply(c.basis, cfg.hitbox_offset * kUuToBt);
   if (length2(b.pos - center) <= ball_reach * ball_reach)
     return false;
+  const car::BoxDims dims = car::box_dims(cfg);
+  const Vec3 half = dims.core + Vec3{dims.margin, dims.margin, dims.margin};
+  const float plane_thresh = world::car_breaking_threshold(cfg) + 1e-4f;
   car::aabb(c, cfg, lo, hi);
-  return car_aabb_world_contact_free(lo, hi, car_thresh, sh);
+  return car_obb_world_contact_free(c, center, half, lo, hi, plane_thresh,
+                                    car_thresh, sh);
 }
 
 RSC_HD inline bool ball_floor_only(const ball::BallState &b, const Shared &sh) {

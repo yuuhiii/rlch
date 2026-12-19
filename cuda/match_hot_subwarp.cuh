@@ -14,7 +14,8 @@ namespace rsc::env {
 template <int32_t C>
 constexpr int32_t kHotLanes = C <= 2 ? 2 : (C <= 4 ? 4 : 8);
 
-constexpr int32_t kHotSubwarpBlockSize = 64;
+constexpr int32_t kHotSubwarpBlockSize = 32;
+constexpr int32_t kHotCarStrideWords = kStructWords<car::State> + 1;
 
 __device__ inline Vec3 shfl_vec3(unsigned mask, Vec3 v, int32_t src_lane) {
   return {__shfl_sync(mask, v.x, src_lane), __shfl_sync(mask, v.y, src_lane),
@@ -127,7 +128,7 @@ subwarp_probe_eligible(const SoaBuffer &state, int32_t idx, const Shared &sh,
 }
 
 template <int32_t C>
-__device__ inline void
+__device__ __noinline__ void
 subwarp_pads_post_tick(const SoaBuffer &state, int32_t idx, car::State &my_car,
                        uint64_t my_mask, HotArenaScalars &h, int32_t num_cars,
                        int32_t sub_lane, int32_t sub_base, unsigned sub_mask) {
@@ -156,7 +157,7 @@ subwarp_pads_post_tick(const SoaBuffer &state, int32_t idx, car::State &my_car,
 }
 
 template <int32_t C>
-__device__ inline void
+__device__ __noinline__ void
 subwarp_write_obs(const SoaBuffer &state, int32_t idx, int32_t stride,
                   int32_t num_cars, const ball::BallState &ball,
                   const car::State &my_car, uint64_t active_bits,

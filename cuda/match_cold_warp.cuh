@@ -12,7 +12,8 @@
 namespace rsc::env {
 
 template <int32_t C> constexpr int32_t kColdWarpsPerBlock = 2;
-template <int32_t C> constexpr int32_t kColdWarpBlocksPerSm = C <= 2 ? 4 : 3;
+template <int32_t C>
+constexpr int32_t kColdWarpBlocksPerSm = C <= 2 ? 6 : (C <= 4 ? 4 : 3);
 
 template <int32_t C>
 using CoupledSysT = solve::SystemT<1 + C, pair::MatchSysTraits<C>::kMaxRows,

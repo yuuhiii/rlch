@@ -304,9 +304,10 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
           state, env_idx, shared, my_car, my_ctrl, ball, h, my_pickup, num_cars,
           ticks, sub_lane, sub_base, sub_mask);
       if (done > 0) {
+        const uint32_t store_conds =
+            sub_lane < num_cars ? (load_conds | hot_cond_bits(my_car)) : 0u;
         subwarp_commit_state<C>(state, env_idx, num_cars, ball, my_car,
-                                load_conds | hot_cond_bits(my_car), h,
-                                my_pickup, sub_lane);
+                                store_conds, h, my_pickup, sub_lane);
       }
       if (done == ticks) {
         subwarp_accumulate_stats<C>(h.goal, my_pickup, num_blue, num_cars,
