@@ -1,0 +1,281 @@
+diff --git a/python/rl_arch.py b/python/rl_arch.py
+index 57fd833..212fb5a 100644
+--- a/python/rl_arch.py
++++ b/python/rl_arch.py
+@@ -340,6 +340,21 @@ class StrikerNet(nn.Module):
+         _, val = self.forward_all(obs)
+         return val.float()
+ 
++    def forward_value(
++        self, obs: Mapping[str, torch.Tensor] | torch.Tensor
++    ) -> torch.Tensor:
++        """Critic-only forward: ``value [B]`` without running actor blocks or heads."""
++        core_feat, pads = self._features(obs)
++        if self.critic_d_model > 0:
++            hc = self.critic_fuse(
++                torch.cat((self.critic_core_in(core_feat), self.critic_pad_in(pads)), dim=-1)
++            )
++        else:
++            hc = self.fuse(torch.cat((self.core_in(core_feat), self.pad_in(pads)), dim=-1))
++        for blk in self.critic_blocks:
++            hc = blk(hc)
++        return self.critic_head(self.critic_norm(hc)).squeeze(-1).float()
++
+     def act_and_value(
+         self,
+         obs: Mapping[str, torch.Tensor] | torch.Tensor,
+diff --git a/tests/test_train_d3.py b/tests/test_train_d3.py
+index 3d13b9f..c2b99e0 100644
+--- a/tests/test_train_d3.py
++++ b/tests/test_train_d3.py
+@@ -59,6 +59,35 @@ class FakeModel:
+         return torch.zeros(v.shape[0], dtype=torch.int64), torch.zeros_like(v), v
+ 
+ 
++class FakeFastModel(FakeModel):
++    """FakeModel with the critic-only packed value path used by the fast rollout."""
++
++    def __init__(self):
++        self.value_calls = 0
++        self.forward_value_calls = 0
++        self.value_shapes = []
++
++    def value(self, obs):
++        self.value_calls += 1
++        return super().value(obs)
++
++    def forward_value(self, obs):
++        self.forward_value_calls += 1
++        self.value_shapes.append(tuple(obs["q"].shape))
++        return obs["q"][:, 0] * 2.0
++
++    def act_and_value(self, obs):
++        v = obs["q"][:, 0] * 2.0
++        return torch.zeros(v.shape[0], dtype=torch.int64), torch.zeros_like(v), v
++
++
++class NoTerminalEnv(FakeEnv):
++    def step(self, actions):
++        out = super().step(actions)
++        self.terminal_obs = None
++        return out
++
++
+ class RolloutBootstrapTest(unittest.TestCase):
+     def test_next_values_match_reference_three_forward_rule(self):
+         t_steps = 5
+@@ -74,6 +103,82 @@ class RolloutBootstrapTest(unittest.TestCase):
+             torch.testing.assert_close(buf.next_values[t], expected)
+         self.assertEqual(int(buf.truncated.sum()), 3)
+ 
++    def test_fast_critic_only_path_matches_reference(self):
++        t_steps = 5
++        env = FakeEnv({2: [1], 5: [0, 2]})
++        model = FakeFastModel()
++        buf = td.RolloutStorage(t_steps, N, torch.device("cpu"))
++        td.collect_rollout_fast(env, model, buf, None)
++        self.assertEqual(model.value_calls, 0)
++        self.assertEqual(model.forward_value_calls, t_steps + 1)
++        ref = FakeModel()
++        for t in range(t_steps):
++            v_next = ref.value(td._seat_obs(obs_for(t + 1))).reshape(N, 2)
++            v_term = ref.value(td._seat_obs(obs_for(t + 1, 100.0))).reshape(N, 2)
++            trunc = buf.truncated[t].bool().unsqueeze(-1)
++            expected = torch.where(trunc, v_term, v_next)
++            torch.testing.assert_close(buf.next_values[t], expected)
++            torch.testing.assert_close(buf.terminal_covered[t], trunc.expand(N, 2))
++        self.assertEqual(int(buf.truncated.sum()), 3)
++
++    def test_fixed_capacity_overflow_falls_back_to_shifted_value(self):
++        old_cap = td.TERMINAL_BOOTSTRAP_CAP
++        td.TERMINAL_BOOTSTRAP_CAP = 2
++        t_steps = 4
++        try:
++            env = FakeEnv({1: [0, 2]})  # both seats of 2 arenas = 4 truncated rows > K=2
++            model = FakeFastModel()
++            buf = td.RolloutStorage(t_steps, N, torch.device("cpu"))
++            td.collect_rollout_fast(env, model, buf, None)
++        finally:
++            td.TERMINAL_BOOTSTRAP_CAP = old_cap
++        self.assertEqual(int(buf.terminal_covered.sum()), 2)
++        trunc = buf.truncated.bool().unsqueeze(-1)
++        self.assertTrue(bool((buf.terminal_covered <= trunc).all()))
++        self.assertEqual(model.value_shapes[1], (2, td.NEXTO_Q_DIM))
++        ref = FakeModel()
++        for t in range(t_steps):
++            v_next = ref.value(td._seat_obs(obs_for(t + 1))).reshape(N, 2)
++            v_term = ref.value(td._seat_obs(obs_for(t + 1, 100.0))).reshape(N, 2)
++            covered = buf.terminal_covered[t]
++            expected = torch.where(trunc[t] & covered, v_term, v_next)
++            torch.testing.assert_close(buf.next_values[t], expected)
++            # Overflow rows (truncated but uncovered) take the post-reset next value.
++            overflow = trunc[t] & ~covered
++            if bool(overflow.any()):
++                torch.testing.assert_close(buf.next_values[t][overflow], v_next[overflow])
++
++    def test_collect_final_false_and_missing_terminal_use_shifted(self):
++        t_steps = 3
++        ref = FakeModel()
++        expected = torch.stack([
++            ref.value(td._seat_obs(obs_for(t + 1))).reshape(N, 2) for t in range(t_steps)
++        ])
++        for collect_final, missing in ((False, False), (True, True)):
++            env = NoTerminalEnv({1: [0]}) if missing else FakeEnv({1: [0]})
++            env.collect_final_obs = collect_final
++            model = FakeFastModel()
++            buf = td.RolloutStorage(t_steps, N, torch.device("cpu"))
++            td.collect_rollout_fast(env, model, buf, None)
++            torch.testing.assert_close(buf.next_values, expected)
++            self.assertEqual(int(buf.terminal_covered.sum()), 0)
++
++
++class ValueForwardTest(unittest.TestCase):
++    def test_forward_value_matches_value_for_shared_and_split_critic(self):
++        torch.manual_seed(0)
++        q = torch.randn(4, td.NEXTO_Q_DIM)
++        kv = torch.randn(4, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM)
++        for critic_d_model in (0, 64):
++            net = td.StrikerNet(
++                d_model=32, d_pad=16, n_blocks=1, critic_d_model=critic_d_model, critic_blocks=1
++            ).eval()
++            full = {"q": q, "kv": kv}
++            expected = net.value(full)
++            torch.testing.assert_close(net.forward_value(full), expected)
++            packed = {"q": q, "kvp": td.pack_kv(kv)}
++            torch.testing.assert_close(net.forward_value(packed), expected)
++
+ 
+ 
+ class GoalEnv(FakeEnv):
+diff --git a/tools/train_d3_1v1.py b/tools/train_d3_1v1.py
+index f666fac..9d92ddb 100644
+--- a/tools/train_d3_1v1.py
++++ b/tools/train_d3_1v1.py
+@@ -98,6 +98,10 @@ def _extract_nexto_kinematics(
+ # Rollout obs are stored in fp16: half the gather/cast traffic in PPO, and the
+ # policy acts on the same rounded obs it later trains on, so ratios stay exact.
+ OBS_DTYPE = torch.float16
++# Upper bound on truncated rows whose terminal value is bootstrapped per step.
++# Beyond this (practically impossible at N=32k/64k), overflow rows fall back to
++# the next step's (post-reset) value in the shifted bootstrap below.
++TERMINAL_BOOTSTRAP_CAP = 4096
+ 
+ 
+ class CompiledPolicy:
+@@ -109,6 +113,8 @@ class CompiledPolicy:
+         self.cudagraphs = cudagraphs
+         hot = "reduce-overhead" if cudagraphs else None
+         self.act_and_value = torch.compile(model.act_and_value, mode=hot)
++        self.value_only = torch.compile(model.forward_value)
++        self.forward_value = self.value_only
+         self.value = torch.compile(model.value)
+         self.evaluate_actions_and_value = torch.compile(model.evaluate_actions_and_value)
+         self._ppo_loss: Any = None
+@@ -176,6 +182,7 @@ class RolloutStorage:
+         self.values = torch.empty((t_steps, n_envs, 2), **f32)
+         self.rewards = torch.empty((t_steps, n_envs, 2), **f32)
+         self.next_values = torch.empty((t_steps, n_envs, 2), **f32)
++        self.terminal_covered = torch.zeros((t_steps, n_envs, 2), dtype=torch.bool, device=device)
+         self.terminated = torch.empty((t_steps, n_envs), **u8)
+         self.truncated = torch.empty((t_steps, n_envs), **u8)
+         # +1 blue scored, -1 orange scored, 0 no goal (needs the "state" obs output)
+@@ -209,6 +216,12 @@ def _packed_seat_obs(q: torch.Tensor, kvp: torch.Tensor) -> dict[str, torch.Tens
+     return {"q": q.reshape(n * 2, NEXTO_Q_DIM).float(), "kvp": kvp.reshape(n * 2, PACKED_KV_DIM).float()}
+ 
+ 
++def _rounded_packed_seat_obs(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
++    q = obs["q"].reshape(-1, NEXTO_Q_DIM)
++    kv = obs["kv"].reshape(-1, NEXTO_KV_TOKENS, NEXTO_KV_DIM)
++    return {"q": q.to(OBS_DTYPE).float(), "kvp": pack_kv(kv).to(OBS_DTYPE).float()}
++
++
+ def ppo_minibatch_loss(
+     model: StrikerNet,
+     b_q: torch.Tensor,
+@@ -258,9 +271,24 @@ def collect_rollout_fast(
+     """Collect rollout in a single actor-critic pass per step (zero host syncs)."""
+     model.eval()
+     n = env.count
++    total_rows = n * 2
+     use_amp = amp_dtype is not None
+     cur_obs = env.obs
+ 
++    collect_final = bool(getattr(env, "collect_final_obs", False))
++    value_fn = getattr(model, "value_only", None)
++    if value_fn is None:
++        value_fn = getattr(model, "forward_value", None)
++    fast_terminal = collect_final and value_fn is not None
++    legacy_terminal = collect_final and value_fn is None
++    if fast_terminal:
++        k_rows = min(TERMINAL_BOOTSTRAP_CAP, total_rows)
++        all_rows = k_rows >= total_rows
++        row_ids = (
++            torch.arange(total_rows, device=buf.actions.device, dtype=torch.int64)
++            if all_rows else None
++        )
++
+     graphed = getattr(model, "cudagraphs", False)
+     for t in range(buf.t_steps):
+         buf.q[t].copy_(cur_obs["q"])
+@@ -304,21 +332,50 @@ def collect_rollout_fast(
+                 opp.reset_where(out.done[lo:hi])
+ 
+         cur_obs = out.obs
+-        # V(terminal_obs) only matters for truncated rows, which are rare;
+-        # one host sync per step is far cheaper than a full extra forward.
+-        buf.next_values[t].zero_()
+-        if env.collect_final_obs and bool(out.truncated.any()):
+-            with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
+-                v_term = model.value(_seat_obs(env.terminal_obs)).reshape(n, 2)
+-            buf.next_values[t].copy_(v_term)
++        if fast_terminal:
++            # Device-only fixed-capacity gather: no host sync, critic-only forward
++            # on at most K truncated rows, scatter values for selected rows.
++            cover = buf.terminal_covered[t].view(-1)
++            cover.zero_()
++            t_obs = getattr(env, "terminal_obs", None)
++            if t_obs is not None:
++                scores = out.truncated.reshape(n, 1).to(torch.float32).expand(n, 2).reshape(-1)
++                if all_rows:
++                    sel = row_ids
++                    sel_scores = scores
++                else:
++                    sel_scores, sel = torch.topk(scores, k_rows, largest=True, sorted=False)
++                q_term = t_obs["q"].reshape(total_rows, NEXTO_Q_DIM)
++                kv_term = t_obs["kv"].reshape(total_rows, NEXTO_KV_TOKENS, NEXTO_KV_DIM)
++                term_obs = {
++                    "q": q_term.index_select(0, sel).float(),
++                    "kvp": pack_kv(kv_term.index_select(0, sel)).float(),
++                }
++                with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
++                    v_term = value_fn(term_obs).reshape(-1).float()
++                buf.next_values[t].view(-1).index_copy_(0, sel, v_term)
++                cover.index_copy_(0, sel, sel_scores.to(torch.bool))
++        elif legacy_terminal:
++            # Fallback for models without a critic-only/packed value method.
++            buf.next_values[t].zero_()
++            buf.terminal_covered[t].zero_()
++            t_obs = getattr(env, "terminal_obs", None)
++            if t_obs is not None and bool(out.truncated.any()):
++                with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
++                    v_term = model.value(_seat_obs(t_obs)).reshape(n, 2)
++                buf.next_values[t].copy_(v_term)
++                buf.terminal_covered[t].fill_(True)
+ 
+     # Bootstrap from the next step's value (already computed by act_and_value),
+-    # except truncated rows, which keep V(terminal_obs) from above.
++    # except truncated rows covered above, which keep V(terminal_obs).
+     with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
+-        v_last = model.value(_seat_obs(_rounded(cur_obs))).reshape(n, 2)
++        if value_fn is not None:
++            v_last = value_fn(_rounded_packed_seat_obs(cur_obs)).reshape(n, 2).float()
++        else:
++            v_last = model.value(_seat_obs(_rounded(cur_obs))).reshape(n, 2)
+     shifted = torch.cat((buf.values[1:], v_last.float().unsqueeze(0)), dim=0)
+-    trunc = buf.truncated.bool().unsqueeze(-1) & env.collect_final_obs
+-    buf.next_values.copy_(torch.where(trunc, buf.next_values, shifted))
++    use_terminal = buf.truncated.bool().unsqueeze(-1) & buf.terminal_covered
++    buf.next_values.copy_(torch.where(use_terminal, buf.next_values, shifted))
+ 
+ 
+ def ppo_update_fast(
