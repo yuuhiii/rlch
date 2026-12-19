@@ -14,6 +14,9 @@ if "TORCH_CUDA_ARCH_LIST" not in os.environ and torch.cuda.is_available():
 sources = [
     "cuda/binding.cpp",
     "cuda/env_kernel.cu",
+    "cuda/env_kernel_2.cu",
+    "cuda/env_kernel_4.cu",
+    "cuda/env_kernel_6.cu",
     "src/cmf.cpp",
     "src/bvh.cpp",
     "src/arena_geom.cpp",

@@ -26,6 +26,16 @@ struct StepScratch {
   int32_t *active_count = nullptr;
 };
 
+constexpr int32_t match_bucket_cap(int32_t num_cars) {
+  return num_cars <= 2 ? 2 : (num_cars <= 4 ? 4 : 6);
+}
+
+constexpr int32_t match_state_words(int32_t num_cars) {
+  return num_cars <= 2 ? kStructWords<ArenaMatch<2>>
+                       : (num_cars <= 4 ? kStructWords<ArenaMatch<4>>
+                                        : kStructWords<ArenaMatch<6>>);
+}
+
 cudaError_t launch_step_1v0(ArenaSoa state, const float *controls,
                             const Shared &shared, const StepScratch &scratch,
                             int32_t count, int32_t ticks, cudaStream_t stream);
@@ -50,5 +60,33 @@ cudaError_t launch_export_1v1(const Arena1v1Soa state, float *ball_out,
                               float *cars_out, int32_t *flags_out,
                               float *pads_out, int32_t *events_out,
                               int32_t count, cudaStream_t stream);
+
+cudaError_t launch_reset_match(SoaBuffer state, const uint8_t *mask,
+                               uint32_t seed, int32_t num_blue,
+                               int32_t num_cars, int32_t count,
+                               cudaStream_t stream);
+
+cudaError_t launch_set_state_match(SoaBuffer state, const float *ball_in,
+                                   const float *cars_in,
+                                   const int32_t *flags_in,
+                                   const float *pads_in, const uint8_t *mask,
+                                   int32_t num_cars, int32_t count,
+                                   cudaStream_t stream);
+
+cudaError_t launch_step_match(SoaBuffer state, const float *controls,
+                              const Shared &shared, unsigned long long *stats,
+                              const StepScratch &scratch, int32_t num_blue,
+                              int32_t num_cars, int32_t count, int32_t ticks,
+                              cudaStream_t stream);
+
+cudaError_t launch_export_match(const SoaBuffer state, int32_t num_cars,
+                                float *ball_out, float *cars_out,
+                                int32_t *flags_out, float *pads_out,
+                                int32_t *events_out, int32_t count,
+                                cudaStream_t stream);
+
+cudaError_t launch_export_obs(const SoaBuffer state, int32_t num_cars,
+                              float *obs_out, int32_t count,
+                              cudaStream_t stream);
 
 } // namespace rsc::env

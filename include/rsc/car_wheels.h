@@ -15,30 +15,31 @@ constexpr float kBilateralDamping = 0.2f;
 constexpr float kRollingFrictionScale = 113.73963f;
 constexpr float kFrictionScale = kMass / 3.f;
 
-RSC_HD inline Vec3 velocity_at(const State& s, Vec3 rel) {
+RSC_HD inline Vec3 velocity_at(const State &s, Vec3 rel) {
   return s.vel + cross(s.ang_vel, rel);
 }
 
-RSC_HD inline void apply_impulse(State& s, Vec3 inertia, Vec3 impulse,
+RSC_HD inline void apply_impulse(State &s, Vec3 inertia, Vec3 impulse,
                                  Vec3 rel) {
   s.vel += impulse * kInvMass;
   s.ang_vel += world_inv_inertia_apply(s.basis, inertia, cross(rel, impulse));
 }
 
-RSC_HD inline float impulse_denominator(const State& s, Vec3 inertia, Vec3 rel,
+RSC_HD inline float impulse_denominator(const State &s, Vec3 inertia, Vec3 rel,
                                         Vec3 normal) {
   const Vec3 c0 = cross(rel, normal);
   const Vec3 vec = cross(world_inv_inertia_apply(s.basis, inertia, c0), rel);
   return kInvMass + dot(normal, vec);
 }
 
-RSC_HD inline float extra_pushback(const State& s, Vec3 inertia,
-                                   const WheelSpec& spec, const Wheel& w,
-                                   const WheelFrame& fr) {
+RSC_HD inline float extra_pushback(const State &s, Vec3 inertia,
+                                   const WheelSpec &spec, const Wheel &w,
+                                   const WheelFrame &fr) {
   const float up_dot = dot(fr.hard_point - fr.contact_point, up(s));
   const float thresh =
       (spec.rest_length + spec.radius) - kSuspensionSubtraction;
-  if (!(up_dot < thresh)) return w.extra_pushback;
+  if (!(up_dot < thresh))
+    return w.extra_pushback;
   const Vec3 rel = fr.contact_point - s.pos;
   const float rel_vel = dot(fr.contact_normal, velocity_at(s, rel));
   const float positional = kContactErp * -(up_dot - thresh) / (1.f / 120.f);
@@ -47,28 +48,32 @@ RSC_HD inline float extra_pushback(const State& s, Vec3 inertia,
   return (impulse < 0.f ? 0.f : impulse) / 4.f;
 }
 
-RSC_HD inline void wheel_frame(const State& s, const WheelSpec& spec,
-                               const Wheel& w, WheelFrame& fr) {
+RSC_HD inline void wheel_frame(const State &s, const WheelSpec &spec,
+                               const Wheel &w, WheelFrame &fr) {
   fr.hard_point = s.pos + apply(s.basis, spec.connection);
   const float c = std::cos(w.steer_angle);
   const float sn = std::sin(w.steer_angle);
   fr.lateral_dir = s.basis.c1 * c - s.basis.c0 * sn;
 }
 
-RSC_HD inline void raycast_wheel(const State& s, const Config& cfg, int i,
-                                 const ArenaView& arena, Wheel& w,
-                                 WheelFrame& fr, const Vec3* ball_pos = nullptr,
-                                 const State* other = nullptr) {
-  const WheelSpec& spec = cfg.wheels.w[i];
+RSC_HD inline void raycast_wheel(const State &s, const Config &cfg, int i,
+                                 const ArenaView &arena, Wheel &w,
+                                 WheelFrame &fr, const Vec3 *ball_pos = nullptr,
+                                 const State *cars = nullptr,
+                                 int32_t self_idx = -1, int32_t num_cars = 0,
+                                 int8_t *hit_car = nullptr) {
+  const WheelSpec &spec = cfg.wheels.w[i];
   const Vec3 dir = -up(s);
   const float travel = kMaxSuspensionTravel;
   const float length =
       spec.rest_length + travel + spec.radius - kSuspensionSubtraction;
   const Vec3 target = fr.hard_point + dir * length;
   RayHit hit;
-  fr.contact =
-      ray_arena(arena, fr.hard_point, target, hit, ball_pos, other, &cfg);
+  fr.contact = ray_arena_multi(arena, fr.hard_point, target, hit, ball_pos,
+                               cars, self_idx, num_cars, &cfg);
   fr.hit_other = fr.contact && hit.hit_other;
+  if (hit_car != nullptr)
+    *hit_car = fr.hit_other ? hit.hit_car : -1;
   fr.contact_point = fr.contact ? hit.point : target;
   if (!fr.contact) {
     fr.suspension_length = spec.rest_length + travel;
@@ -93,15 +98,15 @@ RSC_HD inline void raycast_wheel(const State& s, const Config& cfg, int i,
       hit.is_static ? extra_pushback(s, local_inertia(cfg), spec, w, fr) : 0.f;
 }
 
-RSC_HD inline float body_diag_inv(const State& s, Vec3 inertia, Vec3 rel,
+RSC_HD inline float body_diag_inv(const State &s, Vec3 inertia, Vec3 rel,
                                   Vec3 axis) {
   const Vec3 aj = apply_transposed(s.basis, cross(rel, axis));
   return kInvMass + aj.x * aj.x / inertia.x + aj.y * aj.y / inertia.y +
          aj.z * aj.z / inertia.z;
 }
 
-RSC_HD inline float bilateral_impulse(const State& s, Vec3 inertia, Vec3 point,
-                                      Vec3 axis, const State* other = nullptr) {
+RSC_HD inline float bilateral_impulse(const State &s, Vec3 inertia, Vec3 point,
+                                      Vec3 axis, const State *other = nullptr) {
   const Vec3 rel1 = point - s.pos;
   Vec3 v_rel = velocity_at(s, rel1);
   float diag = body_diag_inv(s, inertia, rel1, axis);
@@ -119,22 +124,25 @@ RSC_HD inline Vec3 safe_normalized(Vec3 v) {
                                          : Vec3{1.f, 0.f, 0.f};
 }
 
-RSC_HD inline float rolling_friction(const State& s, const Wheel& w,
-                                     const WheelFrame& fr, Vec3 forward_dir,
-                                     const State* other = nullptr) {
-  if (w.engine_force != 0.f) return -w.engine_force / kFrictionScale;
-  if (w.brake == 0.f) return 0.f;
+RSC_HD inline float rolling_friction(const State &s, const Wheel &w,
+                                     const WheelFrame &fr, Vec3 forward_dir,
+                                     const State *other = nullptr) {
+  if (w.engine_force != 0.f)
+    return -w.engine_force / kFrictionScale;
+  if (w.brake == 0.f)
+    return 0.f;
   const Vec3 rel = fr.contact_point - s.pos;
   Vec3 v_rel = velocity_at(s, rel);
-  if (other != nullptr) v_rel = v_rel - velocity_at(*other, rel);
+  if (other != nullptr)
+    v_rel = v_rel - velocity_at(*other, rel);
   const float rel_vel = dot(v_rel, forward_dir);
   const float v = -rel_vel * kRollingFrictionScale;
   return v < -w.brake ? -w.brake : (v > w.brake ? w.brake : v);
 }
 
-RSC_HD inline void calc_friction_impulse(const State& s, Vec3 inertia,
-                                         const Wheel& w, WheelFrame& fr,
-                                         const State* other = nullptr) {
+RSC_HD inline void calc_friction_impulse(const State &s, Vec3 inertia,
+                                         const Wheel &w, WheelFrame &fr,
+                                         const State *other = nullptr) {
   if (!fr.contact) {
     fr.impulse = {};
     return;
@@ -143,7 +151,7 @@ RSC_HD inline void calc_friction_impulse(const State& s, Vec3 inertia,
   const Vec3 axle =
       safe_normalized(fr.lateral_dir - n * dot(fr.lateral_dir, n));
   const Vec3 forward_dir = safe_normalized(cross(n, axle));
-  const State* dyn = fr.hit_other ? other : nullptr;
+  const State *dyn = fr.hit_other ? other : nullptr;
   const float side = bilateral_impulse(s, inertia, fr.contact_point, axle, dyn);
   const float roll = rolling_friction(s, w, fr, forward_dir, dyn);
   const Vec3 total =
@@ -151,17 +159,18 @@ RSC_HD inline void calc_friction_impulse(const State& s, Vec3 inertia,
   fr.impulse = total * kFrictionScale;
 }
 
-RSC_HD inline void update_suspension(State& s, const Config& cfg,
-                                     const WheelFrames& fs, float dt) {
+RSC_HD inline void update_suspension(State &s, const Config &cfg,
+                                     const WheelFrames &fs, float dt) {
   const Vec3 inertia = local_inertia(cfg);
   float force[4];
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int i = 0; i < 4; ++i) {
-    const WheelFrame& fr = fs.f[i];
+    const WheelFrame &fr = fs.f[i];
     force[i] = 0.f;
-    if (!fr.contact) continue;
+    if (!fr.contact)
+      continue;
     const float spring = (cfg.wheels.w[i].rest_length - fr.suspension_length) *
                          kSuspensionStiffness * fr.clipped_inv;
     const float damp =
@@ -174,43 +183,50 @@ RSC_HD inline void update_suspension(State& s, const Config& cfg,
 #pragma unroll 1
 #endif
   for (int i = 0; i < 4; ++i) {
-    if (force[i] == 0.f) continue;
-    const WheelFrame& fr = fs.f[i];
+    if (force[i] == 0.f)
+      continue;
+    const WheelFrame &fr = fs.f[i];
     const Vec3 rel = fr.contact_point - s.pos;
     const float scale = force[i] * dt + s.wheels[i].extra_pushback;
     apply_impulse(s, inertia, fr.contact_normal * scale, rel);
   }
 }
 
-RSC_HD inline void apply_friction_impulses(State& s, const Config& cfg,
-                                           const WheelFrames& fs, float dt) {
+RSC_HD inline void apply_friction_impulses(State &s, const Config &cfg,
+                                           const WheelFrames &fs, float dt) {
   const Vec3 inertia = local_inertia(cfg);
   const Vec3 up_dir = up(s);
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int i = 0; i < 4; ++i) {
-    const WheelFrame& fr = fs.f[i];
-    if (is_zero(fr.impulse)) continue;
+    const WheelFrame &fr = fs.f[i];
+    if (is_zero(fr.impulse))
+      continue;
     const Vec3 offset = fr.contact_point - s.pos;
     const Vec3 rel = offset - up_dir * dot(up_dir, offset);
     apply_impulse(s, inertia, fr.impulse * dt, rel);
   }
 }
 
-RSC_HD inline void vehicle_first(State& s, const Config& cfg,
-                                 const ArenaView& arena, WheelFrames& fs,
-                                 const Vec3* ball_pos = nullptr,
-                                 const State* other = nullptr) {
+RSC_HD inline void vehicle_first(State &s, const Config &cfg,
+                                 const ArenaView &arena, WheelFrames &fs,
+                                 const Vec3 *ball_pos = nullptr,
+                                 const State *cars = nullptr,
+                                 int32_t self_idx = -1, int32_t num_cars = 0) {
   const Vec3 inertia = local_inertia(cfg);
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int i = 0; i < 4; ++i) {
+    int8_t hit_car = -1;
     wheel_frame(s, cfg.wheels.w[i], s.wheels[i], fs.f[i]);
-    raycast_wheel(s, cfg, i, arena, s.wheels[i], fs.f[i], ball_pos, other);
-    calc_friction_impulse(s, inertia, s.wheels[i], fs.f[i], other);
+    raycast_wheel(s, cfg, i, arena, s.wheels[i], fs.f[i], ball_pos, cars,
+                  self_idx, num_cars, &hit_car);
+    const State *dyn =
+        (cars != nullptr && hit_car >= 0) ? &cars[hit_car] : nullptr;
+    calc_friction_impulse(s, inertia, s.wheels[i], fs.f[i], dyn);
   }
 }
 
-}  // namespace rsc::car
+} // namespace rsc::car

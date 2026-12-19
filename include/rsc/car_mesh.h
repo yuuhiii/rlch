@@ -513,8 +513,9 @@ RSC_HD inline void collide_car_mesh(const car::State &s, const ArenaView &arena,
 
 RSC_HD inline void gather_car_world(const car::State &s, const car::Config &cfg,
                                     const ArenaView &arena,
-                                    const BroadphaseView &bp,
-                                    CarContacts &list) {
+                                    const BroadphaseView &bp, CarContacts &list,
+                                    Vec3 *out_lo = nullptr,
+                                    Vec3 *out_hi = nullptr) {
   list.count = 0;
   list.overflow = 0;
   const float threshold = car_breaking_threshold(cfg);
@@ -524,6 +525,10 @@ RSC_HD inline void gather_car_world(const car::State &s, const car::Config &cfg,
   Vec3 lo;
   Vec3 hi;
   car::aabb(s, cfg, lo, hi);
+  if (out_lo != nullptr)
+    *out_lo = lo;
+  if (out_hi != nullptr)
+    *out_hi = hi;
   const Vec3 pad = {threshold, threshold, threshold};
   lo = lo - pad;
   hi = hi + pad;
