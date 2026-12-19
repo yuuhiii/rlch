@@ -215,7 +215,24 @@ struct HotCounts {
   int32_t partial = 0;
   int32_t flipping = 0;
   int32_t failed = 0;
+  int32_t cold_failed = 0;
 };
+
+// The hot path is only a shortcut: for the ticks it takes, the cold step must
+// produce the same arena.
+template <int32_t C>
+bool hot_matches_cold(const ArenaMatch<C> &start, const ArenaMatch<C> &hot,
+                      const rsc::car::Controls *ctrls,
+                      const rsc::env::Shared &sh, int32_t num_cars,
+                      int32_t done) {
+  ArenaMatch<C> cold = start;
+  rsc::car::Controls local[C];
+  for (int32_t k = 0; k < C; ++k)
+    local[k] = ctrls[k];
+  rsc::env::clear_match_events<C>(cold, num_cars);
+  rsc::env::step_match_ticks<C>(cold, local, sh, done, num_cars / 2, num_cars);
+  return same_arena<C>(cold, hot, num_cars);
+}
 
 template <int32_t C>
 void check_hot_step(const ArenaMatch<C> &a, const rsc::car::Controls *ctrls,
@@ -236,6 +253,22 @@ void check_hot_step(const ArenaMatch<C> &a, const rsc::car::Controls *ctrls,
   n.partial += ref_done < kTicks ? 1 : 0;
   for (int32_t k = 0; k < num_cars; ++k)
     n.flipping += ref.cars[k].is_flipping || ref.cars[k].is_auto_flipping;
+  if (ref_done > 0 &&
+      !hot_matches_cold<C>(a, ref, ctrls, sh, num_cars, ref_done)) {
+    if (n.cold_failed < 5)
+      std::fprintf(stderr, "hot vs cold mismatch: C=%d done=%d\n", C, ref_done);
+    if (n.cold_failed < 1) {
+      ArenaMatch<C> cold = a;
+      rsc::car::Controls local2[C];
+      for (int32_t k = 0; k < C; ++k)
+        local2[k] = ctrls[k];
+      rsc::env::clear_match_events<C>(cold, num_cars);
+      rsc::env::step_match_ticks<C>(cold, local2, sh, ref_done, num_cars / 2,
+                                    num_cars);
+      describe_diff<C>(cold, ref, num_cars);
+    }
+    ++n.cold_failed;
+  }
   if (ref_done != got_done || !same_arena<C>(ref, soa.get(), num_cars) ||
       !soa.neighbours_untouched()) {
     if (n.failed < 5)
@@ -348,13 +381,14 @@ int32_t run_all(const rsc::env::Shared &sh) {
   run_hot_episodes<6>(sh, 3, n);
   const int32_t pad_failed = run_pad_fuzz(sh);
   std::printf("hot soa: %d/%d steps match (%d partial, %d flipping cars), "
-              "pad fuzz %d failures\n",
+              "%d hot-vs-cold mismatches, pad fuzz %d failures\n",
               n.checked - n.failed, n.checked, n.partial, n.flipping,
-              pad_failed);
+              n.cold_failed, pad_failed);
   const bool covered = n.checked >= 200 && n.partial > 0 && n.flipping > 0;
   if (!covered)
     std::fprintf(stderr, "hot soa: too few eligible cases to be meaningful\n");
-  return n.failed == 0 && pad_failed == 0 && covered ? 0 : 1;
+  return n.failed == 0 && n.cold_failed == 0 && pad_failed == 0 && covered ? 0
+                                                                           : 1;
 }
 
 } // namespace
