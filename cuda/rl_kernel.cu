@@ -49,20 +49,67 @@ __device__ inline void rl_reset_after_done(
   next_view.set_episode_count(episodes);
 }
 
+__device__ inline void rl_snapshot_terminal_state(
+    env::RlStateSoa terminal_rl_state, const env::RlStateSoaView& view,
+    int32_t i) {
+  if (terminal_rl_state.words == nullptr) return;
+  env::RlStateSoaView terminal = env::rl_state_view(terminal_rl_state, i);
+  for (int32_t w = 0; w < env::soa::kRlStateWords; ++w) {
+    terminal.set_word(w, view.get_word(w));
+  }
+}
+
+#if defined(RSC_CUDA_STUB_HOST) && !defined(RSC_CUDA_STUB_WARP_STATS)
 __device__ inline void rl_record_finalize_stats(unsigned long long* stats,
-                                                const StepAccum* acc,
-                                                uint8_t term, uint8_t trunc,
-                                                uint8_t is_done) {
-  if (stats == nullptr) return;
+                                                bool valid, uint8_t term,
+                                                uint8_t trunc, uint8_t is_done,
+                                                unsigned long long ticks) {
+  if (!valid || stats == nullptr) return;
   atomicAdd(stats + kRlStatSteps, 1ull);
   if (term != 0u) atomicAdd(stats + kRlStatTerminated, 1ull);
   if (trunc != 0u) atomicAdd(stats + kRlStatTruncated, 1ull);
   if (is_done != 0u) atomicAdd(stats + kRlStatResets, 1ull);
-  if (acc != nullptr && acc->ticks_run > 0) {
-    atomicAdd(stats + kRlStatTicks,
-              static_cast<unsigned long long>(acc->ticks_run));
-  }
+  if (ticks > 0ull) atomicAdd(stats + kRlStatTicks, ticks);
 }
+#else
+__device__ inline void rl_record_finalize_stats(unsigned long long* stats,
+                                                bool valid, uint8_t term,
+                                                uint8_t trunc, uint8_t is_done,
+                                                unsigned long long ticks) {
+  if (stats == nullptr) return;
+  constexpr unsigned int kFullMask = 0xffffffffu;
+  const unsigned int valid_mask = __ballot_sync(kFullMask, valid ? 1 : 0);
+  const unsigned int term_mask =
+      __ballot_sync(kFullMask, valid && term != 0u ? 1 : 0);
+  const unsigned int trunc_mask =
+      __ballot_sync(kFullMask, valid && trunc != 0u ? 1 : 0);
+  const unsigned int reset_mask =
+      __ballot_sync(kFullMask, valid && is_done != 0u ? 1 : 0);
+  unsigned long long tick_sum = valid ? ticks : 0ull;
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    tick_sum += __shfl_down_sync(kFullMask, tick_sum,
+                                 static_cast<unsigned int>(offset));
+  }
+  if ((threadIdx.x & 31u) != 0u) return;
+  if (valid_mask != 0u) {
+    atomicAdd(stats + kRlStatSteps,
+              static_cast<unsigned long long>(__popc(valid_mask)));
+  }
+  if (term_mask != 0u) {
+    atomicAdd(stats + kRlStatTerminated,
+              static_cast<unsigned long long>(__popc(term_mask)));
+  }
+  if (trunc_mask != 0u) {
+    atomicAdd(stats + kRlStatTruncated,
+              static_cast<unsigned long long>(__popc(trunc_mask)));
+  }
+  if (reset_mask != 0u) {
+    atomicAdd(stats + kRlStatResets,
+              static_cast<unsigned long long>(__popc(reset_mask)));
+  }
+  if (tick_sum != 0ull) atomicAdd(stats + kRlStatTicks, tick_sum);
+}
+#endif
 
 __device__ inline int32_t rl_make_obs_views(
     obs::ObsOutputView views[obs::kObsMaxOutputs],
@@ -225,7 +272,8 @@ __global__ void __launch_bounds__(kBlockSize, 8)
 }
 
 __global__ void rl_finalize_kernel(
-    env::Arena1v1Soa state, env::RlStateSoa rl_state, const StepAccum* accum,
+    env::Arena1v1Soa state, env::RlStateSoa rl_state,
+    env::RlStateSoa terminal_rl_state, const StepAccum* accum,
     const float* controls, const reward::RewardConfig* reward_cfg,
     const reset::ResetConfig* reset_cfg,
     const reset::DeviceResetParams* reset_params, float* reward_out,
@@ -233,36 +281,46 @@ __global__ void rl_finalize_kernel(
     env::Arena1v1* terminal_state, uint8_t* reset_mask,
     unsigned long long* stats, int32_t count) {
   const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count) return;
-  const env::RlStateSoaView view = env::rl_state_view(rl_state, i);
-  const StepAccum* acc_i = accum != nullptr ? accum + i : nullptr;
-  reward::RewardSnapshot snapshot{};
-  fill_reward_snapshot_soa_device(state, acc_i, &rl_state, i,
-                                  view.episode_steps(),
-                                  view.steps_since_touch(), snapshot);
-  float rew[2] = {0.f, 0.f};
-  reward::evaluate_reward(*reward_cfg, snapshot, rew);
-  reward_out[i * 2 + 0] = rew[0];
-  reward_out[i * 2 + 1] = rew[1];
-  float next_action[2][env::kControlWidth];
-  rl_load_next_action(controls, i, next_action);
-  reward::RlHistory next_history{};
-  const reward::RlRewardStepStatus status = reward::update_reward_history(
-      *reward_cfg, snapshot, next_action, next_history);
-  const uint8_t term = status.terminated != 0u ? 1u : 0u;
-  const uint8_t trunc = status.truncated != 0u ? 1u : 0u;
-  const uint8_t is_done = (term != 0u || trunc != 0u) ? 1u : 0u;
-  terminated[i] = term;
-  truncated[i] = trunc;
-  done[i] = is_done;
-  if (reset_mask != nullptr) reset_mask[i] = is_done;
-  if (is_done != 0u) {
-    rl_reset_after_done(state, rl_state, view, i, reset_cfg, reset_params,
-                        terminal_state);
-  } else {
-    store_reward_history_soa(rl_state, i, next_history);
+  const bool valid = i < count;
+  uint8_t term = 0u;
+  uint8_t trunc = 0u;
+  uint8_t is_done = 0u;
+  unsigned long long ticks = 0ull;
+  if (valid) {
+    const env::RlStateSoaView view = env::rl_state_view(rl_state, i);
+    const StepAccum* acc_i = accum != nullptr ? accum + i : nullptr;
+    reward::RewardSnapshot snapshot{};
+    fill_reward_snapshot_soa_device(state, acc_i, &rl_state, i,
+                                    view.episode_steps(),
+                                    view.steps_since_touch(), snapshot);
+    float rew[2] = {0.f, 0.f};
+    reward::evaluate_reward(*reward_cfg, snapshot, rew);
+    reward_out[i * 2 + 0] = rew[0];
+    reward_out[i * 2 + 1] = rew[1];
+    float next_action[2][env::kControlWidth];
+    rl_load_next_action(controls, i, next_action);
+    reward::RlHistory next_history{};
+    const reward::RlRewardStepStatus status = reward::update_reward_history(
+        *reward_cfg, snapshot, next_action, next_history);
+    term = status.terminated != 0u ? 1u : 0u;
+    trunc = status.truncated != 0u ? 1u : 0u;
+    is_done = (term != 0u || trunc != 0u) ? 1u : 0u;
+    terminated[i] = term;
+    truncated[i] = trunc;
+    done[i] = is_done;
+    if (reset_mask != nullptr) reset_mask[i] = is_done;
+    if (is_done != 0u) {
+      rl_snapshot_terminal_state(terminal_rl_state, view, i);
+      rl_reset_after_done(state, rl_state, view, i, reset_cfg, reset_params,
+                          terminal_state);
+    } else {
+      store_reward_history_soa(rl_state, i, next_history);
+    }
+    if (acc_i != nullptr && acc_i->ticks_run > 0) {
+      ticks = static_cast<unsigned long long>(acc_i->ticks_run);
+    }
   }
-  rl_record_finalize_stats(stats, acc_i, term, trunc, is_done);
+  rl_record_finalize_stats(stats, valid, term, trunc, is_done, ticks);
 }
 
 __global__ void rl_obs_kernel(env::Arena1v1Soa state, env::RlStateSoa rl_state,
@@ -387,6 +445,7 @@ cudaError_t launch_rl_step(env::Arena1v1Soa state, const float* controls,
 }
 
 cudaError_t launch_rl_finalize(env::Arena1v1Soa state, env::RlStateSoa rl_state,
+                               env::RlStateSoa terminal_rl_state,
                                const StepAccum* accum, const float* controls,
                                const reward::RewardConfig* reward_cfg,
                                const reset::ResetConfig* reset_cfg,
@@ -398,9 +457,9 @@ cudaError_t launch_rl_finalize(env::Arena1v1Soa state, env::RlStateSoa rl_state,
                                int32_t count, cudaStream_t stream) {
   if (count <= 0) return cudaSuccess;
   rl_finalize_kernel<<<blocks_for(count), kBlockSize, 0, stream>>>(
-      state, rl_state, accum, controls, reward_cfg, reset_cfg, reset_params,
-      reward_out, terminated, truncated, done, terminal_state, reset_mask,
-      stats, count);
+      state, rl_state, terminal_rl_state, accum, controls, reward_cfg,
+      reset_cfg, reset_params, reward_out, terminated, truncated, done,
+      terminal_state, reset_mask, stats, count);
   return cudaGetLastError();
 }
 
