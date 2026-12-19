@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 #include "rsc/ball_step.h"
@@ -371,38 +372,51 @@ step_coupled_match(ball::BallState &b, car::State cars[MaxC],
   }
   {
     using Traits = MatchSysTraits<MaxC>;
-    solve::SystemT<1 + MaxC, Traits::kMaxRows, Traits::kMaxFrictions> sys;
-    if (ball_hit)
-      ball::setup_body(sys.bodies[0], b, asleep);
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (!cars[k].is_demoed)
-        setup_car_body(sys.bodies[1 + k], cars[k], cfg, f[k]);
+    using CoupledSys =
+        solve::SystemT<1 + MaxC, Traits::kMaxRows, Traits::kMaxFrictions>;
+    using BallSys = solve::SystemT<1, 17, 1>;
+    static_assert(alignof(CoupledSys) <= 16 && alignof(BallSys) <= 16);
+    constexpr size_t kSysBytes = sizeof(CoupledSys) > sizeof(BallSys)
+                                     ? sizeof(CoupledSys)
+                                     : sizeof(BallSys);
+    alignas(16) uint8_t sys_buf[kSysBytes];
+    {
+      CoupledSys &sys = *reinterpret_cast<CoupledSys *>(sys_buf);
+      sys = CoupledSys{};
+      if (ball_hit)
+        ball::setup_body(sys.bodies[0], b, asleep);
+      for (int32_t k = 0; k < num_cars; ++k) {
+        if (!cars[k].is_demoed)
+          setup_car_body(sys.bodies[1 + k], cars[k], cfg, f[k]);
+      }
+      for (int32_t k = 0; k < num_cars; ++k) {
+        if (hc[k].valid)
+          add_car_ball_row(sys, 1 + k, cars[k], b, hc[k]);
+      }
+      for (int32_t p = 0; p < pairs.count; ++p) {
+        const int32_t ca = pairs.car_a[p];
+        const int32_t cb = pairs.car_b[p];
+        add_car_car_rows(sys, 1 + ca, 1 + cb, cars[ca], cars[cb], pairs.cc[p]);
+      }
+      for (int32_t k = 0; k < num_cars; ++k) {
+        if (!cars[k].is_demoed)
+          add_car_world_rows(sys, 1 + k, cars[k], wl[k]);
+      }
+      if (ball_hit && !asleep)
+        ball::add_ball_world_rows(sys, list, b.pos);
+      solve::solve(sys);
+      if (ball_hit)
+        ball::write_back(b, sys.bodies[0], ball_cache);
+      for (int32_t k = 0; k < num_cars; ++k) {
+        if (!cars[k].is_demoed)
+          write_back_car(cars[k], sys.bodies[1 + k], car_cache[k]);
+      }
     }
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (hc[k].valid)
-        add_car_ball_row(sys, 1 + k, cars[k], b, hc[k]);
-    }
-    for (int32_t p = 0; p < pairs.count; ++p) {
-      const int32_t ca = pairs.car_a[p];
-      const int32_t cb = pairs.car_b[p];
-      add_car_car_rows(sys, 1 + ca, 1 + cb, cars[ca], cars[cb], pairs.cc[p]);
-    }
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (!cars[k].is_demoed)
-        add_car_world_rows(sys, 1 + k, cars[k], wl[k]);
-    }
-    if (ball_hit && !asleep)
-      ball::add_ball_world_rows(sys, list, b.pos);
-    solve::solve(sys);
-    if (ball_hit)
-      ball::write_back(b, sys.bodies[0], ball_cache);
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (!cars[k].is_demoed)
-        write_back_car(cars[k], sys.bodies[1 + k], car_cache[k]);
+    if (!ball_hit) {
+      BallSys &bsys = *reinterpret_cast<BallSys *>(sys_buf);
+      ball::step_into(b, arena, bp, list, bsys);
     }
   }
-  if (!ball_hit)
-    ball::step(b, arena, bp, list);
 }
 
 template <int32_t MaxC>
