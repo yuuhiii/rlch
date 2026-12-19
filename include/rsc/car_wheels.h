@@ -48,12 +48,15 @@ RSC_HD inline float extra_pushback(const State &s, Vec3 inertia,
   return (impulse < 0.f ? 0.f : impulse) / 4.f;
 }
 
+RSC_HD inline void wheel_frame(const State &s, const WheelSpec &spec, float c,
+                               float sn, WheelFrame &fr) {
+  fr.hard_point = s.pos + apply(s.basis, spec.connection);
+  fr.lateral_dir = s.basis.c1 * c - s.basis.c0 * sn;
+}
+
 RSC_HD inline void wheel_frame(const State &s, const WheelSpec &spec,
                                const Wheel &w, WheelFrame &fr) {
-  fr.hard_point = s.pos + apply(s.basis, spec.connection);
-  const float c = std::cos(w.steer_angle);
-  const float sn = std::sin(w.steer_angle);
-  fr.lateral_dir = s.basis.c1 * c - s.basis.c0 * sn;
+  wheel_frame(s, spec, std::cos(w.steer_angle), std::sin(w.steer_angle), fr);
 }
 
 RSC_HD inline void raycast_wheel(const State &s, const Config &cfg, int i,
@@ -215,12 +218,15 @@ RSC_HD inline void vehicle_first(State &s, const Config &cfg,
                                  const State *cars = nullptr,
                                  int32_t self_idx = -1, int32_t num_cars = 0) {
   const Vec3 inertia = local_inertia(cfg);
+  const float front_c = std::cos(s.wheels[0].steer_angle);
+  const float front_s = std::sin(s.wheels[0].steer_angle);
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int i = 0; i < 4; ++i) {
     int8_t hit_car = -1;
-    wheel_frame(s, cfg.wheels.w[i], s.wheels[i], fs.f[i]);
+    wheel_frame(s, cfg.wheels.w[i], i < 2 ? front_c : 1.f,
+                i < 2 ? front_s : 0.f, fs.f[i]);
     raycast_wheel(s, cfg, i, arena, s.wheels[i], fs.f[i], ball_pos, cars,
                   self_idx, num_cars, &hit_car);
     const State *dyn =
