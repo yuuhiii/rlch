@@ -495,8 +495,7 @@ class TrainingProfileTests(unittest.TestCase):
         self.assertEqual(p.train_args().lr, 0.001)
         custom = p.merge({"observation": {"profile": "custom",
                                           "obs_spec": self.custom_obs()}})
-        with self.assertRaises(rp.ProfileValidationError):
-            rp.train_args(custom)
+        self.assertEqual(rp.train_args(custom).obs_profile, "custom")
 
     def test_apply_runtime_reward_and_reset_live(self):
         p = rp.from_existing_profiles(count=2)

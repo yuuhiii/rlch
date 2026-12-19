@@ -44,7 +44,7 @@ import inspect
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +61,8 @@ __all__ = [
     "materialize_action_table",
     "resolve_object",
     "build_policy",
+    "construct_policy",
+    "has_policy_spec",
     "data_type_specs",
     "ACTION_WIDTH",
 ]
@@ -1600,17 +1602,65 @@ def _accepts_keyword(func: Any, name: str) -> bool:
     return False
 
 
+def _names_keyword(func: Any, name: str) -> bool:
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    parameter = signature.parameters.get(name)
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def construct_policy(
+    target: Any, args: Sequence[Any] = (), kwargs: Mapping[str, Any] | None = None,
+    obs_shapes: Any = None, action_shape: Any = None,
+    extra: Mapping[str, Any] | None = None, label: str = "policy"
+) -> Any:
+    """Invoke a resolved policy factory with the canonical keyword contract.
+
+    ``obs_shapes`` and ``action_shape`` are injected when the callable accepts
+    them (by name or ``**kwargs``). Each ``extra`` entry (for example
+    ``obs_dim``, ``action_spec``, ``device``) is injected only when the
+    callable names that parameter explicitly. Explicit ``kwargs`` always win.
+    """
+
+    if not callable(target):
+        _fail("architecture.type", f"resolved object {target!r} is not callable")
+    call_kwargs = dict(kwargs or {})
+    if "obs_shapes" not in call_kwargs and _accepts_keyword(target, "obs_shapes"):
+        call_kwargs["obs_shapes"] = obs_shapes
+    if "action_shape" not in call_kwargs and _accepts_keyword(
+        target, "action_shape"
+    ):
+        call_kwargs["action_shape"] = action_shape
+    for name, value in (extra or {}).items():
+        if name not in call_kwargs and _names_keyword(target, name):
+            call_kwargs[name] = value
+    try:
+        return target(*args, **call_kwargs)
+    except ProfileValidationError:
+        raise
+    except Exception as exc:
+        raise ProfileResolutionError(
+            f"failed to construct policy from {label!r}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+
+
 def build_policy(
     profile: TrainingProfile | Mapping[str, Any], obs_shapes: Any,
-    action_shape: Any = None
+    action_shape: Any = None, extra: Mapping[str, Any] | None = None
 ) -> Any:
     """Resolve and construct a user-supplied policy/network factory.
 
     The architecture is read from ``profile.architecture`` or
     ``profile.policy``.  With ``factory=True`` (the default) the resolved
-    callable is invoked as ``target(*args, **kwargs)``; ``obs_shapes`` and
-    ``action_shape`` are injected as keyword arguments when the callable
-    accepts them (explicit kwargs of the same name take precedence).  With
+    callable is invoked through :func:`construct_policy`: ``obs_shapes`` and
+    ``action_shape`` are injected when accepted, ``extra`` entries only when
+    named explicitly, and explicit kwargs take precedence.  With
     ``factory=False`` the resolved object (for example a registered singleton)
     is returned unchanged and must not carry args/kwargs.
     """
@@ -1636,24 +1686,17 @@ def build_policy(
                   "factory=False uses the resolved object directly and "
                   "cannot accept args/kwargs")
         return target
-    if not callable(target):
-        _fail("architecture.type",
-              f"resolved object {target!r} is not callable")
-    if "obs_shapes" not in kwargs and _accepts_keyword(target, "obs_shapes"):
-        kwargs["obs_shapes"] = obs_shapes
-    if "action_shape" not in kwargs and _accepts_keyword(
-        target, "action_shape"
-    ):
-        kwargs["action_shape"] = action_shape
-    try:
-        return target(*args, **kwargs)
-    except ProfileValidationError:
-        raise
-    except Exception as exc:
-        raise ProfileResolutionError(
-            f"failed to construct policy from {spec['type']!r}: "
-            f"{type(exc).__name__}: {exc}"
-        ) from exc
+    return construct_policy(target, args, kwargs, obs_shapes=obs_shapes,
+                            action_shape=action_shape, extra=extra,
+                            label=str(spec["type"]))
+
+
+def has_policy_spec(profile: TrainingProfile | Mapping[str, Any]) -> bool:
+    """Whether ``profile`` declares an ``architecture`` or ``policy`` spec."""
+
+    canonical = _as_profile(profile)
+    data = canonical._canonical_dict()
+    return bool(data["architecture"] or data["policy"])
 
 
 def data_type_specs(
@@ -1753,22 +1796,14 @@ def train_args(
 ) -> TrainArgs:
     """Map a profile to ``tools/train_nexto_rl.py`` argument attributes.
 
-    Custom observation/reward/reset specs are accepted by TrainStepper but not
-    by the example CLI, so mapping them raises ProfileValidationError.
+    Custom observation/reward/reset sections map to ``"custom"``; the trainer
+    then needs the profile itself (``--profile``) to receive the specs.
     """
 
     canonical = _as_profile(profile)
     c = canonical.to_dict()
     env = c["env"]
     train = c["train"]
-    for section, key in (
-        ("observation", "obs_profile"), ("reward", "reward_profile"),
-        ("reset", "reset_profile"),
-    ):
-        if c[section]["profile"] == "custom":
-            _fail(f"{section}.profile",
-                  f"custom specs cannot be represented by tools/"
-                  f"train_nexto_rl.py ({key})")
     logging = c["logging"]
     resolved_out = out_dir if out_dir is not None else logging["log_dir"]
     if resolved_out is not None:

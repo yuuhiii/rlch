@@ -1204,13 +1204,13 @@ class ProfileIntegrationTests(unittest.TestCase):
              mock.patch.object(self.trainer.torch.cuda, "synchronize"), \
              mock.patch.object(self.trainer.torch.cuda, "manual_seed_all"), \
              mock.patch.object(self.trainer, "build_policy",
-                               side_effect=lambda prof, a, obs_dim, dev: self.trainer.ActorCritic(obs_dim, hidden=8)), \
+                               side_effect=lambda prof, a, obs_dim, dev, **kw: self.trainer.ActorCritic(obs_dim, hidden=8)), \
              mock.patch.object(self.trainer.torch, "optim",
                                new=types.SimpleNamespace(Adam=lambda *a, **k: object())), \
              mock.patch.object(self.trainer, "collect_rollout"), \
              mock.patch.object(self.trainer, "ppo_update", return_value=(0.0, 0.0, 0.0)), \
              mock.patch.object(self.trainer, "allocate_buffers",
-                               side_effect=lambda n, rs, od, dev: self.trainer.RolloutBuffers(
+                               side_effect=lambda n, rs, od, dev, **kw: self.trainer.RolloutBuffers(
                                    obs=torch.zeros(rs, n, 2, od), raw_actions=torch.zeros(rs, n, 2, 8),
                                    logp=torch.zeros(rs, n, 2), values=torch.zeros(rs, n, 2),
                                    rewards=torch.zeros(rs, n, 2), next_values=torch.zeros(rs, n, 2),
@@ -1293,6 +1293,7 @@ def _load_trainer_module():
     spec = importlib.util.spec_from_file_location("train_nexto_rl_under_test", path)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -1455,6 +1456,230 @@ class TrainerCpuTests(unittest.TestCase):
                 self.trainer.parse_args(["--count", "0"])
             )
 
+
+
+class _StructuredCpuEnv:
+    """CPU env with a shared ``ball [N, 6]`` and per-player ``tokens [N, 2, 3, 4]``."""
+
+    def __init__(self, n_envs=2, discrete_rows=None, collect_final_obs=True):
+        self.count = n_envs
+        self.collect_final_obs = collect_final_obs
+        self.obs_profile = "raw_flat"
+        self.obs_names = ["ball", "tokens"]
+        self.obs_shapes = {"ball": [n_envs, 6], "tokens": [n_envs, 2, 3, 4]}
+        self.obs_scopes = {"ball": rt.SHARED, "tokens": rt.PER_PLAYER}
+        self.num_players = 2
+        self.rows = discrete_rows
+        self.action_profile = "discrete" if discrete_rows else "continuous"
+        self.action_shape = (discrete_rows,) if discrete_rows else (8,)
+        self._obs = {"ball": torch.zeros(n_envs, 6),
+                     "tokens": torch.zeros(n_envs, 2, 3, 4)}
+        self._terminal_obs = {k: v.clone() for k, v in self._obs.items()}
+        self._rewards = torch.zeros(n_envs, 2)
+        self._terminated = torch.zeros(n_envs, dtype=torch.uint8)
+        self._truncated = torch.zeros(n_envs, dtype=torch.uint8)
+        self._done = torch.zeros(n_envs, dtype=torch.uint8)
+        self.steps = 0
+        self.actions = []
+
+    @property
+    def obs(self):
+        return self._obs
+
+    @property
+    def terminal_obs(self):
+        return self._terminal_obs
+
+    def flatten_obs(self, obs=None, mode=None, player=None):
+        obs = self._obs if obs is None else obs
+        return rt.flatten_obs_generic(obs, self.obs_scopes, self.obs_names)
+
+    def step(self, actions):
+        n = self.count
+        self.steps += 1
+        self.actions.append(actions.clone())
+        assert actions.is_contiguous()
+        if self.rows:
+            assert actions.dtype == torch.int64 and tuple(actions.shape) == (n, 2)
+            assert int(actions.min()) >= 0 and int(actions.max()) < self.rows
+            seat = actions.float() / self.rows
+        else:
+            assert actions.dtype == torch.float32 and tuple(actions.shape) == (n, 2, 8)
+            seat = actions.mean(dim=-1)
+        for key, value in self._obs.items():
+            self._terminal_obs[key].copy_(value)
+        self._obs["tokens"].add_(seat[:, :, None, None] * 0.01)
+        self._obs["ball"].add_(seat.mean(dim=1, keepdim=True) * 0.02)
+        self._rewards[:, 0] = 1.0 - seat[:, 0]
+        self._rewards[:, 1] = -1.0 - seat[:, 1]
+        term = torch.zeros(n, dtype=torch.uint8)
+        trunc = torch.zeros(n, dtype=torch.uint8)
+        if self.steps % 2 == 0:
+            trunc[0] = 1
+        if self.steps % 3 == 0:
+            term[min(1, n - 1)] = 1
+        trunc[(term == 1) & (trunc == 1)] = 0
+        self._terminated.copy_(term)
+        self._truncated.copy_(trunc)
+        self._done.copy_(torch.maximum(term, trunc))
+        return StepResult(obs=self._obs, rewards=self._rewards,
+                          terminated=self._terminated, truncated=self._truncated,
+                          done=self._done)
+
+
+class _DictPolicy(torch.nn.Module):
+    accepts_dict_obs = True
+
+    def __init__(self, obs_shapes, action_shape, discrete=False):
+        super().__init__()
+        self.obs_shapes = obs_shapes
+        self.discrete = discrete
+        self.rows_seen = []
+        self.body = torch.nn.Linear(6 + 12, 16)
+        self.pi = torch.nn.Linear(16, action_shape[0])
+        self.v = torch.nn.Linear(16, 1)
+        if not discrete:
+            self.log_std = torch.nn.Parameter(torch.zeros(action_shape[0]))
+
+    def _hidden(self, obs):
+        assert isinstance(obs, dict)
+        self.rows_seen.append({k: tuple(v.shape) for k, v in obs.items()})
+        tokens = obs["tokens"].reshape(obs["tokens"].shape[0], -1)
+        return torch.tanh(self.body(torch.cat([obs["ball"], tokens], dim=-1)))
+
+    def distribution(self, obs):
+        out = self.pi(self._hidden(obs))
+        if self.discrete:
+            return torch.distributions.Categorical(logits=out)
+        return torch.distributions.Normal(out, self.log_std.exp().expand_as(out))
+
+    def value(self, obs):
+        return self.v(self._hidden(obs)).squeeze(-1)
+
+
+def _ppo_args(steps=3):
+    return types.SimpleNamespace(rollout_steps=steps, epochs=2, minibatch_size=4,
+                                 gamma=0.99, lam=0.95, clip_eps=0.2, vf_coef=0.5,
+                                 ent_coef=0.01, grad_clip=0.5, collect_final_obs=True)
+
+
+class StructuredObsTests(unittest.TestCase):
+    def test_generic_flatten_matches_nexto_and_repeats_shared(self):
+        q = torch.randn(3, 2, 32)
+        kv = torch.randn(3, 2, 37, 24)
+        scopes = {"q": rt.PER_PLAYER, "kv": rt.PER_PLAYER}
+        generic = rt.flatten_obs_generic({"q": q, "kv": kv}, scopes, ["q", "kv"])
+        torch.testing.assert_close(generic, flatten_obs({"q": q, "kv": kv}, mode="nexto"))
+        ball = torch.randn(3, 6)
+        tokens = torch.randn(3, 2, 3, 4)
+        mixed = {"ball": ball, "tokens": tokens}
+        mixed_scopes = {"ball": rt.SHARED, "tokens": rt.PER_PLAYER}
+        flat = rt.flatten_obs_generic(mixed, mixed_scopes, ["ball", "tokens"])
+        self.assertEqual(tuple(flat.shape), (3, 2, 18))
+        torch.testing.assert_close(flat[:, 0, :6], ball)
+        torch.testing.assert_close(flat[:, 1, :6], ball)
+        rows = rt.seat_batch_obs(mixed, mixed_scopes)
+        self.assertEqual(tuple(rows["ball"].shape), (6, 6))
+        self.assertEqual(tuple(rows["tokens"].shape), (6, 3, 4))
+        torch.testing.assert_close(rows["tokens"][3], tokens[1, 1])
+        torch.testing.assert_close(rows["ball"][3], ball[1])
+        with self.assertRaises(ValueError):
+            rt.seat_major(torch.zeros(3, 5), rt.PER_PLAYER)
+
+    def test_scopes_come_from_spec_sections_not_shapes(self):
+        spec = {
+            "outputs": [{"name": "pair", "shape": {"rank": 1, "sizes": [2]}},
+                        {"name": "seat", "shape": {"rank": 2, "sizes": [2, 5]}}],
+            "sections": [{"kind": "scalar", "output_id": 0, "scope": "shared"},
+                         {"kind": "scalar", "output_id": 1, "scope": "per_player"}],
+        }
+        shapes = {"pair": [4, 2], "seat": [4, 2, 5]}
+        scopes = rt.obs_output_scopes(["pair", "seat"], shapes, spec)
+        self.assertEqual(scopes, {"pair": rt.SHARED, "seat": rt.PER_PLAYER})
+        builtin = rt.obs_output_scopes(["raw_flat"], {"raw_flat": [4, 2, 81]})
+        self.assertEqual(builtin, {"raw_flat": rt.PER_PLAYER})
+
+    def test_dict_native_policy_rollout_and_update(self):
+        mod = _load_trainer_module()
+        for rows in (None, 5):
+            torch.manual_seed(1)
+            env = _StructuredCpuEnv(discrete_rows=rows)
+            space = mod.env_action_space(env)
+            shapes = {k: tuple(v) for k, v in env.obs_shapes.items()}
+            model = _DictPolicy(shapes, space.shape, discrete=space.discrete)
+            buf = mod.allocate_buffers(env.count, 3, shapes, torch.device("cpu"),
+                                       seats=2, action_space=space,
+                                       obs_scopes=env.obs_scopes)
+            self.assertEqual(tuple(buf.obs["ball"].shape), (3, 2, 6))
+            self.assertEqual(tuple(buf.obs["tokens"].shape), (3, 2, 2, 3, 4))
+            args = _ppo_args()
+            mod.collect_rollout(env, model, buf, args)
+            self.assertEqual(model.rows_seen[0], {"ball": (4, 6), "tokens": (4, 3, 4)})
+            if rows:
+                self.assertEqual(buf.raw_actions.dtype, torch.int64)
+                self.assertEqual(tuple(buf.raw_actions.shape), (3, 2, 2))
+            else:
+                self.assertEqual(tuple(buf.raw_actions.shape), (3, 2, 2, 8))
+            optimizer = torch.optim.Adam(model.parameters(), lr=1e-2)
+            before = [p.detach().clone() for p in model.parameters()]
+            losses = mod.ppo_update(model, optimizer, buf, args)
+            self.assertTrue(all(math.isfinite(v) for v in losses))
+            self.assertTrue(any(not torch.equal(a, b.detach())
+                                for a, b in zip(before, model.parameters())))
+            self.assertIn({"ball": (4, 6), "tokens": (4, 3, 4)}, model.rows_seen)
+
+    def test_discrete_flat_policy_and_action_sampler_hook(self):
+        mod = _load_trainer_module()
+        env = _StructuredCpuEnv(discrete_rows=7)
+        space = mod.env_action_space(env)
+        self.assertEqual(space, mod.ActionSpace(True, (7,)))
+        model = mod.ActorCritic(18, action_dim=7, hidden=8, discrete=True)
+        buf = mod.allocate_buffers(env.count, 3, 18, torch.device("cpu"),
+                                   action_space=space, obs_scopes=env.obs_scopes)
+        args = _ppo_args()
+        args.action_sampler = lambda dist: torch.full(dist.logits.shape[:-1], 6,
+                                                      dtype=torch.int64)
+        mod.collect_rollout(env, model, buf, args)
+        self.assertTrue(all(bool((a == 6).all()) for a in env.actions))
+        self.assertTrue(bool((buf.raw_actions == 6).all()))
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-2)
+        self.assertTrue(all(math.isfinite(v)
+                            for v in mod.ppo_update(model, optimizer, buf, args)))
+
+    def test_build_policy_uses_canonical_profile_contract(self):
+        mod = _load_trainer_module()
+        rp = importlib.import_module("python.rl_profile")
+        seen = {}
+
+        def factory(obs_shapes, action_shape, obs_dim, action_spec, discrete):
+            seen.update(obs_shapes=obs_shapes, action_shape=action_shape,
+                        obs_dim=obs_dim, action_spec=action_spec)
+            return mod.ActorCritic(obs_dim, action_dim=action_shape[0],
+                                   hidden=8, discrete=discrete)
+
+        args = types.SimpleNamespace(hidden=8)
+        space = mod.ActionSpace(True, (5,))
+        shapes = {"q": (2, 2, 32)}
+        profile = rp.TrainingProfile(architecture={"type": factory})
+        model = mod.build_policy(profile, args, 32, torch.device("cpu"),
+                                 obs_shapes=shapes, action_space=space)
+        self.assertTrue(model.discrete)
+        self.assertEqual(seen["obs_shapes"], shapes)
+        self.assertEqual(seen["action_shape"], (5,))
+        self.assertEqual(seen["obs_dim"], 32)
+        self.assertEqual(seen["action_spec"]["kind"], "discrete")
+        fixed = rp.TrainingProfile(architecture={
+            "type": "tools.train_nexto_rl:CONTROL_CHANNELS", "factory": False})
+        self.assertEqual(mod.build_policy(fixed, args, 4, torch.device("cpu")),
+                         mod.CONTROL_CHANNELS)
+        clash = rp.TrainingProfile(architecture={"type": factory},
+                                   policy={"type": mod.ActorCritic})
+        with self.assertRaises(rp.ProfileValidationError):
+            mod.build_policy(clash, args, 4, torch.device("cpu"))
+        plain = mod.build_policy(rp.TrainingProfile(), args, 4, torch.device("cpu"),
+                                 action_space=space)
+        self.assertIsInstance(plain, mod.ActorCritic)
+        self.assertTrue(plain.discrete)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
