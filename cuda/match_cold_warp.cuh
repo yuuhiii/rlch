@@ -105,6 +105,7 @@ __device__ inline void warp_pads_pre_tick(ArenaScratch<C> &ws, int32_t lane) {
   if (lane == 0) {
     ws.locks.active =
         static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+    pads::put_mask(ws.a.pads.active_bits, ws.locks.active);
   }
 }
 
