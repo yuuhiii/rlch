@@ -32,7 +32,7 @@ inline bool &obs_staged() {
   return value;
 }
 
-constexpr int32_t kColdCounterWords = 2;
+constexpr int32_t kColdCounterWords = 4;
 constexpr int32_t kMaxCachedDevices = 16;
 
 inline int32_t sm_count() {
@@ -54,6 +54,7 @@ struct StepScratch {
   int32_t *active = nullptr;
   uint8_t *remaining = nullptr;
   int32_t *active_count = nullptr;
+  int32_t *wall_active = nullptr;
 };
 
 constexpr int32_t match_bucket_cap(int32_t num_cars) {
