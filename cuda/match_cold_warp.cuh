@@ -52,6 +52,8 @@ template <int32_t C> struct ArenaScratch {
   int32_t need_coupled;
   uint32_t tick_seed;
   uint32_t demoed_mask;
+  uint16_t raw_refs[pair::MatchSysTraits<C>::kMaxRows];
+  int32_t raw_count;
 };
 
 template <int32_t C>
@@ -176,6 +178,108 @@ __device__ inline void warp_build_pairs_and_check(ArenaScratch<C> &ws,
 }
 
 template <int32_t C>
+__device__ inline int32_t
+build_raw_contact_refs(ArenaScratch<C> &ws, int32_t num_cars, uint32_t demoed,
+                       bool ball_hit, bool asleep) {
+  int32_t n = 0;
+  constexpr int32_t cap = pair::MatchSysTraits<C>::kMaxRows;
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if (ws.hc[k].valid && n < cap)
+      ws.raw_refs[n++] = static_cast<uint16_t>((0u << 14) | k);
+  }
+  for (int32_t p = 0; p < ws.pairs.count; ++p) {
+    const int32_t mc = ws.pairs.cc[p].count;
+    for (int32_t i = 0; i < mc; ++i) {
+      if (n < cap)
+        ws.raw_refs[n++] = static_cast<uint16_t>((1u << 14) | (p << 4) | i);
+    }
+  }
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if ((demoed & (1u << k)) != 0u)
+      continue;
+    const int32_t wc = ws.wl[k].count;
+    for (int32_t i = 0; i < wc; ++i) {
+      if (n < cap)
+        ws.raw_refs[n++] = static_cast<uint16_t>((2u << 14) | (k << 4) | i);
+    }
+  }
+  if (ball_hit && !asleep) {
+    const int32_t bc = ws.ball_list.count;
+    for (int32_t i = 0; i < bc; ++i) {
+      if (n < cap)
+        ws.raw_refs[n++] = static_cast<uint16_t>((3u << 14) | i);
+    }
+  }
+  return n;
+}
+
+template <int32_t C>
+__device__ inline void
+warp_make_contact_lane(ArenaScratch<C> &ws, uint16_t desc, int32_t &a_idx,
+                       int32_t &b_idx, Vec3 &n, Vec3 &rel1, Vec3 &rel2,
+                       float &dist, float &fric, float &rest, bool &special,
+                       bool &with_fric) {
+  const uint32_t kind = static_cast<uint32_t>(desc) >> 14;
+  if (kind == 0u) {
+    const int32_t k = static_cast<int32_t>(desc & 0x3FFFu);
+    const pair::HitContact &hc = ws.hc[k];
+    a_idx = 1 + k;
+    b_idx = 0;
+    n = hc.normal;
+    rel1 = hc.pos_car - ws.a.cars[k].pos;
+    rel2 = hc.pos_ball - ws.a.ball.pos;
+    dist = hc.depth;
+    fric = pair::kCarBallFriction;
+    rest = pair::kCarBallRestitution;
+    special = false;
+    with_fric = true;
+  } else if (kind == 1u) {
+    const int32_t p = static_cast<int32_t>((desc >> 4) & 0x3FFu);
+    const int32_t i = static_cast<int32_t>(desc & 0xFu);
+    const int32_t ca = ws.pairs.car_a[p];
+    const int32_t cb = ws.pairs.car_b[p];
+    const carcar::Contact &pt = ws.pairs.cc[p].pts[i];
+    a_idx = 1 + ca;
+    b_idx = 1 + cb;
+    n = pt.normal;
+    rel1 = pt.point_a - ws.a.cars[ca].pos;
+    rel2 = pt.point_b - ws.a.cars[cb].pos;
+    dist = pt.dist;
+    fric = carcar::kCarCarFriction;
+    rest = carcar::kCarCarRestitution;
+    special = false;
+    with_fric = true;
+  } else if (kind == 2u) {
+    const int32_t k = static_cast<int32_t>((desc >> 4) & 0x3FFu);
+    const int32_t i = static_cast<int32_t>(desc & 0xFu);
+    const world::CarContact &wc = ws.wl[k].pts[i];
+    a_idx = 1 + k;
+    b_idx = -1;
+    n = wc.normal;
+    rel1 = wc.point - ws.a.cars[k].pos;
+    rel2 = Vec3{};
+    dist = wc.depth;
+    fric = world::kCarWorldFriction;
+    rest = world::kCarWorldRestitution;
+    special = false;
+    with_fric = true;
+  } else {
+    const int32_t i = static_cast<int32_t>(desc & 0x3FFFu);
+    const ball::ContactPoint &cp = ws.ball_list.pts[i];
+    a_idx = 0;
+    b_idx = -1;
+    n = cp.normal;
+    rel1 = cp.world_point - ws.a.ball.pos;
+    rel2 = Vec3{};
+    dist = cp.dist;
+    fric = ball::kFriction;
+    rest = ball::kRestitution;
+    special = (cp.flags & ball::kContactSpecial) != 0u;
+    with_fric = false;
+  }
+}
+
+template <int32_t C>
 __device__ inline void
 warp_solve_coupled(ArenaScratch<C> &ws, const Shared &shared, uint32_t tick,
                    int32_t num_blue, int32_t num_cars, int32_t lane) {
@@ -222,28 +326,110 @@ warp_solve_coupled(ArenaScratch<C> &ws, const Shared &shared, uint32_t tick,
     pair::setup_car_body(sys.bodies[1 + lane], ws.a.cars[lane], shared.cfg,
                          ws.f[lane]);
   }
+  if (lane == 0) {
+    ws.raw_count = build_raw_contact_refs(ws, num_cars, demoed,
+                                          ws.ball_hit != 0, ws.asleep != 0);
+  }
+  __syncwarp();
+  const int32_t n_raw = ws.raw_count;
+  const unsigned lt_mask = (1u << static_cast<unsigned>(lane)) - 1u;
+  for (int32_t base = 0; base < n_raw; base += 32) {
+    const int32_t idx = base + lane;
+    const bool active = idx < n_raw;
+    int32_t a_idx = -1;
+    int32_t b_idx = -1;
+    Vec3 n{};
+    Vec3 rel1{};
+    Vec3 rel2{};
+    float dist = 0.f;
+    float fric = 0.f;
+    float rest = 0.f;
+    bool special = false;
+    bool with_fric = false;
+    solve::RowWork rw{};
+    solve::FrictionWork fw{};
+    if (active) {
+      warp_make_contact_lane(ws, ws.raw_refs[idx], a_idx, b_idx, n, rel1, rel2,
+                             dist, fric, rest, special, with_fric);
+      rw = solve::make_contact(sys, a_idx, b_idx, n, rel1, rel2, dist, fric,
+                               rest, special);
+      if (with_fric) {
+        const Vec3 fdir =
+            solve::friction_direction(sys, rw.row.a, rw.row.b, n, rel1, rel2);
+        fw =
+            solve::make_friction(sys, rw.row, 0, rw.friction, fdir, rel1, rel2);
+      }
+    }
+    const unsigned active_mask = __ballot_sync(0xffffffffu, active);
+    const unsigned pair_mask = __ballot_sync(0xffffffffu, active && b_idx >= 0);
+    const unsigned fric_mask = __ballot_sync(0xffffffffu, active && with_fric);
+    const unsigned pen_mask =
+        __ballot_sync(0xffffffffu, active && rw.row.rhs_pen != 0.f);
+    const int32_t batch_c = __popc(active_mask);
+    const int32_t batch_p = __popc(pair_mask);
+    const int32_t batch_f = __popc(fric_mask);
+    const int32_t cur_c = sys.num_contacts;
+    const int32_t cur_p = sys.num_pairs;
+    const int32_t cur_f = sys.num_frictions;
+    if (cur_c + batch_c <= CoupledSysT<C>::kMaxRowsCap &&
+        cur_p + batch_p <= CoupledSysT<C>::kMaxPairRowsCap &&
+        cur_f + batch_f <= CoupledSysT<C>::kMaxFrictionsCap) {
+      if (active) {
+        const int32_t c_slot = cur_c + lane;
+        int8_t pair_slot = -1;
+        if (b_idx >= 0) {
+          pair_slot = static_cast<int8_t>(cur_p + __popc(pair_mask & lt_mask));
+          sys.contact_t2[pair_slot] = rw.t2;
+          sys.contact_c2[pair_slot] = rw.c2;
+        }
+        sys.contacts[c_slot] = rw.row;
+        sys.contacts[c_slot].pair_slot = pair_slot;
+        if (with_fric) {
+          const int32_t f_slot = cur_f + __popc(fric_mask & lt_mask);
+          fw.row.contact = static_cast<int16_t>(c_slot);
+          sys.frictions[f_slot] = fw.row;
+          if (pair_slot >= 0) {
+            sys.friction_t2[pair_slot] = fw.t2;
+            sys.friction_c2[pair_slot] = fw.c2;
+          }
+          sys.contacts[c_slot].flags |= solve::kRowHasFriction;
+        }
+      }
+      if (lane == 0) {
+        sys.num_contacts = cur_c + batch_c;
+        sys.num_pairs = cur_p + batch_p;
+        sys.num_frictions = cur_f + batch_f;
+        if (pen_mask != 0u)
+          sys.has_pen = true;
+      }
+      __syncwarp();
+    } else {
+      if (lane == 0) {
+        for (int32_t i = 0; i < batch_c; ++i) {
+          int32_t ca, cb;
+          Vec3 cn, cr1, cr2;
+          float cdist, cfric, crest;
+          bool cspec, cwf;
+          warp_make_contact_lane(ws, ws.raw_refs[base + i], ca, cb, cn, cr1,
+                                 cr2, cdist, cfric, crest, cspec, cwf);
+          const auto crw = solve::make_contact(sys, ca, cb, cn, cr1, cr2, cdist,
+                                               cfric, crest, cspec);
+          solve::add_contact(sys, crw, cn, cr1, cr2, cwf);
+        }
+      }
+      __syncwarp();
+    }
+  }
+  if (lane < num_cars && ((demoed & (1u << lane)) == 0u) &&
+      ws.wl[lane].count > 0) {
+    ws.a.cars[lane].world_contact = true;
+    ws.a.cars[lane].world_normal =
+        ws.wl[lane].pts[ws.wl[lane].count - 1].normal;
+  }
   __syncwarp();
   if (lane == 0) {
-    const bool ball_hit = ws.ball_hit != 0;
-    const bool asleep = ws.asleep != 0;
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (ws.hc[k].valid)
-        pair::add_car_ball_row(sys, 1 + k, ws.a.cars[k], ws.a.ball, ws.hc[k]);
-    }
-    for (int32_t p = 0; p < ws.pairs.count; ++p) {
-      const int32_t ca = ws.pairs.car_a[p];
-      const int32_t cb = ws.pairs.car_b[p];
-      pair::add_car_car_rows(sys, 1 + ca, 1 + cb, ws.a.cars[ca], ws.a.cars[cb],
-                             ws.pairs.cc[p]);
-    }
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if ((demoed & (1u << k)) == 0u)
-        pair::add_car_world_rows(sys, 1 + k, ws.a.cars[k], ws.wl[k]);
-    }
-    if (ball_hit && !asleep)
-      ball::add_ball_world_rows(sys, ws.ball_list, ws.a.ball.pos);
     solve::solve(sys);
-    if (ball_hit)
+    if (ws.ball_hit != 0)
       ball::write_back(ws.a.ball, sys.bodies[0], ws.ball_cache);
   }
 }
@@ -352,7 +538,7 @@ step_match_cold_warp_tick(ArenaScratch<C> &ws, const Shared &shared,
 
 template <int32_t C>
 __global__ void __launch_bounds__(kColdWarpsPerBlock<C> * 32,
-                                  C <= 2 ? 8 : (C <= 4 ? 4 : 3))
+                                  C <= 2 ? 7 : (C <= 4 ? 4 : 3))
     step_match_cold_warp_kernel(SoaBuffer state, const float *controls,
                                 const __grid_constant__ Shared shared,
                                 unsigned long long *stats,
