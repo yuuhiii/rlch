@@ -328,20 +328,23 @@ RSC_HD inline void add_car_car_rows(Sys &sys, const car::State &a,
 }
 
 template <int32_t MaxC>
-RSC_HD inline void
-step_coupled_match(ball::BallState &b, car::State cars[MaxC],
-                   car::Forces f[MaxC], const car::Config &cfg,
-                   const HitContact hc[MaxC], const MatchPairSet<MaxC> &pairs,
-                   const ArenaView &arena, const BroadphaseView &bp,
-                   world::CarContacts wl[MaxC], uint32_t tick, int32_t num_blue,
-                   int32_t num_cars, StepEventsT<MaxC> &ev) {
+using CoupledSysT = solve::SystemT<1 + MaxC, MatchSysTraits<MaxC>::kMaxRows,
+                                   MatchSysTraits<MaxC>::kMaxFrictions>;
+
+template <int32_t MaxC>
+RSC_HD inline void step_coupled_match_into(
+    ball::BallState &b, car::State cars[MaxC], car::Forces f[MaxC],
+    const car::Config &cfg, const HitContact hc[MaxC],
+    const MatchPairSet<MaxC> &pairs, const ArenaView &arena,
+    const BroadphaseView &bp, world::CarContacts wl[MaxC], uint32_t tick,
+    int32_t num_blue, int32_t num_cars, StepEventsT<MaxC> &ev,
+    ball::ContactList &list, CoupledSysT<MaxC> &sys) {
   bool ball_hit = false;
   for (int32_t k = 0; k < num_cars; ++k) {
     if (hc[k].valid)
       ball_hit = true;
   }
   const bool asleep = ball_hit ? ball::is_asleep(b) : true;
-  ball::ContactList list;
   Vec3 ball_cache;
   if (ball_hit) {
     ball::apply_drag(b);
@@ -370,40 +373,51 @@ step_coupled_match(ball::BallState &b, car::State cars[MaxC],
                           car_cache[cb], ev.bump[ca], ev.demo[ca], allow_demo);
     }
   }
-  {
-    using Traits = MatchSysTraits<MaxC>;
-    solve::SystemT<1 + MaxC, Traits::kMaxRows, Traits::kMaxFrictions> sys;
-    if (ball_hit)
-      ball::setup_body(sys.bodies[0], b, asleep);
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (!demoed_before[k])
-        setup_car_body(sys.bodies[1 + k], cars[k], cfg, f[k]);
-    }
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (hc[k].valid)
-        add_car_ball_row(sys, 1 + k, cars[k], b, hc[k]);
-    }
-    for (int32_t p = 0; p < pairs.count; ++p) {
-      const int32_t ca = pairs.car_a[p];
-      const int32_t cb = pairs.car_b[p];
-      add_car_car_rows(sys, 1 + ca, 1 + cb, cars[ca], cars[cb], pairs.cc[p]);
-    }
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (!demoed_before[k])
-        add_car_world_rows(sys, 1 + k, cars[k], wl[k]);
-    }
-    if (ball_hit && !asleep)
-      ball::add_ball_world_rows(sys, list, b.pos);
-    solve::solve(sys);
-    if (ball_hit)
-      ball::write_back(b, sys.bodies[0], ball_cache);
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (!demoed_before[k])
-        write_back_car(cars[k], sys.bodies[1 + k], car_cache[k]);
-    }
-    if (!ball_hit)
-      ball::step_into_sys(b, arena, bp, list, sys);
+  sys = CoupledSysT<MaxC>{};
+  if (ball_hit)
+    ball::setup_body(sys.bodies[0], b, asleep);
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if (!demoed_before[k])
+      setup_car_body(sys.bodies[1 + k], cars[k], cfg, f[k]);
   }
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if (hc[k].valid)
+      add_car_ball_row(sys, 1 + k, cars[k], b, hc[k]);
+  }
+  for (int32_t p = 0; p < pairs.count; ++p) {
+    const int32_t ca = pairs.car_a[p];
+    const int32_t cb = pairs.car_b[p];
+    add_car_car_rows(sys, 1 + ca, 1 + cb, cars[ca], cars[cb], pairs.cc[p]);
+  }
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if (!demoed_before[k])
+      add_car_world_rows(sys, 1 + k, cars[k], wl[k]);
+  }
+  if (ball_hit && !asleep)
+    ball::add_ball_world_rows(sys, list, b.pos);
+  solve::solve(sys);
+  if (ball_hit)
+    ball::write_back(b, sys.bodies[0], ball_cache);
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if (!demoed_before[k])
+      write_back_car(cars[k], sys.bodies[1 + k], car_cache[k]);
+  }
+  if (!ball_hit)
+    ball::step_into_sys(b, arena, bp, list, sys);
+}
+
+template <int32_t MaxC>
+RSC_HD inline void
+step_coupled_match(ball::BallState &b, car::State cars[MaxC],
+                   car::Forces f[MaxC], const car::Config &cfg,
+                   const HitContact hc[MaxC], const MatchPairSet<MaxC> &pairs,
+                   const ArenaView &arena, const BroadphaseView &bp,
+                   world::CarContacts wl[MaxC], uint32_t tick, int32_t num_blue,
+                   int32_t num_cars, StepEventsT<MaxC> &ev) {
+  ball::ContactList list;
+  CoupledSysT<MaxC> sys;
+  step_coupled_match_into<MaxC>(b, cars, f, cfg, hc, pairs, arena, bp, wl, tick,
+                                num_blue, num_cars, ev, list, sys);
 }
 
 template <int32_t MaxC>
@@ -424,62 +438,62 @@ RSC_HD inline void step_match(ball::BallState &b, car::State cars[MaxC],
       }
     }
   }
-  {
-    car::Forces f[MaxC];
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (!cars[k].is_demoed) {
-        car::pre_tick(cars[k], controls[k], cfg, arena, dt, f[k], &b.pos, cars,
-                      k, num_cars);
-      }
-    }
-    HitContact hc[MaxC];
-    world::CarContacts wl[MaxC];
-    Vec3 clo[MaxC];
-    Vec3 chi[MaxC];
-    bool need_coupled = false;
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (cars[k].is_demoed)
-        continue;
-      hc[k] = sphere_vs_car(b.pos, cars[k], cfg);
-      ev.touch[k] = hc[k].valid;
-      world::gather_car_world(cars[k], cfg, arena, bp, wl[k], &clo[k], &chi[k]);
-      if (hc[k].valid || wl[k].count > 0)
-        need_coupled = true;
-    }
-    MatchPairSet<MaxC> pairs;
-    const float car_thresh = world::car_breaking_threshold(cfg);
-    for (int32_t i = 0; i < num_cars; ++i) {
-      if (cars[i].is_demoed)
-        continue;
-      for (int32_t j = i + 1; j < num_cars; ++j) {
-        if (cars[j].is_demoed)
-          continue;
-        if (!boxes_overlap(clo[i], chi[i], clo[j], chi[j]))
-          continue;
-        if (pairs.count >= MatchPairSet<MaxC>::kPairCap)
-          break;
-        carcar::Manifold m;
-        carcar::collide_cars(cars[i], cars[j], cfg, car_thresh, m);
-        if (m.count > 0) {
-          pairs.car_a[pairs.count] = static_cast<uint8_t>(i);
-          pairs.car_b[pairs.count] = static_cast<uint8_t>(j);
-          pairs.cc[pairs.count] = m;
-          ++pairs.count;
-          need_coupled = true;
-        }
-      }
-    }
-    if (need_coupled) {
-      step_coupled_match<MaxC>(b, cars, f, cfg, hc, pairs, arena, bp, wl, tick,
-                               num_blue, num_cars, ev);
-      return;
-    }
-    for (int32_t k = 0; k < num_cars; ++k) {
-      if (!cars[k].is_demoed)
-        car::integrate_free(cars[k], cfg, f[k], dt);
+  car::Forces f[MaxC];
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if (!cars[k].is_demoed) {
+      car::pre_tick(cars[k], controls[k], cfg, arena, dt, f[k], &b.pos, cars, k,
+                    num_cars);
     }
   }
-  ball::step(b, arena, bp);
+  HitContact hc[MaxC];
+  world::CarContacts wl[MaxC];
+  Vec3 clo[MaxC];
+  Vec3 chi[MaxC];
+  bool need_coupled = false;
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if (cars[k].is_demoed)
+      continue;
+    hc[k] = sphere_vs_car(b.pos, cars[k], cfg);
+    ev.touch[k] = hc[k].valid;
+    world::gather_car_world(cars[k], cfg, arena, bp, wl[k], &clo[k], &chi[k]);
+    if (hc[k].valid || wl[k].count > 0)
+      need_coupled = true;
+  }
+  MatchPairSet<MaxC> pairs;
+  const float car_thresh = world::car_breaking_threshold(cfg);
+  for (int32_t i = 0; i < num_cars; ++i) {
+    if (cars[i].is_demoed)
+      continue;
+    for (int32_t j = i + 1; j < num_cars; ++j) {
+      if (cars[j].is_demoed)
+        continue;
+      if (!boxes_overlap(clo[i], chi[i], clo[j], chi[j]))
+        continue;
+      if (pairs.count >= MatchPairSet<MaxC>::kPairCap)
+        break;
+      carcar::Manifold m;
+      carcar::collide_cars(cars[i], cars[j], cfg, car_thresh, m);
+      if (m.count > 0) {
+        pairs.car_a[pairs.count] = static_cast<uint8_t>(i);
+        pairs.car_b[pairs.count] = static_cast<uint8_t>(j);
+        pairs.cc[pairs.count] = m;
+        ++pairs.count;
+        need_coupled = true;
+      }
+    }
+  }
+  ball::ContactList list;
+  CoupledSysT<MaxC> sys;
+  if (need_coupled) {
+    step_coupled_match_into<MaxC>(b, cars, f, cfg, hc, pairs, arena, bp, wl,
+                                  tick, num_blue, num_cars, ev, list, sys);
+    return;
+  }
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if (!cars[k].is_demoed)
+      car::integrate_free(cars[k], cfg, f[k], dt);
+  }
+  ball::step_into_sys(b, arena, bp, list, sys);
 }
 
 RSC_HD inline void
