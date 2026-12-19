@@ -96,7 +96,8 @@ struct CompactionBuffers {
     const auto u8 = torch::TensorOptions().dtype(torch::kUInt8).device(device);
     active = torch::empty({count}, i32);
     remaining = torch::empty({count}, u8);
-    active_count = torch::zeros({count > 0 ? 1 : 0}, i32);
+    active_count =
+        torch::zeros({count > 0 ? rsc::env::kColdCounterWords : 0}, i32);
   }
 
   rsc::env::StepScratch view() const {
