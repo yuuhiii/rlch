@@ -590,6 +590,27 @@ std::expected<void, SpecError> lower_constant(const RewardTerm& host,
   return {};
 }
 
+std::expected<void, SpecError> lower_player_to_ball(const RewardTerm& host,
+                                                    const std::string& path,
+                                                    reward::RewardTerm& out) {
+  auto mask = reject_mask(host, 0u, path);
+  if (!mask) return mask;
+  auto extra = reject_extra_params(host, 2, path,
+                                   "player-to-ball accepts params[0..1] only");
+  if (!extra) return extra;
+  auto mode = require_uint(host, 0, 1u, path,
+                           "player-to-ball mode must be 0 (velocity) or 1 (speed)");
+  if (!mode) return std::unexpected(mode.error());
+  if (!(host.params[1] > 0.0f)) {
+    return fail_param(path, 1, "player-to-ball scale must be positive");
+  }
+  out = begin_term(host);
+  out.kind = reward::kRewardPlayerToBall;
+  out.p[reward::kPlayerBallModeParam] = static_cast<float>(*mode);
+  out.p[reward::kPlayerBallScaleParam] = host.params[1];
+  return {};
+}
+
 std::expected<reward::RewardTerm, SpecError> lower_reward_term(
     const RewardTerm& host, const std::string& path) {
   if (host.kind != RewardKind::kBoostPickup) {
@@ -634,6 +655,9 @@ std::expected<reward::RewardTerm, SpecError> lower_reward_term(
       break;
     case RewardKind::kActionCost:
       result = lower_action_cost(host, path, out);
+      break;
+    case RewardKind::kPlayerToBall:
+      result = lower_player_to_ball(host, path, out);
       break;
     default:
       return make_error(SpecErrorCode::kInvalidRewardKind, child(path, "kind"),

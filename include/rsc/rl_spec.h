@@ -371,6 +371,7 @@ enum class RewardKind : uint8_t {
   kDistanceCondition = 9,
   kConstant = 10,
   kActionCost = 11,
+  kPlayerToBall = 12,
 };
 
 enum class RewardTarget : uint8_t {

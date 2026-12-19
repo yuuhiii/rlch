@@ -58,7 +58,7 @@ bool valid_pad_layout(PadTokenLayout layout) noexcept {
 }
 
 bool valid_reward_kind(RewardKind kind) noexcept {
-  return in_enum(kind, RewardKind::kActionCost);
+  return in_enum(kind, RewardKind::kPlayerToBall);
 }
 
 bool valid_reward_target(RewardTarget target) noexcept {
