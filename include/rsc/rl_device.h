@@ -208,12 +208,12 @@ RSC_HD inline uint32_t obs_car_flags_raw_device(const car::State& state) {
   if (state.is_on_ground) flags |= obs::kCarFlagOnGround;
   if (state.is_demoed) flags |= obs::kCarFlagDemoed;
   if (state.has_jumped) flags |= obs::kCarFlagHasJumped;
-  if (state.has_double_jumped) flags |= obs::kCarFlagHasDoubleJumped;
+  if (state.has_double_jumped()) flags |= obs::kCarFlagHasDoubleJumped;
   if (state.has_flipped) flags |= obs::kCarFlagHasFlipped;
   if (state.is_flipping) flags |= obs::kCarFlagIsFlipping;
   if (state.is_jumping) flags |= obs::kCarFlagIsJumping;
   if (state.is_supersonic) flags |= obs::kCarFlagIsSupersonic;
-  if (state.is_boosting) flags |= obs::kCarFlagIsBoosting;
+  if (state.is_boosting()) flags |= obs::kCarFlagIsBoosting;
   if (state.world_contact) flags |= obs::kCarFlagWorldContact;
   return flags;
 }

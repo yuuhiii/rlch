@@ -40,9 +40,7 @@ bool same_m(const car::Mat3& a, const car::Mat3& b) {
 }
 
 bool same_wheel(const car::Wheel& a, const car::Wheel& b) {
-  return same_f(a.steer_angle, b.steer_angle) &&
-         same_f(a.engine_force, b.engine_force) && same_f(a.brake, b.brake) &&
-         same_f(a.lat_friction, b.lat_friction) &&
+  return same_f(a.lat_friction, b.lat_friction) &&
          same_f(a.long_friction, b.long_friction) &&
          same_f(a.extra_pushback, b.extra_pushback);
 }
@@ -71,8 +69,7 @@ car::Mat3 random_mat(uint32_t& rng) {
 }
 
 car::Wheel random_wheel(uint32_t& rng) {
-  return {random_f32(rng), random_f32(rng), random_f32(rng),
-          random_f32(rng), random_f32(rng), random_f32(rng)};
+  return {random_f32(rng), random_f32(rng), random_f32(rng)};
 }
 
 void fill_raw(Arena1v1Raw& raw, uint32_t& rng) {
@@ -84,15 +81,17 @@ void fill_raw(Arena1v1Raw& raw, uint32_t& rng) {
     car::State& c = a.cars[k];
     c.is_on_ground = (next_u32(rng) & 1u) != 0;
     c.has_jumped = (next_u32(rng) & 1u) != 0;
-    c.has_double_jumped = (next_u32(rng) & 1u) != 0;
     c.has_flipped = (next_u32(rng) & 1u) != 0;
     c.is_flipping = (next_u32(rng) & 1u) != 0;
     c.is_jumping = (next_u32(rng) & 1u) != 0;
-    c.is_boosting = (next_u32(rng) & 1u) != 0;
     c.is_supersonic = (next_u32(rng) & 1u) != 0;
-    c.is_auto_flipping = (next_u32(rng) & 1u) != 0;
     c.world_contact = (next_u32(rng) & 1u) != 0;
-    c.last_jump = (next_u32(rng) & 1u) != 0;
+    c.aux_flags = 0u;
+    c.set_double_jumped((next_u32(rng) & 1u) != 0);
+    c.set_boosting((next_u32(rng) & 1u) != 0);
+    c.set_last_jump((next_u32(rng) & 1u) != 0);
+    const int32_t af = static_cast<int32_t>(next_u32(rng) % 3u) - 1;
+    c.set_auto_flip(static_cast<int8_t>(af));
     c.is_demoed = (next_u32(rng) & 1u) != 0;
   }
 }
@@ -199,7 +198,7 @@ void check_car_scalar_getters(const Arena1v1SoaView& v, int32_t k,
   expect(same_f(v.car_handbrake_val(k), c.handbrake_val), "car_handbrake_val");
   expect(same_f(v.car_auto_flip_timer(k), c.auto_flip_timer),
          "car_auto_flip_timer");
-  expect(same_f(v.car_auto_flip_torque_scale(k), c.auto_flip_torque_scale),
+  expect(same_f(v.car_auto_flip_torque_scale(k), c.auto_flip_torque_scale()),
          "car_auto_flip_torque_scale");
   expect(same_f(v.car_supersonic_time(k), c.supersonic_time),
          "car_supersonic_time");
@@ -213,17 +212,17 @@ void check_car_bool_getters(const Arena1v1SoaView& v, int32_t k,
                             const car::State& c) {
   expect(v.car_is_on_ground(k) == c.is_on_ground, "car_is_on_ground");
   expect(v.car_has_jumped(k) == c.has_jumped, "car_has_jumped");
-  expect(v.car_has_double_jumped(k) == c.has_double_jumped,
+  expect(v.car_has_double_jumped(k) == c.has_double_jumped(),
          "car_has_double_jumped");
   expect(v.car_has_flipped(k) == c.has_flipped, "car_has_flipped");
   expect(v.car_is_flipping(k) == c.is_flipping, "car_is_flipping");
   expect(v.car_is_jumping(k) == c.is_jumping, "car_is_jumping");
-  expect(v.car_is_boosting(k) == c.is_boosting, "car_is_boosting");
+  expect(v.car_is_boosting(k) == c.is_boosting(), "car_is_boosting");
   expect(v.car_is_supersonic(k) == c.is_supersonic, "car_is_supersonic");
-  expect(v.car_is_auto_flipping(k) == c.is_auto_flipping,
+  expect(v.car_is_auto_flipping(k) == c.is_auto_flipping(),
          "car_is_auto_flipping");
   expect(v.car_world_contact(k) == c.world_contact, "car_world_contact");
-  expect(v.car_last_jump(k) == c.last_jump, "car_last_jump");
+  expect(v.car_last_jump(k) == c.last_jump(), "car_last_jump");
   expect(v.car_is_demoed(k) == c.is_demoed, "car_is_demoed");
   expect(v.car_flags(k) == encode_car_flags(c), "car_flags");
 }
@@ -404,11 +403,13 @@ void check_car_timer_setters_b(const Arena1v1Soa& soa, int32_t idx,
     CHECK_SET("set_car_auto_flip_timer", c.auto_flip_timer = af,
               v.set_car_auto_flip_timer(k, af),
               same_f(v.car_auto_flip_timer(k), c.auto_flip_timer));
-    const float ats = random_f32(rng);
+    const int8_t af_dir =
+        static_cast<int8_t>(static_cast<int32_t>(next_u32(rng) % 3u) - 1);
+    const float ats = static_cast<float>(af_dir);
     CHECK_SET(
-        "set_car_auto_flip_torque_scale", c.auto_flip_torque_scale = ats,
+        "set_car_auto_flip_torque_scale", c.set_auto_flip(af_dir),
         v.set_car_auto_flip_torque_scale(k, ats),
-        same_f(v.car_auto_flip_torque_scale(k), c.auto_flip_torque_scale));
+        same_f(v.car_auto_flip_torque_scale(k), c.auto_flip_torque_scale()));
     const float st = random_f32(rng);
     CHECK_SET("set_car_supersonic_time", c.supersonic_time = st,
               v.set_car_supersonic_time(k, st),
@@ -417,7 +418,7 @@ void check_car_timer_setters_b(const Arena1v1Soa& soa, int32_t idx,
     CHECK_SET("set_car_last_extra_tick", c.last_extra_tick = et,
               v.set_car_last_extra_tick(k, et),
               v.car_last_extra_tick(k) == c.last_extra_tick);
-    const uint32_t cid = next_u32(rng);
+    const int8_t cid = static_cast<int8_t>(next_u32(rng) & 0xFFu);
     CHECK_SET("set_car_car_contact_id", c.car_contact_id = cid,
               v.set_car_car_contact_id(k, cid),
               v.car_car_contact_id(k) == c.car_contact_id);
@@ -431,7 +432,7 @@ void check_car_timer_setters_b(const Arena1v1Soa& soa, int32_t idx,
 void apply_flags(car::State& c, int32_t f) {
   c.is_on_ground = (f & kFlagOnGround) != 0;
   c.has_jumped = (f & kFlagHasJumped) != 0;
-  c.has_double_jumped = (f & kFlagHasDoubleJumped) != 0;
+  c.set_double_jumped((f & kFlagHasDoubleJumped) != 0);
   c.has_flipped = (f & kFlagHasFlipped) != 0;
   c.is_flipping = (f & kFlagIsFlipping) != 0;
   c.is_jumping = (f & kFlagIsJumping) != 0;
@@ -455,9 +456,9 @@ void check_car_bool_setters_a(const Arena1v1Soa& soa, int32_t idx,
               v.set_car_has_jumped(k, has_jumped),
               v.car_has_jumped(k) == c.has_jumped);
     const bool has_double = (next_u32(rng) & 1u) != 0;
-    CHECK_SET("set_car_has_double_jumped", c.has_double_jumped = has_double,
+    CHECK_SET("set_car_has_double_jumped", c.set_double_jumped(has_double),
               v.set_car_has_double_jumped(k, has_double),
-              v.car_has_double_jumped(k) == c.has_double_jumped);
+              v.car_has_double_jumped(k) == c.has_double_jumped());
     const bool has_flipped = (next_u32(rng) & 1u) != 0;
     CHECK_SET("set_car_has_flipped", c.has_flipped = has_flipped,
               v.set_car_has_flipped(k, has_flipped),
@@ -480,25 +481,27 @@ void check_car_bool_setters_b(const Arena1v1Soa& soa, int32_t idx,
   for (int32_t k = 0; k < 2; ++k) {
     car::State& c = a.cars[k];
     const bool is_boosting = (next_u32(rng) & 1u) != 0;
-    CHECK_SET("set_car_is_boosting", c.is_boosting = is_boosting,
+    CHECK_SET("set_car_is_boosting", c.set_boosting(is_boosting),
               v.set_car_is_boosting(k, is_boosting),
-              v.car_is_boosting(k) == c.is_boosting);
+              v.car_is_boosting(k) == c.is_boosting());
     const bool is_supersonic = (next_u32(rng) & 1u) != 0;
     CHECK_SET("set_car_is_supersonic", c.is_supersonic = is_supersonic,
               v.set_car_is_supersonic(k, is_supersonic),
               v.car_is_supersonic(k) == c.is_supersonic);
     const bool is_auto = (next_u32(rng) & 1u) != 0;
-    CHECK_SET("set_car_is_auto_flipping", c.is_auto_flipping = is_auto,
+    CHECK_SET("set_car_is_auto_flipping",
+              if (!is_auto) c.set_auto_flip(0);
+              else if (!c.is_auto_flipping()) c.set_auto_flip(1),
               v.set_car_is_auto_flipping(k, is_auto),
-              v.car_is_auto_flipping(k) == c.is_auto_flipping);
+              v.car_is_auto_flipping(k) == c.is_auto_flipping());
     const bool world_contact = (next_u32(rng) & 1u) != 0;
     CHECK_SET("set_car_world_contact", c.world_contact = world_contact,
               v.set_car_world_contact(k, world_contact),
               v.car_world_contact(k) == c.world_contact);
     const bool last_jump = (next_u32(rng) & 1u) != 0;
-    CHECK_SET("set_car_last_jump", c.last_jump = last_jump,
+    CHECK_SET("set_car_last_jump", c.set_last_jump(last_jump),
               v.set_car_last_jump(k, last_jump),
-              v.car_last_jump(k) == c.last_jump);
+              v.car_last_jump(k) == c.last_jump());
     const bool is_demoed = (next_u32(rng) & 1u) != 0;
     CHECK_SET("set_car_is_demoed", c.is_demoed = is_demoed,
               v.set_car_is_demoed(k, is_demoed),

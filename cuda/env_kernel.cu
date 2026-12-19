@@ -1,3 +1,4 @@
+#include "cold_retire.cuh"
 #include "match_dispatch.h"
 #include "rsc/env_step.h"
 
@@ -56,15 +57,11 @@ __global__ void __launch_bounds__(kMatchBlockSize, 18)
   compact_push(need_cold, i, active_count, active);
 }
 
-__global__ void __launch_bounds__(kMatchBlockSize, 16)
-    step_1v0_cold_kernel(ArenaSoa state, const float *controls,
-                         const __grid_constant__ Shared shared,
-                         const int32_t *active_count, const int32_t *active,
-                         const uint8_t *remaining, int32_t ticks) {
-  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= *active_count)
-    return;
-  const int32_t idx = active[i];
+constexpr int32_t k1v0ColdBlocksPerSm = 16;
+
+__device__ inline void cold_1v0_arena(ArenaSoa state, const float *controls,
+                                      const Shared &shared, int32_t idx,
+                                      const uint8_t *remaining, int32_t ticks) {
   ArenaRaw raw;
   Arena &a = raw_arena(raw);
   load_arena(state, idx, a);
@@ -73,6 +70,20 @@ __global__ void __launch_bounds__(kMatchBlockSize, 16)
   const int32_t rem = saved == 0 ? ticks : static_cast<int32_t>(saved);
   step_arena(a, c, shared, rem);
   store_arena(state, idx, a);
+}
+
+__global__ void __launch_bounds__(kMatchBlockSize, k1v0ColdBlocksPerSm)
+    step_1v0_cold_kernel(ArenaSoa state, const float *controls,
+                         const __grid_constant__ Shared shared,
+                         int32_t *active_count, const int32_t *active,
+                         const uint8_t *remaining, int32_t ticks) {
+  const int32_t count = active_count[kColdCountSlot];
+  const int32_t stride = gridDim.x * blockDim.x;
+  for (int32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += stride) {
+    cold_1v0_arena(state, controls, shared, active[i], remaining, ticks);
+  }
+  retire_cold_warp(active_count, stride / 32);
 }
 
 __global__ void export_1v0_kernel(const ArenaSoa state, float *out,
@@ -94,17 +105,15 @@ cudaError_t launch_step_1v0(ArenaSoa state, const float *controls,
   if (count <= 0)
     return cudaSuccess;
   const int32_t blocks = match_blocks_for(count);
-  cudaError_t err =
-      cudaMemsetAsync(scratch.active_count, 0, sizeof(int32_t), stream);
-  if (err != cudaSuccess)
-    return err;
   step_1v0_hot_kernel<<<blocks, kMatchBlockSize, 0, stream>>>(
       state, controls, shared, scratch.active_count, scratch.active,
       scratch.remaining, count, ticks);
-  err = cudaGetLastError();
+  const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess)
     return err;
-  step_1v0_cold_kernel<<<blocks, kMatchBlockSize, 0, stream>>>(
+  const int32_t cold_blocks =
+      capped_blocks(blocks, k1v0ColdBlocksPerSm, sm_count());
+  step_1v0_cold_kernel<<<cold_blocks, kMatchBlockSize, 0, stream>>>(
       state, controls, shared, scratch.active_count, scratch.active,
       scratch.remaining, ticks);
   return cudaGetLastError();
@@ -120,19 +129,19 @@ cudaError_t launch_export_1v0(const ArenaSoa state, float *out, int32_t count,
 }
 
 cudaError_t launch_reset_match(SoaBuffer state, const uint8_t *mask,
-                               uint32_t seed, int32_t num_blue,
-                               int32_t num_cars, int32_t count,
-                               cudaStream_t stream) {
+                               const uint32_t *modes, uint32_t seed,
+                               int32_t num_blue, int32_t num_cars,
+                               int32_t count, cudaStream_t stream) {
   switch (match_bucket_cap(num_cars)) {
   case 2:
-    return launch_match_reset_t<2>(state, mask, seed, num_blue, num_cars, count,
-                                   stream);
+    return launch_match_reset_t<2>(state, mask, modes, seed, num_blue, num_cars,
+                                   count, stream);
   case 4:
-    return launch_match_reset_t<4>(state, mask, seed, num_blue, num_cars, count,
-                                   stream);
+    return launch_match_reset_t<4>(state, mask, modes, seed, num_blue, num_cars,
+                                   count, stream);
   default:
-    return launch_match_reset_t<6>(state, mask, seed, num_blue, num_cars, count,
-                                   stream);
+    return launch_match_reset_t<6>(state, mask, modes, seed, num_blue, num_cars,
+                                   count, stream);
   }
 }
 
@@ -157,19 +166,22 @@ cudaError_t launch_set_state_match(SoaBuffer state, const float *ball_in,
 
 cudaError_t launch_step_match(SoaBuffer state, const float *controls,
                               const Shared &shared, unsigned long long *stats,
-                              const StepScratch &scratch, int32_t num_blue,
-                              int32_t num_cars, int32_t count, int32_t ticks,
-                              cudaStream_t stream) {
+                              const StepScratch &scratch, int32_t num_cars,
+                              int32_t count, int32_t ticks, cudaStream_t stream,
+                              float *obs_out, uint16_t *obs_out_f16) {
   switch (match_bucket_cap(num_cars)) {
   case 2:
     return launch_match_step_t<2>(state, controls, shared, stats, scratch,
-                                  num_blue, num_cars, count, ticks, stream);
+                                  num_cars, count, ticks, stream, obs_out,
+                                  obs_out_f16);
   case 4:
     return launch_match_step_t<4>(state, controls, shared, stats, scratch,
-                                  num_blue, num_cars, count, ticks, stream);
+                                  num_cars, count, ticks, stream, obs_out,
+                                  obs_out_f16);
   default:
     return launch_match_step_t<6>(state, controls, shared, stats, scratch,
-                                  num_blue, num_cars, count, ticks, stream);
+                                  num_cars, count, ticks, stream, obs_out,
+                                  obs_out_f16);
   }
 }
 
@@ -210,7 +222,8 @@ cudaError_t launch_export_obs(const SoaBuffer state, int32_t num_cars,
 cudaError_t launch_reset_1v1(Arena1v1Soa state, const uint8_t *mask,
                              uint32_t seed, int32_t count,
                              cudaStream_t stream) {
-  return launch_match_reset_t<2>(state, mask, seed, 1, 2, count, stream);
+  return launch_match_reset_t<2>(state, mask, nullptr, seed, 1, 2, count,
+                                 stream);
 }
 
 cudaError_t launch_set_state_1v1(Arena1v1Soa state, const float *ball_in,
@@ -225,7 +238,7 @@ cudaError_t launch_step_1v1(Arena1v1Soa state, const float *controls,
                             const Shared &shared, unsigned long long *stats,
                             const StepScratch &scratch, int32_t count,
                             int32_t ticks, cudaStream_t stream) {
-  return launch_match_step_t<2>(state, controls, shared, stats, scratch, 1, 2,
+  return launch_match_step_t<2>(state, controls, shared, stats, scratch, 2,
                                 count, ticks, stream);
 }
 

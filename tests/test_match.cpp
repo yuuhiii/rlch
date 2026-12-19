@@ -269,6 +269,40 @@ int verify_hot_cold_case(const char *name, rsc::env::ArenaMatch<C> base,
   return checked;
 }
 
+struct FloorBallCase {
+  const char *name;
+  rsc::Vec3 pos_uu;
+  rsc::Vec3 vel_uu;
+  rsc::Vec3 ang_vel;
+};
+
+int run_floor_hot_cold(const rsc::env::Shared &sh,
+                       const rsc::car::Controls ctrls[2]) {
+  const float rest_z = rsc::ball::kRadius * rsc::kBtToUu;
+  const FloorBallCase cases[] = {
+      {"1v1_floor_roll", {1500.f, 1000.f, rest_z}, {800.f, -300.f, 0.f}, {}},
+      {"1v1_floor_bounce",
+       {-1200.f, 800.f, 300.f},
+       {200.f, 100.f, -900.f},
+       {1.f, -2.f, 0.5f}},
+      {"1v1_floor_skid",
+       {600.f, -1500.f, rest_z + 2.f},
+       {-1400.f, 900.f, -50.f},
+       {4.f, 3.f, -1.f}},
+  };
+  int total = 0;
+  for (const FloorBallCase &fc : cases) {
+    rsc::env::ArenaMatch<2> a;
+    rsc::env::reset_match_kickoff<2>(a, 23u, 1, 2);
+    a.ball = rsc::ball::from_uu(fc.pos_uu, fc.vel_uu, fc.ang_vel);
+    const int n = verify_hot_cold_case<2>(fc.name, a, ctrls, sh, 1, 2, 90);
+    if (n < 0)
+      return -1;
+    total += n;
+  }
+  return total;
+}
+
 int run_hot_cold_identity(const rsc::env::Shared &sh) {
   int total = 0;
   rsc::env::ArenaMatch<2> a1v1;
@@ -301,6 +335,10 @@ int run_hot_cold_identity(const rsc::env::Shared &sh) {
                               {1.f, -0.4f, 0.f, 0.f, 0.f, false, true, false},
                               {0.5f, 0.f, 0.f, 0.f, 0.f, true, false, false}};
   n = verify_hot_cold_case<4>("2v2_kickoff", a2v2, c4, sh, 2, 4, 25);
+  if (n < 0)
+    return 1;
+  total += n;
+  n = run_floor_hot_cold(sh, c1);
   if (n < 0)
     return 1;
   total += n;
@@ -472,6 +510,35 @@ bool interior_case(const char *name, const rsc::env::Shared &plain,
   return true;
 }
 
+int floor_contact_case(const char *name, const rsc::env::Shared &sh,
+                       int samples, uint32_t seed) {
+  SampleRng rng{seed};
+  int touching = 0;
+  const float radius_uu = rsc::ball::kRadius * rsc::kBtToUu;
+  for (int i = 0; i < samples; ++i) {
+    const rsc::Vec3 pos =
+        rsc::Vec3{rng.uniform(-4300.f, 4300.f), rng.uniform(-5400.f, 5400.f),
+                  rng.uniform(radius_uu - 4.f, 400.f)} *
+        rsc::kUuToBt;
+    rsc::ball::BallState b;
+    b.pos = pos;
+    if (!rsc::env::ball_floor_only(b, sh))
+      continue;
+    rsc::ball::ContactList list;
+    rsc::ball::gather_contacts(sh.arena, sh.bp, pos, list);
+    rsc::ball::ListPoint pt;
+    const bool hit = rsc::env::ball_floor_contact(pos, sh.bp, pt);
+    const bool same = list.count == (hit ? 1 : 0) &&
+                      (!hit || std::memcmp(&list.pts[0], &pt, sizeof(pt)) == 0);
+    if (!same) {
+      std::fprintf(stderr, "floor contact mismatch (%s) sample %d\n", name, i);
+      return -1;
+    }
+    touching += hit ? 1 : 0;
+  }
+  return touching;
+}
+
 int run_interior_identity(const rsc::env::Shared &base,
                           const rsc::ArenaGeom &geom) {
   const rsc::ArenaGrid grid = rsc::build_arena_grid(geom);
@@ -498,8 +565,19 @@ int run_interior_identity(const rsc::env::Shared &base,
     return 1;
   if (!interior_case("mesh", base, fast_mesh, 20000, 9u, mesh_tally))
     return 1;
-  if (grid_tally.fast_hits == 0 || grid_tally.blocked_count == 0 ||
-      grid_tally.free_count == 0) {
+  const int floor_grid = floor_contact_case("grid", fast_grid, 40000, 13u);
+  const int floor_mesh = floor_contact_case("mesh", fast_mesh, 20000, 17u);
+  if (floor_grid < 0 || floor_mesh < 0)
+    return 1;
+  const rsc::env::InteriorBox &fb = fast_grid.ball_floor;
+  std::printf("floor box uu: x[%.0f,%.0f] y[%.0f,%.0f] z[%.0f,%.0f] "
+              "touching=%d/%d\n",
+              fb.lo.x * rsc::kBtToUu, fb.hi.x * rsc::kBtToUu,
+              fb.lo.y * rsc::kBtToUu, fb.hi.y * rsc::kBtToUu,
+              fb.lo.z * rsc::kBtToUu, fb.hi.z * rsc::kBtToUu, floor_grid,
+              floor_mesh);
+  if (floor_grid == 0 || grid_tally.fast_hits == 0 ||
+      grid_tally.blocked_count == 0 || grid_tally.free_count == 0) {
     std::fprintf(stderr, "interior test did not exercise both paths\n");
     return 1;
   }
@@ -530,6 +608,8 @@ int main(int argc, char **argv) {
   sh.bp = bp.view();
   sh.layout = &layout;
   if (std::strcmp(argv[2], "--hot-cold") == 0) {
+    rsc::env::fill_interior_boxes(sh, geom.tris.data(),
+                                  static_cast<int32_t>(geom.tris.size()));
     return run_hot_cold_identity(sh);
   }
   if (std::strcmp(argv[2], "--probe") == 0) {

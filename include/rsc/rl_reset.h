@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #include "rsc/env_step.h"
 #include "rsc/hd.h"
@@ -684,11 +685,12 @@ RSC_HD inline ResetScenarioKind reset_arena(env::Arena1v1& a,
                                             const DeviceResetParams& params,
                                             uint32_t seed,
                                             bool force_kickoff = false) {
+  std::memset(&a, 0, sizeof(a));
+  a = env::Arena1v1{};
   if (force_kickoff) {
     env::reset_1v1_kickoff(a, seed);
     return ResetScenarioKind::Kickoff;
   }
-  a = env::Arena1v1{};
   a.rng_state = seed != 0u ? seed : 1u;
   const int32_t slot = select_reset_slot(a.rng_state, config, params);
   if (slot < 0) {

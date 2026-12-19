@@ -2,6 +2,7 @@
 
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 #include "rsc/hd.h"
@@ -74,13 +75,17 @@ struct Config {
 };
 
 struct Wheel {
-  float steer_angle = 0.f;
-  float engine_force = 0.f;
-  float brake = 0.f;
   float lat_friction = 0.f;
   float long_friction = 0.f;
   float extra_pushback = 0.f;
 };
+
+constexpr uint8_t kCarAuxDoubleJumped = 1u << 0;
+constexpr uint8_t kCarAuxBoosting = 1u << 1;
+constexpr uint8_t kCarAuxLastJump = 1u << 2;
+constexpr uint8_t kCarAuxAutoFlipPos = 1u << 3;
+constexpr uint8_t kCarAuxAutoFlipNeg = 1u << 4;
+constexpr uint8_t kCarAuxAutoFlipMask = kCarAuxAutoFlipPos | kCarAuxAutoFlipNeg;
 
 struct WheelFrame {
   bool contact = false;
@@ -99,26 +104,11 @@ struct WheelFrames {
   WheelFrame f[4];
 };
 
-struct State {
+struct HotCar {
   Vec3 pos;
   Vec3 vel;
   Vec3 ang_vel;
   Mat3 basis;
-  bool is_on_ground = false;
-  bool has_jumped = false;
-  bool has_double_jumped = false;
-  bool has_flipped = false;
-  bool is_flipping = false;
-  bool is_jumping = false;
-  bool is_boosting = false;
-  bool is_supersonic = false;
-  bool is_auto_flipping = false;
-  bool world_contact = false;
-  Vec3 world_normal;
-  float auto_flip_timer = 0.f;
-  float auto_flip_torque_scale = 0.f;
-  bool last_jump = false;
-  Vec3 flip_rel_torque;
   float jump_time = 0.f;
   float flip_time = 0.f;
   float air_time = 0.f;
@@ -128,13 +118,139 @@ struct State {
   float boosting_time = 0.f;
   float supersonic_time = 0.f;
   float handbrake_val = 0.f;
-  uint32_t last_extra_tick = 0xFFFFFFFFu;
-  bool is_demoed = false;
-  float demo_respawn_timer = 0.f;
-  uint32_t car_contact_id = 0xFFFFFFFFu;
-  float car_contact_cooldown = 0.f;
+  float steer_angle = 0.f;
+  float engine_force = 0.f;
+  float brake = 0.f;
   Wheel wheels[4];
+  bool is_on_ground = false;
+  bool has_jumped = false;
+  bool has_flipped = false;
+  bool is_flipping = false;
+  bool is_jumping = false;
+  bool is_supersonic = false;
+  bool world_contact = false;
+  uint8_t aux_flags = 0u;
+  Vec3 flip_rel_torque;
+
+  RSC_HD bool has_double_jumped() const {
+    return (aux_flags & kCarAuxDoubleJumped) != 0u;
+  }
+  RSC_HD void set_double_jumped(bool v) {
+    aux_flags = v ? static_cast<uint8_t>(aux_flags | kCarAuxDoubleJumped)
+                  : static_cast<uint8_t>(aux_flags & ~kCarAuxDoubleJumped);
+  }
+  RSC_HD bool is_boosting() const {
+    return (aux_flags & kCarAuxBoosting) != 0u;
+  }
+  RSC_HD void set_boosting(bool v) {
+    aux_flags = v ? static_cast<uint8_t>(aux_flags | kCarAuxBoosting)
+                  : static_cast<uint8_t>(aux_flags & ~kCarAuxBoosting);
+  }
+  RSC_HD bool last_jump() const { return (aux_flags & kCarAuxLastJump) != 0u; }
+  RSC_HD void set_last_jump(bool v) {
+    aux_flags = v ? static_cast<uint8_t>(aux_flags | kCarAuxLastJump)
+                  : static_cast<uint8_t>(aux_flags & ~kCarAuxLastJump);
+  }
+  RSC_HD bool is_auto_flipping() const {
+    return (aux_flags & kCarAuxAutoFlipMask) != 0u;
+  }
+  RSC_HD float auto_flip_torque_scale() const {
+    if ((aux_flags & kCarAuxAutoFlipPos) != 0u)
+      return 1.f;
+    if ((aux_flags & kCarAuxAutoFlipNeg) != 0u)
+      return -1.f;
+    return 0.f;
+  }
+  RSC_HD void set_auto_flip(int8_t dir) {
+    const uint8_t base = static_cast<uint8_t>(aux_flags & ~kCarAuxAutoFlipMask);
+    aux_flags = dir > 0 ? static_cast<uint8_t>(base | kCarAuxAutoFlipPos)
+                        : (dir < 0 ? static_cast<uint8_t>(base | kCarAuxAutoFlipNeg)
+                                   : base);
+  }
 };
+
+struct State {
+  Vec3 pos;
+  Vec3 vel;
+  Vec3 ang_vel;
+  Mat3 basis;
+  float jump_time = 0.f;
+  float flip_time = 0.f;
+  float air_time = 0.f;
+  float air_time_since_jump = 0.f;
+  float boost = 100.f / 3.f;
+  float time_since_boosted = 0.f;
+  float boosting_time = 0.f;
+  float supersonic_time = 0.f;
+  float handbrake_val = 0.f;
+  float steer_angle = 0.f;
+  float engine_force = 0.f;
+  float brake = 0.f;
+  Wheel wheels[4];
+  bool is_on_ground = false;
+  bool has_jumped = false;
+  bool has_flipped = false;
+  bool is_flipping = false;
+  bool is_jumping = false;
+  bool is_supersonic = false;
+  bool world_contact = false;
+  uint8_t aux_flags = 0u;
+  Vec3 flip_rel_torque;
+  Vec3 world_normal;
+  float auto_flip_timer = 0.f;
+  float car_contact_cooldown = 0.f;
+  uint32_t last_extra_tick = 0xFFFFFFFFu;
+  float demo_respawn_timer = 0.f;
+  bool is_demoed = false;
+  int8_t car_contact_id = -1;
+  uint16_t pad_ = 0u;
+
+  RSC_HD bool has_double_jumped() const {
+    return (aux_flags & kCarAuxDoubleJumped) != 0u;
+  }
+  RSC_HD void set_double_jumped(bool v) {
+    aux_flags = v ? static_cast<uint8_t>(aux_flags | kCarAuxDoubleJumped)
+                  : static_cast<uint8_t>(aux_flags & ~kCarAuxDoubleJumped);
+  }
+  RSC_HD bool is_boosting() const {
+    return (aux_flags & kCarAuxBoosting) != 0u;
+  }
+  RSC_HD void set_boosting(bool v) {
+    aux_flags = v ? static_cast<uint8_t>(aux_flags | kCarAuxBoosting)
+                  : static_cast<uint8_t>(aux_flags & ~kCarAuxBoosting);
+  }
+  RSC_HD bool last_jump() const { return (aux_flags & kCarAuxLastJump) != 0u; }
+  RSC_HD void set_last_jump(bool v) {
+    aux_flags = v ? static_cast<uint8_t>(aux_flags | kCarAuxLastJump)
+                  : static_cast<uint8_t>(aux_flags & ~kCarAuxLastJump);
+  }
+  RSC_HD bool is_auto_flipping() const {
+    return (aux_flags & kCarAuxAutoFlipMask) != 0u;
+  }
+  RSC_HD float auto_flip_torque_scale() const {
+    if ((aux_flags & kCarAuxAutoFlipPos) != 0u)
+      return 1.f;
+    if ((aux_flags & kCarAuxAutoFlipNeg) != 0u)
+      return -1.f;
+    return 0.f;
+  }
+  RSC_HD void set_auto_flip(int8_t dir) {
+    const uint8_t base = static_cast<uint8_t>(aux_flags & ~kCarAuxAutoFlipMask);
+    aux_flags = dir > 0 ? static_cast<uint8_t>(base | kCarAuxAutoFlipPos)
+                        : (dir < 0 ? static_cast<uint8_t>(base | kCarAuxAutoFlipNeg)
+                                   : base);
+  }
+};
+
+static_assert(sizeof(HotCar) == 188, "car::HotCar must stay 47 words (188 B)");
+static_assert(sizeof(State) == 220, "car::State must stay 55 words (220 B)");
+static_assert(offsetof(State, world_normal) == sizeof(HotCar),
+              "HotCar must match the exact prefix of car::State");
+static_assert(offsetof(HotCar, flip_rel_torque) ==
+                  offsetof(State, flip_rel_torque),
+              "HotCar layout must match car::State prefix");
+static_assert(offsetof(HotCar, aux_flags) == offsetof(State, aux_flags),
+              "HotCar layout must match car::State prefix");
 
 struct Forces {
   Vec3 force;
@@ -179,28 +295,35 @@ RSC_HD inline Mat3 mat_from_quat(Quat q) {
 
 RSC_HD inline Quat quat_from_mat(const Mat3& m) {
   const float trace = at(m, 0, 0) + at(m, 1, 1) + at(m, 2, 2);
-  float t[4];
   if (trace > 0.f) {
     float s = std::sqrt(trace + 1.f);
-    t[3] = s * 0.5f;
+    const float w = s * 0.5f;
     s = 0.5f / s;
-    t[0] = (at(m, 2, 1) - at(m, 1, 2)) * s;
-    t[1] = (at(m, 0, 2) - at(m, 2, 0)) * s;
-    t[2] = (at(m, 1, 0) - at(m, 0, 1)) * s;
-  } else {
-    const int i = at(m, 0, 0) < at(m, 1, 1)
-                      ? (at(m, 1, 1) < at(m, 2, 2) ? 2 : 1)
-                      : (at(m, 0, 0) < at(m, 2, 2) ? 2 : 0);
-    const int j = (i + 1) % 3;
-    const int k = (i + 2) % 3;
-    float s = std::sqrt(at(m, i, i) - at(m, j, j) - at(m, k, k) + 1.f);
-    t[i] = s * 0.5f;
-    s = 0.5f / s;
-    t[3] = (at(m, k, j) - at(m, j, k)) * s;
-    t[j] = (at(m, j, i) + at(m, i, j)) * s;
-    t[k] = (at(m, k, i) + at(m, i, k)) * s;
+    return {(at(m, 2, 1) - at(m, 1, 2)) * s, (at(m, 0, 2) - at(m, 2, 0)) * s,
+            (at(m, 1, 0) - at(m, 0, 1)) * s, w};
   }
-  return {t[0], t[1], t[2], t[3]};
+  const int i = at(m, 0, 0) < at(m, 1, 1)
+                    ? (at(m, 1, 1) < at(m, 2, 2) ? 2 : 1)
+                    : (at(m, 0, 0) < at(m, 2, 2) ? 2 : 0);
+  if (i == 0) {
+    float s = std::sqrt(at(m, 0, 0) - at(m, 1, 1) - at(m, 2, 2) + 1.f);
+    const float x = s * 0.5f;
+    s = 0.5f / s;
+    return {x, (at(m, 1, 0) + at(m, 0, 1)) * s, (at(m, 2, 0) + at(m, 0, 2)) * s,
+            (at(m, 2, 1) - at(m, 1, 2)) * s};
+  }
+  if (i == 1) {
+    float s = std::sqrt(at(m, 1, 1) - at(m, 2, 2) - at(m, 0, 0) + 1.f);
+    const float y = s * 0.5f;
+    s = 0.5f / s;
+    return {(at(m, 0, 1) + at(m, 1, 0)) * s, y, (at(m, 2, 1) + at(m, 1, 2)) * s,
+            (at(m, 0, 2) - at(m, 2, 0)) * s};
+  }
+  float s = std::sqrt(at(m, 2, 2) - at(m, 0, 0) - at(m, 1, 1) + 1.f);
+  const float z = s * 0.5f;
+  s = 0.5f / s;
+  return {(at(m, 0, 2) + at(m, 2, 0)) * s, (at(m, 1, 2) + at(m, 2, 1)) * s, z,
+          (at(m, 1, 0) - at(m, 0, 1)) * s};
 }
 
 struct BoxDims {
@@ -241,8 +364,12 @@ RSC_HD inline Vec3 world_inv_inertia_apply(const Mat3& b, Vec3 inertia,
                {local.x / inertia.x, local.y / inertia.y, local.z / inertia.z});
 }
 
-RSC_HD inline Vec3 forward(const State& s) { return s.basis.c0; }
-RSC_HD inline Vec3 right(const State& s) { return s.basis.c1; }
-RSC_HD inline Vec3 up(const State& s) { return s.basis.c2; }
+template <class Car> RSC_HD inline Vec3 forward(const Car& s) {
+  return s.basis.c0;
+}
+template <class Car> RSC_HD inline Vec3 right(const Car& s) {
+  return s.basis.c1;
+}
+template <class Car> RSC_HD inline Vec3 up(const Car& s) { return s.basis.c2; }
 
 }  // namespace rsc::car

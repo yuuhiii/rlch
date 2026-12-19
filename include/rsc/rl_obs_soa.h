@@ -99,6 +99,15 @@ RSC_HD inline bool partial_car_bool(
   return partial_read_bool(state, partial_car_base(car) + rel_word, lane);
 }
 
+template <typename ArenaReader>
+RSC_HD inline bool partial_car_aux_bit(
+    const ObsPartialState<ArenaReader>& state, int32_t car, uint8_t mask) {
+  const uint32_t b = env::soa::word_byte(
+      state.arena.word(partial_car_base(car) + env::soa::kCarAuxFlagsWord),
+      env::soa::kCarAuxFlagsLane);
+  return (b & static_cast<uint32_t>(mask)) != 0u;
+}
+
 RSC_HD inline ObsEntity partial_resolve_entity(
     int32_t episode_steps, ObsSource source,
     const ObsEvalContext& context) {
@@ -189,8 +198,7 @@ RSC_HD inline float partial_anchor_component(
 template <typename ArenaReader>
 RSC_HD inline bool partial_car_has_flip(
     const ObsPartialState<ArenaReader>& state, int32_t car) {
-  if (partial_car_bool(state, car, env::soa::kCarHasDoubleJumpedWord,
-                       env::soa::kCarHasDoubleJumpedLane)) {
+  if (partial_car_aux_bit(state, car, car::kCarAuxDoubleJumped)) {
     return false;
   }
   if (partial_car_bool(state, car, env::soa::kCarHasFlippedWord,
@@ -240,10 +248,8 @@ RSC_HD inline float partial_car_scalar(
                  ? 1.f
                  : 0.f;
     case ObsProperty::kHasDoubleJumped:
-      return partial_car_bool(state, car, env::soa::kCarHasDoubleJumpedWord,
-                              env::soa::kCarHasDoubleJumpedLane)
-                 ? 1.f
-                 : 0.f;
+      return partial_car_aux_bit(state, car, car::kCarAuxDoubleJumped) ? 1.f
+                                                                       : 0.f;
     case ObsProperty::kIsJumping:
       return partial_car_bool(state, car, env::soa::kCarIsJumpingWord,
                               env::soa::kCarIsJumpingLane)
@@ -260,10 +266,7 @@ RSC_HD inline float partial_car_scalar(
                  ? 1.f
                  : 0.f;
     case ObsProperty::kIsBoosting:
-      return partial_car_bool(state, car, env::soa::kCarIsBoostingWord,
-                              env::soa::kCarIsBoostingLane)
-                 ? 1.f
-                 : 0.f;
+      return partial_car_aux_bit(state, car, car::kCarAuxBoosting) ? 1.f : 0.f;
     case ObsProperty::kWorldContact:
       return partial_car_bool(state, car, env::soa::kCarWorldContactWord,
                               env::soa::kCarWorldContactLane)

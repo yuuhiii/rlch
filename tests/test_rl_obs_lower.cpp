@@ -154,19 +154,18 @@ void randomize_car_state(rsc::car::State& c, std::mt19937& rng,
   }
   c.is_on_ground = coin(rng);
   c.has_jumped = coin(rng);
-  c.has_double_jumped = coin(rng);
+  c.set_double_jumped(coin(rng));
   c.has_flipped = coin(rng);
   c.is_flipping = coin(rng);
   c.is_jumping = coin(rng);
-  c.is_boosting = coin(rng);
+  c.set_boosting(coin(rng));
   c.is_supersonic = coin(rng);
-  c.is_auto_flipping = coin(rng);
+  c.set_auto_flip(coin(rng) ? (coin(rng) ? 1 : -1) : 0);
   c.world_contact = coin(rng);
   c.is_demoed = coin(rng);
   c.world_normal = rand_vec(rng, 1.f);
   c.auto_flip_timer = urand(rng, -1.f, 3.f);
-  c.auto_flip_torque_scale = urand(rng, -2.f, 2.f);
-  c.last_jump = coin(rng);
+  c.set_last_jump(coin(rng));
   c.flip_rel_torque = rand_vec(rng, 1.5f);
   c.jump_time = urand(rng, -0.5f, 2.f);
   c.flip_time = urand(rng, -0.5f, 2.f);
@@ -179,12 +178,12 @@ void randomize_car_state(rsc::car::State& c, std::mt19937& rng,
   c.handbrake_val = urand(rng, -0.5f, 1.5f);
   c.demo_respawn_timer = urand(rng, -0.5f, 4.f);
   c.last_extra_tick = rng();
-  c.car_contact_id = rng();
+  c.car_contact_id = static_cast<int8_t>(rng() & 0xFFu);
   c.car_contact_cooldown = urand(rng, -0.1f, 0.5f);
+  c.steer_angle = urand(rng, -0.6f, 0.6f);
+  c.engine_force = urand(rng, -1000.f, 1000.f);
+  c.brake = urand(rng, 0.f, 1.f);
   for (int32_t w = 0; w < 4; ++w) {
-    c.wheels[w].steer_angle = urand(rng, -0.6f, 0.6f);
-    c.wheels[w].engine_force = urand(rng, -1000.f, 1000.f);
-    c.wheels[w].brake = urand(rng, 0.f, 1.f);
     c.wheels[w].lat_friction = urand(rng, 0.f, 2.f);
     c.wheels[w].long_friction = urand(rng, 0.f, 2.f);
     c.wheels[w].extra_pushback = urand(rng, -0.01f, 0.01f);
@@ -260,12 +259,12 @@ void verify_snapshot_ball_cars(const rsc::env::Arena1v1& a,
     if (c.is_on_ground) flags |= bo::kCarFlagOnGround;
     if (c.is_demoed) flags |= bo::kCarFlagDemoed;
     if (c.has_jumped) flags |= bo::kCarFlagHasJumped;
-    if (c.has_double_jumped) flags |= bo::kCarFlagHasDoubleJumped;
+    if (c.has_double_jumped()) flags |= bo::kCarFlagHasDoubleJumped;
     if (c.has_flipped) flags |= bo::kCarFlagHasFlipped;
     if (c.is_flipping) flags |= bo::kCarFlagIsFlipping;
     if (c.is_jumping) flags |= bo::kCarFlagIsJumping;
     if (c.is_supersonic) flags |= bo::kCarFlagIsSupersonic;
-    if (c.is_boosting) flags |= bo::kCarFlagIsBoosting;
+    if (c.is_boosting()) flags |= bo::kCarFlagIsBoosting;
     if (c.world_contact) flags |= bo::kCarFlagWorldContact;
     expect_int(o.flags, flags, label);
   }

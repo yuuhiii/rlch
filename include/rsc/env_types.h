@@ -33,6 +33,30 @@ constexpr int32_t match_obs_width(int32_t num_cars) {
   return kExport1v1BallWidth + kExportObsCarWidth * num_cars + pads::kNumPads;
 }
 
+RSC_HD constexpr int32_t match_bucket_id(int32_t num_cars) {
+  return num_cars <= 2 ? 0 : (num_cars <= 4 ? 1 : 2);
+}
+
+RSC_HD constexpr uint32_t pack_mode(int32_t num_blue, int32_t num_orange) {
+  const int32_t num_cars = num_blue + num_orange;
+  return static_cast<uint32_t>(num_blue) |
+         (static_cast<uint32_t>(num_orange) << 8) |
+         (static_cast<uint32_t>(num_cars) << 16) |
+         (static_cast<uint32_t>(match_bucket_id(num_cars)) << 24);
+}
+
+RSC_HD constexpr int32_t mode_num_blue(uint32_t mode) {
+  return static_cast<int32_t>(mode & 0xFFu);
+}
+
+RSC_HD constexpr int32_t mode_num_cars(uint32_t mode) {
+  return static_cast<int32_t>((mode >> 16) & 0xFFu);
+}
+
+RSC_HD constexpr int32_t mode_bucket(uint32_t mode) {
+  return static_cast<int32_t>((mode >> 24) & 0xFFu);
+}
+
 enum CarFlagBits : int32_t {
   kFlagOnGround = 1 << 0,
   kFlagHasJumped = 1 << 1,
@@ -56,6 +80,7 @@ template <int32_t C> struct ArenaMatch {
   int32_t bump[C] = {};
   int32_t demo[C] = {};
   int32_t pickup[C] = {};
+  uint32_t mode = pack_mode(C / 2, C - C / 2);
 };
 
 using Arena1v1 = ArenaMatch<2>;
@@ -170,6 +195,7 @@ struct Shared {
   car::Config cfg;
   InteriorBox car_free;
   InteriorBox ball_free;
+  InteriorBox ball_floor;
 };
 
 } // namespace rsc::env

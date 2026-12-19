@@ -120,11 +120,11 @@ void randomize_car(rsc::car::State& c, std::mt19937& rng) {
   c.basis = random_basis(rng);
   c.is_on_ground = coin(rng);
   c.has_jumped = coin(rng);
-  c.has_double_jumped = coin(rng);
+  c.set_double_jumped(coin(rng));
   c.has_flipped = coin(rng);
   c.is_flipping = coin(rng);
   c.is_jumping = coin(rng);
-  c.is_boosting = coin(rng);
+  c.set_boosting(coin(rng));
   c.is_supersonic = coin(rng);
   c.world_contact = coin(rng);
   c.is_demoed = coin(rng);

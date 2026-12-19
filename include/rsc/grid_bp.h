@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -36,10 +37,57 @@ struct ArenaGrid {
   }
 };
 
+inline bool grid_tri_box_overlap(Vec3 a, Vec3 b, Vec3 c, Vec3 blo, Vec3 bhi) {
+  const Vec3 center = (blo + bhi) * 0.5f;
+  const Vec3 h = (bhi - blo) * 0.5f;
+  const Vec3 v0 = a - center;
+  const Vec3 v1 = b - center;
+  const Vec3 v2 = c - center;
+  if (std::min({v0.x, v1.x, v2.x}) > h.x ||
+      std::max({v0.x, v1.x, v2.x}) < -h.x) {
+    return false;
+  }
+  if (std::min({v0.y, v1.y, v2.y}) > h.y ||
+      std::max({v0.y, v1.y, v2.y}) < -h.y) {
+    return false;
+  }
+  if (std::min({v0.z, v1.z, v2.z}) > h.z ||
+      std::max({v0.z, v1.z, v2.z}) < -h.z) {
+    return false;
+  }
+  const Vec3 e0 = v1 - v0;
+  const Vec3 e1 = v2 - v1;
+  const Vec3 e2 = v0 - v2;
+  auto sep = [&](Vec3 ax) {
+    const float p0 = dot(ax, v0);
+    const float p1 = dot(ax, v1);
+    const float p2 = dot(ax, v2);
+    const float r = h.x * std::fabs(ax.x) + h.y * std::fabs(ax.y) +
+                    h.z * std::fabs(ax.z);
+    return std::min({p0, p1, p2}) > r || std::max({p0, p1, p2}) < -r;
+  };
+  if (sep(cross(e0, e1)))
+    return false;
+  const Vec3 edges[3] = {e0, e1, e2};
+  for (int32_t i = 0; i < 3; ++i) {
+    const Vec3 &e = edges[i];
+    if (sep({0.f, -e.z, e.y}) || sep({e.z, 0.f, -e.x}) ||
+        sep({-e.y, e.x, 0.f})) {
+      return false;
+    }
+  }
+  return true;
+}
+
 inline ArenaGrid build_arena_grid(const ArenaGeom& geom) {
   constexpr float kPadBt = 1e-3f;
-  const Vec3 lo_bound = Vec3{-5600.f, -6000.f, -100.f} * kUuToBt;
-  const Vec3 hi_bound = Vec3{5600.f, 6000.f, 2200.f} * kUuToBt;
+  Vec3 lo_bound = Vec3{-4200.f, -6050.f, -50.f} * kUuToBt;
+  Vec3 hi_bound = Vec3{4200.f, 6050.f, 2100.f} * kUuToBt;
+  const Vec3 pad = {kPadBt, kPadBt, kPadBt};
+  for (const Tri &t : geom.tris) {
+    lo_bound = vmin(lo_bound, vmin(vmin(t.a, t.b), t.c) - pad);
+    hi_bound = vmax(hi_bound, vmax(vmax(t.a, t.b), t.c) + pad);
+  }
 
   ArenaGrid out;
   out.min_pos = lo_bound;
@@ -47,6 +95,9 @@ inline ArenaGrid build_arena_grid(const ArenaGeom& geom) {
   out.inv_cell = {static_cast<float>(out.nx) / span.x,
                   static_cast<float>(out.ny) / span.y,
                   static_cast<float>(out.nz) / span.z};
+  const Vec3 cell = {span.x / static_cast<float>(out.nx),
+                     span.y / static_cast<float>(out.ny),
+                     span.z / static_cast<float>(out.nz)};
   out.num_meshes = static_cast<int32_t>(geom.meshes.size());
   out.mesh_tri_offsets.resize(static_cast<size_t>(out.num_meshes + 1), 0);
   for (int32_t m = 0; m < out.num_meshes; ++m) {
@@ -62,7 +113,6 @@ inline ArenaGrid build_arena_grid(const ArenaGeom& geom) {
   const int32_t ncells = out.nx * out.ny * out.nz;
   std::vector<std::vector<uint16_t>> buckets(static_cast<size_t>(ncells));
   const GridView v = out.view();
-  const Vec3 pad = {kPadBt, kPadBt, kPadBt};
 
   for (size_t i = 0; i < geom.tris.size(); ++i) {
     const Tri& t = geom.tris[i];
@@ -74,6 +124,14 @@ inline ArenaGrid build_arena_grid(const ArenaGeom& geom) {
     for (int32_t z = c0[2]; z <= c1[2]; ++z) {
       for (int32_t y = c0[1]; y <= c1[1]; ++y) {
         for (int32_t x = c0[0]; x <= c1[0]; ++x) {
+          const Vec3 blo =
+              lo_bound + Vec3{static_cast<float>(x) * cell.x,
+                              static_cast<float>(y) * cell.y,
+                              static_cast<float>(z) * cell.z} -
+              pad;
+          const Vec3 bhi = blo + cell + pad * 2.f;
+          if (!grid_tri_box_overlap(t.a, t.b, t.c, blo, bhi))
+            continue;
           buckets[static_cast<size_t>(grid_flat(v, x, y, z))].push_back(
               static_cast<uint16_t>(i));
         }

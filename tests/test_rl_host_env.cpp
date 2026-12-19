@@ -177,9 +177,7 @@ bool same_v(Vec3 a, Vec3 b) {
 }
 
 bool same_wheel(const car::Wheel& a, const car::Wheel& b) {
-  return same_f(a.steer_angle, b.steer_angle) &&
-         same_f(a.engine_force, b.engine_force) && same_f(a.brake, b.brake) &&
-         same_f(a.lat_friction, b.lat_friction) &&
+  return same_f(a.lat_friction, b.lat_friction) &&
          same_f(a.long_friction, b.long_friction) &&
          same_f(a.extra_pushback, b.extra_pushback);
 }
@@ -189,16 +187,18 @@ bool same_car_state(const car::State& a, const car::State& b) {
       !same_v(a.ang_vel, b.ang_vel) || !same_v(a.basis.c0, b.basis.c0) ||
       !same_v(a.basis.c1, b.basis.c1) || !same_v(a.basis.c2, b.basis.c2) ||
       a.is_on_ground != b.is_on_ground || a.has_jumped != b.has_jumped ||
-      a.has_double_jumped != b.has_double_jumped ||
+      a.has_double_jumped() != b.has_double_jumped() ||
       a.has_flipped != b.has_flipped || a.is_flipping != b.is_flipping ||
-      a.is_jumping != b.is_jumping || a.is_boosting != b.is_boosting ||
+      a.is_jumping != b.is_jumping || a.is_boosting() != b.is_boosting() ||
       a.is_supersonic != b.is_supersonic ||
-      a.is_auto_flipping != b.is_auto_flipping ||
+      a.is_auto_flipping() != b.is_auto_flipping() ||
       a.world_contact != b.world_contact ||
       !same_v(a.world_normal, b.world_normal) ||
       !same_f(a.auto_flip_timer, b.auto_flip_timer) ||
-      !same_f(a.auto_flip_torque_scale, b.auto_flip_torque_scale) ||
-      a.last_jump != b.last_jump ||
+      !same_f(a.auto_flip_torque_scale(), b.auto_flip_torque_scale()) ||
+      a.last_jump() != b.last_jump() ||
+      !same_f(a.steer_angle, b.steer_angle) ||
+      !same_f(a.engine_force, b.engine_force) || !same_f(a.brake, b.brake) ||
       !same_v(a.flip_rel_torque, b.flip_rel_torque) ||
       !same_f(a.jump_time, b.jump_time) || !same_f(a.flip_time, b.flip_time) ||
       !same_f(a.air_time, b.air_time) ||

@@ -35,21 +35,25 @@ struct EdgeInfo {
   int32_t present = 0;
 };
 
+constexpr int32_t kNumFlatBoxes = 6;
+
 struct FlatFloor {
   Vec3 lo;
   Vec3 hi;
+  int32_t plane = 0;
   bool valid = false;
 };
 
 struct ArenaView {
-  const Tri* tris = nullptr;
-  const EdgeInfo* edges = nullptr;
-  const int32_t* tri_local = nullptr;
-  const QBox* leaves = nullptr;
-  const SubtreeRange* subtrees = nullptr;
-  const MeshQuant* meshes = nullptr;
+  const Tri *tris = nullptr;
+  const EdgeInfo *edges = nullptr;
+  const int32_t *tri_local = nullptr;
+  const QBox *leaves = nullptr;
+  const SubtreeRange *subtrees = nullptr;
+  const MeshQuant *meshes = nullptr;
   int32_t num_meshes = 0;
   FlatFloor flat;
+  FlatFloor flat_boxes[kNumFlatBoxes];
   GridView grid;
 };
 
@@ -58,4 +62,4 @@ RSC_HD inline bool boxes_overlap(Vec3 alo, Vec3 ahi, Vec3 blo, Vec3 bhi) {
            alo.z > bhi.z || ahi.z < blo.z);
 }
 
-}  // namespace rsc
+} // namespace rsc

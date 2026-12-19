@@ -1,13 +1,19 @@
 #pragma once
 
+#include <cuda_fp16.h>
+
 #include <cstddef>
 
+#include "cold_retire.cuh"
 #include "env_kernel.h"
+#include "match_hot_subwarp.cuh"
 #include "rsc/env_step.h"
 
 namespace rsc::env {
 
 template <int32_t C> constexpr int32_t kColdWarpsPerBlock = 2;
+template <int32_t C>
+constexpr int32_t kColdWarpBlocksPerSm = C <= 2 ? 6 : (C <= 4 ? 4 : 3);
 
 template <int32_t C>
 using CoupledSysT = solve::SystemT<1 + C, pair::MatchSysTraits<C>::kMaxRows,
@@ -105,6 +111,7 @@ __device__ inline void warp_pads_pre_tick(ArenaScratch<C> &ws, int32_t lane) {
   if (lane == 0) {
     ws.locks.active =
         static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+    pads::put_mask(ws.a.pads.active_bits, ws.locks.active);
   }
 }
 
@@ -122,7 +129,7 @@ warp_vehicle_wheels(ArenaScratch<C> &ws, const Shared &shared, int32_t num_cars,
   const Vec3 inertia = car::local_inertia(shared.cfg);
   car::Wheel &w = cs.wheels[wi];
   car::WheelFrame &fr = wheel_frames(ws)[k].f[wi];
-  car::wheel_frame(cs, shared.cfg.wheels.w[wi], w, fr);
+  car::wheel_frame(cs, shared.cfg.wheels.w[wi], wi, fr);
   int8_t hit_car = -1;
   const Vec3 *bp = with_ball_and_cars ? &ws.a.ball.pos : nullptr;
   const car::State *others = with_ball_and_cars ? ws.a.cars : nullptr;
@@ -142,10 +149,10 @@ __device__ inline void warp_build_pairs_and_check(ArenaScratch<C> &ws,
   bool need = false;
   bool any_ball = false;
   for (int32_t k = 0; k < num_cars; ++k) {
-    if (ws.hc[k].valid)
+    if (ws.hc[k].valid) {
       any_ball = true;
-    if (ws.hc[k].valid || ws.wl[k].count > 0)
       need = true;
+    }
   }
   ws.pairs.count = 0;
   const float car_thresh = world::car_breaking_threshold(shared.cfg);
@@ -317,14 +324,23 @@ step_match_cold_warp_tick(ArenaScratch<C> &ws, const Shared &shared,
     world::gather_car_world_into(ws.a.cars[lane], shared.cfg, shared.arena,
                                  shared.bp, ws.wl[lane], &ws.clo[lane],
                                  &ws.chi[lane], tri_manifolds(ws)[lane]);
+  } else if (lane < num_cars) {
+    ws.hc[lane] = pair::HitContact{};
+    ws.wl[lane].count = 0;
+    ws.wl[lane].overflow = 0;
   }
   __syncwarp();
   if (lane == 0)
     warp_build_pairs_and_check(ws, shared, num_cars);
   __syncwarp();
   if (ws.need_coupled == 0) {
-    if (lane < num_cars && !ws.a.cars[lane].is_demoed)
-      car::integrate_free(ws.a.cars[lane], shared.cfg, ws.f[lane], kDt);
+    if (lane < num_cars && !ws.a.cars[lane].is_demoed) {
+      if (ws.wl[lane].count > 0)
+        pair::step_car_world(ws.a.cars[lane], ws.f[lane], shared.cfg,
+                             ws.wl[lane]);
+      else
+        car::integrate_free(ws.a.cars[lane], shared.cfg, ws.f[lane], kDt);
+    }
     __syncwarp();
     if (lane == 0)
       ball::step_into(ws.a.ball, shared.arena, shared.bp, ws.ball_list,
@@ -351,37 +367,47 @@ step_match_cold_warp_tick(ArenaScratch<C> &ws, const Shared &shared,
 }
 
 template <int32_t C>
-__global__ void __launch_bounds__(kColdWarpsPerBlock<C> * 32, C <= 2 ? 4 : 3)
-    step_match_cold_warp_kernel(SoaBuffer state, const float *controls,
-                                const __grid_constant__ Shared shared,
-                                unsigned long long *stats,
-                                const int32_t *active_count,
-                                const int32_t *active, const uint8_t *remaining,
-                                int32_t num_blue, int32_t num_cars,
-                                int32_t ticks) {
-  constexpr int32_t W = kColdWarpsPerBlock<C>;
-  static_assert(alignof(ArenaScratch<C>) <= 16);
-  static_assert(offsetof(ArenaScratch<C>, a) == 0);
-  constexpr size_t kScratchVecs = (sizeof(ArenaScratch<C>) + 15) / 16;
-  __shared__ uint4 smem_raw[W][kScratchVecs];
-  static_assert(sizeof(smem_raw) <= 49152);
-  const int32_t warp_in_block = threadIdx.x >> 5;
-  const int32_t lane = threadIdx.x & 31;
-  const int32_t slot = blockIdx.x * W + warp_in_block;
-  if (slot >= *active_count)
-    return;
-  ArenaScratch<C> &ws =
-      *reinterpret_cast<ArenaScratch<C> *>(smem_raw[warp_in_block]);
-  uint32_t *a_words = reinterpret_cast<uint32_t *>(smem_raw[warp_in_block]);
-  const int32_t idx = active[slot];
+__device__ inline void cold_warp_write_obs(const ArenaMatch<C> &a, int32_t idx,
+                                           int32_t stride, int32_t num_cars,
+                                           int32_t lane, float *obs_out,
+                                           uint16_t *obs_out_f16) {
+  const size_t row = static_cast<size_t>(idx) * match_obs_width(stride);
+  if (lane == 0)
+    write_obs_ball_any(a.ball, obs_out, obs_out_f16, row);
+  if (lane < stride) {
+    const size_t car_base = row + kExport1v1BallWidth +
+                            static_cast<size_t>(lane) * kExportObsCarWidth;
+    if (lane < num_cars)
+      write_obs_car_any(a.cars[lane], obs_out, obs_out_f16, car_base);
+    else
+      zero_obs_car_any(obs_out, obs_out_f16, car_base);
+  }
+  const size_t pads_base = row + kExport1v1BallWidth +
+                           static_cast<size_t>(stride) * kExportObsCarWidth;
+  for (int32_t p = lane; p < pads::kNumPads; p += 32) {
+    write_obs_scalar(obs_out, obs_out_f16, pads_base + p, a.pads.cooldown[p]);
+  }
+}
+
+template <int32_t C>
+__device__ inline void
+cold_warp_arena(ArenaScratch<C> &ws, SoaBuffer state, const float *controls,
+                const Shared &shared, unsigned long long *stats, int32_t idx,
+                const uint8_t *remaining, int32_t stride, int32_t ticks,
+                float *obs_out, uint16_t *obs_out_f16, int32_t lane) {
+  uint32_t *a_words = reinterpret_cast<uint32_t *>(&ws);
+  constexpr size_t kModeWord = offsetof(ArenaMatch<C>, mode) >> 2;
+  const uint32_t mode = __ldg(
+      &state.words[kModeWord * static_cast<size_t>(state.capacity) + idx]);
+  const int32_t num_blue = mode_num_blue(mode);
+  const int32_t num_cars = mode_num_cars(mode);
   for (int32_t off = lane; off < kStructWords<ArenaMatch<C>>; off += 32) {
     a_words[off] =
         __ldg(&state.words[static_cast<size_t>(off) * state.capacity + idx]);
   }
   if (lane < num_cars) {
     ws.ctrls[lane] = decode_controls(
-        controls +
-        (static_cast<size_t>(idx) * num_cars + lane) * kControlWidth);
+        controls + (static_cast<size_t>(idx) * stride + lane) * kControlWidth);
   }
   int32_t rem0 = 0;
   if (lane == 0) {
@@ -399,8 +425,43 @@ __global__ void __launch_bounds__(kColdWarpsPerBlock<C> * 32, C <= 2 ? 4 : 3)
   for (int32_t off = lane; off < kStructWords<ArenaMatch<C>>; off += 32) {
     state.words[static_cast<size_t>(off) * state.capacity + idx] = a_words[off];
   }
+  if (obs_out != nullptr || obs_out_f16 != nullptr) {
+    cold_warp_write_obs<C>(ws.a, idx, stride, num_cars, lane, obs_out,
+                           obs_out_f16);
+  }
   if (lane == 0)
     accumulate_match_stats<C>(ws.a, num_blue, num_cars, stats);
+  __syncwarp();
+}
+
+template <int32_t C>
+__global__ void __launch_bounds__(kColdWarpsPerBlock<C> * 32,
+                                  kColdWarpBlocksPerSm<C>)
+    step_match_cold_warp_kernel(SoaBuffer state, const float *controls,
+                                const __grid_constant__ Shared shared,
+                                unsigned long long *stats,
+                                int32_t *active_count, const int32_t *active,
+                                const uint8_t *remaining, int32_t stride,
+                                int32_t ticks, float *obs_out,
+                                uint16_t *obs_out_f16) {
+  constexpr int32_t W = kColdWarpsPerBlock<C>;
+  static_assert(alignof(ArenaScratch<C>) <= 16);
+  static_assert(offsetof(ArenaScratch<C>, a) == 0);
+  constexpr size_t kScratchVecs = (sizeof(ArenaScratch<C>) + 15) / 16;
+  __shared__ uint4 smem_raw[W][kScratchVecs];
+  static_assert(sizeof(smem_raw) <= 49152);
+  const int32_t warp_in_block = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  ArenaScratch<C> &ws =
+      *reinterpret_cast<ArenaScratch<C> *>(smem_raw[warp_in_block]);
+  const int32_t count = active_count[kColdCountSlot];
+  const int32_t total_warps = gridDim.x * W;
+  for (int32_t slot = blockIdx.x * W + warp_in_block; slot < count;
+       slot += total_warps) {
+    cold_warp_arena<C>(ws, state, controls, shared, stats, active[slot],
+                       remaining, stride, ticks, obs_out, obs_out_f16, lane);
+  }
+  retire_cold_warp(active_count, total_warps);
 }
 
 } // namespace rsc::env

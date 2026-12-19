@@ -396,7 +396,8 @@ RSC_HD inline void try_car_hit(car::State &bumper, uint32_t bumper_id,
                                bool &out_demo, bool allow_demo = true) {
   if (bumper.is_demoed || victim.is_demoed)
     return;
-  if (bumper.car_contact_id == victim_id && bumper.car_contact_cooldown > 0.f) {
+  if (bumper.car_contact_id == static_cast<int8_t>(victim_id) &&
+      bumper.car_contact_cooldown > 0.f) {
     return;
   }
   const Vec3 delta = (victim.pos - bumper.pos) * kBtToUu;
@@ -416,7 +417,7 @@ RSC_HD inline void try_car_hit(car::State &bumper, uint32_t bumper_id,
   if (!hit_with_bumper_pt(bumper, bumper_is_a, pt))
     return;
 
-  bumper.car_contact_id = victim_id;
+  bumper.car_contact_id = static_cast<int8_t>(victim_id);
   bumper.car_contact_cooldown = kBumpCooldownTime;
   if (allow_demo && bumper.is_supersonic) {
     victim.is_demoed = true;

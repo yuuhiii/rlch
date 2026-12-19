@@ -213,7 +213,7 @@ std::expected<void, SpecError> HostRlEnv::set_state(
       const int32_t f = flags[static_cast<size_t>(k)];
       s.is_on_ground = (f & env::kFlagOnGround) != 0;
       s.has_jumped = (f & env::kFlagHasJumped) != 0;
-      s.has_double_jumped = (f & env::kFlagHasDoubleJumped) != 0;
+      s.set_double_jumped((f & env::kFlagHasDoubleJumped) != 0);
       s.has_flipped = (f & env::kFlagHasFlipped) != 0;
       s.is_flipping = (f & env::kFlagIsFlipping) != 0;
       s.is_jumping = (f & env::kFlagIsJumping) != 0;

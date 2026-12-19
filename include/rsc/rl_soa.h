@@ -54,8 +54,6 @@ constexpr int32_t kCarWorldNormalWord =
     static_cast<int32_t>(offsetof(car::State, world_normal) / 4);
 constexpr int32_t kCarAutoFlipTimerWord =
     static_cast<int32_t>(offsetof(car::State, auto_flip_timer) / 4);
-constexpr int32_t kCarAutoFlipTorqueScaleWord =
-    static_cast<int32_t>(offsetof(car::State, auto_flip_torque_scale) / 4);
 constexpr int32_t kCarFlipRelTorqueWord =
     static_cast<int32_t>(offsetof(car::State, flip_rel_torque) / 4);
 constexpr int32_t kCarJumpTimeWord =
@@ -82,8 +80,16 @@ constexpr int32_t kCarDemoRespawnTimerWord =
     static_cast<int32_t>(offsetof(car::State, demo_respawn_timer) / 4);
 constexpr int32_t kCarContactIdWord =
     static_cast<int32_t>(offsetof(car::State, car_contact_id) / 4);
+constexpr int32_t kCarContactIdLane =
+    static_cast<int32_t>(offsetof(car::State, car_contact_id) % 4);
 constexpr int32_t kCarContactCooldownWord =
     static_cast<int32_t>(offsetof(car::State, car_contact_cooldown) / 4);
+constexpr int32_t kCarSteerWord =
+    static_cast<int32_t>(offsetof(car::State, steer_angle) / 4);
+constexpr int32_t kCarEngineForceWord =
+    static_cast<int32_t>(offsetof(car::State, engine_force) / 4);
+constexpr int32_t kCarBrakeWord =
+    static_cast<int32_t>(offsetof(car::State, brake) / 4);
 constexpr int32_t kCarWheelsWord =
     static_cast<int32_t>(offsetof(car::State, wheels) / 4);
 
@@ -95,10 +101,6 @@ constexpr int32_t kCarHasJumpedWord =
     static_cast<int32_t>(offsetof(car::State, has_jumped) / 4);
 constexpr int32_t kCarHasJumpedLane =
     static_cast<int32_t>(offsetof(car::State, has_jumped) % 4);
-constexpr int32_t kCarHasDoubleJumpedWord =
-    static_cast<int32_t>(offsetof(car::State, has_double_jumped) / 4);
-constexpr int32_t kCarHasDoubleJumpedLane =
-    static_cast<int32_t>(offsetof(car::State, has_double_jumped) % 4);
 constexpr int32_t kCarHasFlippedWord =
     static_cast<int32_t>(offsetof(car::State, has_flipped) / 4);
 constexpr int32_t kCarHasFlippedLane =
@@ -111,26 +113,18 @@ constexpr int32_t kCarIsJumpingWord =
     static_cast<int32_t>(offsetof(car::State, is_jumping) / 4);
 constexpr int32_t kCarIsJumpingLane =
     static_cast<int32_t>(offsetof(car::State, is_jumping) % 4);
-constexpr int32_t kCarIsBoostingWord =
-    static_cast<int32_t>(offsetof(car::State, is_boosting) / 4);
-constexpr int32_t kCarIsBoostingLane =
-    static_cast<int32_t>(offsetof(car::State, is_boosting) % 4);
 constexpr int32_t kCarIsSupersonicWord =
     static_cast<int32_t>(offsetof(car::State, is_supersonic) / 4);
 constexpr int32_t kCarIsSupersonicLane =
     static_cast<int32_t>(offsetof(car::State, is_supersonic) % 4);
-constexpr int32_t kCarIsAutoFlippingWord =
-    static_cast<int32_t>(offsetof(car::State, is_auto_flipping) / 4);
-constexpr int32_t kCarIsAutoFlippingLane =
-    static_cast<int32_t>(offsetof(car::State, is_auto_flipping) % 4);
 constexpr int32_t kCarWorldContactWord =
     static_cast<int32_t>(offsetof(car::State, world_contact) / 4);
 constexpr int32_t kCarWorldContactLane =
     static_cast<int32_t>(offsetof(car::State, world_contact) % 4);
-constexpr int32_t kCarLastJumpWord =
-    static_cast<int32_t>(offsetof(car::State, last_jump) / 4);
-constexpr int32_t kCarLastJumpLane =
-    static_cast<int32_t>(offsetof(car::State, last_jump) % 4);
+constexpr int32_t kCarAuxFlagsWord =
+    static_cast<int32_t>(offsetof(car::State, aux_flags) / 4);
+constexpr int32_t kCarAuxFlagsLane =
+    static_cast<int32_t>(offsetof(car::State, aux_flags) % 4);
 constexpr int32_t kCarIsDemoedWord =
     static_cast<int32_t>(offsetof(car::State, is_demoed) / 4);
 constexpr int32_t kCarIsDemoedLane =
@@ -145,12 +139,6 @@ constexpr int32_t kMatC2Word =
 
 constexpr int32_t kWheelStrideWords =
     static_cast<int32_t>(sizeof(car::Wheel) / 4);
-constexpr int32_t kWheelSteerWord =
-    static_cast<int32_t>(offsetof(car::Wheel, steer_angle) / 4);
-constexpr int32_t kWheelEngineForceWord =
-    static_cast<int32_t>(offsetof(car::Wheel, engine_force) / 4);
-constexpr int32_t kWheelBrakeWord =
-    static_cast<int32_t>(offsetof(car::Wheel, brake) / 4);
 constexpr int32_t kWheelLatFrictionWord =
     static_cast<int32_t>(offsetof(car::Wheel, lat_friction) / 4);
 constexpr int32_t kWheelLongFrictionWord =
@@ -192,13 +180,13 @@ static_assert(sizeof(ball::BallState) == 36);
 static_assert(alignof(ball::BallState) == 4);
 static_assert(sizeof(car::Mat3) == 36);
 static_assert(alignof(car::Mat3) == 4);
-static_assert(sizeof(car::Wheel) == 24);
+static_assert(sizeof(car::Wheel) == 12);
 static_assert(alignof(car::Wheel) == 4);
 static_assert(sizeof(car::State) == kCarStrideWords * 4);
 static_assert(alignof(car::State) == 4);
 static_assert(sizeof(Arena1v1) == kArenaBytes);
 static_assert(alignof(Arena1v1) == 4);
-static_assert(kArena1v1Words == kArenaPickupWord + 2);
+static_assert(kArena1v1Words == static_cast<int32_t>(sizeof(Arena1v1) / 4));
 static_assert(sizeof(pads::PadState) % 4 == 0);
 static_assert(offsetof(pads::PadState, prev_locked) % 4 == 0);
 static_assert(kRlStateWords <= 128);
@@ -465,12 +453,30 @@ struct Arena1v1SoaView : SoaWordView {
     set_f32(car_base(car) + soa::kCarAutoFlipTimerWord, v);
   }
 
+  RSC_HD uint8_t car_aux_flags(int32_t car) const {
+    return static_cast<uint8_t>(
+        get_u8(car_base(car) + soa::kCarAuxFlagsWord, soa::kCarAuxFlagsLane));
+  }
+
+  RSC_HD void set_car_aux_flags(int32_t car, uint8_t v) {
+    set_u8(car_base(car) + soa::kCarAuxFlagsWord, soa::kCarAuxFlagsLane, v);
+  }
+
   RSC_HD float car_auto_flip_torque_scale(int32_t car) const {
-    return get_f32(car_base(car) + soa::kCarAutoFlipTorqueScaleWord);
+    const uint8_t f = car_aux_flags(car);
+    if ((f & car::kCarAuxAutoFlipPos) != 0u) return 1.f;
+    if ((f & car::kCarAuxAutoFlipNeg) != 0u) return -1.f;
+    return 0.f;
   }
 
   RSC_HD void set_car_auto_flip_torque_scale(int32_t car, float v) {
-    set_f32(car_base(car) + soa::kCarAutoFlipTorqueScaleWord, v);
+    const uint8_t base =
+        static_cast<uint8_t>(car_aux_flags(car) & ~car::kCarAuxAutoFlipMask);
+    const uint8_t next =
+        v > 0.f ? static_cast<uint8_t>(base | car::kCarAuxAutoFlipPos)
+                : (v < 0.f ? static_cast<uint8_t>(base | car::kCarAuxAutoFlipNeg)
+                           : base);
+    set_car_aux_flags(car, next);
   }
 
   RSC_HD float car_supersonic_time(int32_t car) const {
@@ -489,12 +495,14 @@ struct Arena1v1SoaView : SoaWordView {
     set_word(car_base(car) + soa::kCarLastExtraTickWord, v);
   }
 
-  RSC_HD uint32_t car_car_contact_id(int32_t car) const {
-    return get_word(car_base(car) + soa::kCarContactIdWord);
+  RSC_HD int8_t car_car_contact_id(int32_t car) const {
+    return static_cast<int8_t>(
+        get_u8(car_base(car) + soa::kCarContactIdWord, soa::kCarContactIdLane));
   }
 
-  RSC_HD void set_car_car_contact_id(int32_t car, uint32_t v) {
-    set_word(car_base(car) + soa::kCarContactIdWord, v);
+  RSC_HD void set_car_car_contact_id(int32_t car, int8_t v) {
+    set_u8(car_base(car) + soa::kCarContactIdWord, soa::kCarContactIdLane,
+           static_cast<uint8_t>(v));
   }
 
   RSC_HD float car_car_contact_cooldown(int32_t car) const {
@@ -508,10 +516,7 @@ struct Arena1v1SoaView : SoaWordView {
   RSC_HD car::Wheel car_wheel(int32_t car, int32_t wheel) const {
     const int32_t w =
         car_base(car) + soa::kCarWheelsWord + wheel * soa::kWheelStrideWords;
-    return {get_f32(w + soa::kWheelSteerWord),
-            get_f32(w + soa::kWheelEngineForceWord),
-            get_f32(w + soa::kWheelBrakeWord),
-            get_f32(w + soa::kWheelLatFrictionWord),
+    return {get_f32(w + soa::kWheelLatFrictionWord),
             get_f32(w + soa::kWheelLongFrictionWord),
             get_f32(w + soa::kWheelExtraPushbackWord)};
   }
@@ -519,9 +524,6 @@ struct Arena1v1SoaView : SoaWordView {
   RSC_HD void set_car_wheel(int32_t car, int32_t wheel, const car::Wheel& s) {
     const int32_t w =
         car_base(car) + soa::kCarWheelsWord + wheel * soa::kWheelStrideWords;
-    set_f32(w + soa::kWheelSteerWord, s.steer_angle);
-    set_f32(w + soa::kWheelEngineForceWord, s.engine_force);
-    set_f32(w + soa::kWheelBrakeWord, s.brake);
     set_f32(w + soa::kWheelLatFrictionWord, s.lat_friction);
     set_f32(w + soa::kWheelLongFrictionWord, s.long_friction);
     set_f32(w + soa::kWheelExtraPushbackWord, s.extra_pushback);
@@ -547,13 +549,14 @@ struct Arena1v1SoaView : SoaWordView {
   }
 
   RSC_HD bool car_has_double_jumped(int32_t car) const {
-    return get_bool(car_base(car) + soa::kCarHasDoubleJumpedWord,
-                    soa::kCarHasDoubleJumpedLane);
+    return (car_aux_flags(car) & car::kCarAuxDoubleJumped) != 0u;
   }
 
   RSC_HD void set_car_has_double_jumped(int32_t car, bool v) {
-    set_bool(car_base(car) + soa::kCarHasDoubleJumpedWord,
-             soa::kCarHasDoubleJumpedLane, v);
+    const uint8_t f = car_aux_flags(car);
+    set_car_aux_flags(
+        car, v ? static_cast<uint8_t>(f | car::kCarAuxDoubleJumped)
+               : static_cast<uint8_t>(f & ~car::kCarAuxDoubleJumped));
   }
 
   RSC_HD bool car_has_flipped(int32_t car) const {
@@ -586,13 +589,13 @@ struct Arena1v1SoaView : SoaWordView {
   }
 
   RSC_HD bool car_is_boosting(int32_t car) const {
-    return get_bool(car_base(car) + soa::kCarIsBoostingWord,
-                    soa::kCarIsBoostingLane);
+    return (car_aux_flags(car) & car::kCarAuxBoosting) != 0u;
   }
 
   RSC_HD void set_car_is_boosting(int32_t car, bool v) {
-    set_bool(car_base(car) + soa::kCarIsBoostingWord, soa::kCarIsBoostingLane,
-             v);
+    const uint8_t f = car_aux_flags(car);
+    set_car_aux_flags(car, v ? static_cast<uint8_t>(f | car::kCarAuxBoosting)
+                             : static_cast<uint8_t>(f & ~car::kCarAuxBoosting));
   }
 
   RSC_HD bool car_is_supersonic(int32_t car) const {
@@ -606,13 +609,19 @@ struct Arena1v1SoaView : SoaWordView {
   }
 
   RSC_HD bool car_is_auto_flipping(int32_t car) const {
-    return get_bool(car_base(car) + soa::kCarIsAutoFlippingWord,
-                    soa::kCarIsAutoFlippingLane);
+    return (car_aux_flags(car) & car::kCarAuxAutoFlipMask) != 0u;
   }
 
   RSC_HD void set_car_is_auto_flipping(int32_t car, bool v) {
-    set_bool(car_base(car) + soa::kCarIsAutoFlippingWord,
-             soa::kCarIsAutoFlippingLane, v);
+    if (!v) {
+      set_car_aux_flags(
+          car, static_cast<uint8_t>(car_aux_flags(car) &
+                                    ~car::kCarAuxAutoFlipMask));
+    } else if (!car_is_auto_flipping(car)) {
+      set_car_aux_flags(
+          car, static_cast<uint8_t>(car_aux_flags(car) |
+                                    car::kCarAuxAutoFlipPos));
+    }
   }
 
   RSC_HD bool car_world_contact(int32_t car) const {
@@ -626,12 +635,13 @@ struct Arena1v1SoaView : SoaWordView {
   }
 
   RSC_HD bool car_last_jump(int32_t car) const {
-    return get_bool(car_base(car) + soa::kCarLastJumpWord,
-                    soa::kCarLastJumpLane);
+    return (car_aux_flags(car) & car::kCarAuxLastJump) != 0u;
   }
 
   RSC_HD void set_car_last_jump(int32_t car, bool v) {
-    set_bool(car_base(car) + soa::kCarLastJumpWord, soa::kCarLastJumpLane, v);
+    const uint8_t f = car_aux_flags(car);
+    set_car_aux_flags(car, v ? static_cast<uint8_t>(f | car::kCarAuxLastJump)
+                             : static_cast<uint8_t>(f & ~car::kCarAuxLastJump));
   }
 
   RSC_HD bool car_is_demoed(int32_t car) const {
