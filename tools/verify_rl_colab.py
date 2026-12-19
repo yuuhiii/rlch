@@ -2410,6 +2410,7 @@ def main(argv: list[str] | None = None) -> int:
         C.set_state(*base_dev)
         res_cont_1 = A.step(cont_dev, ticks=3)
         res_disc_1 = C.step(idx, ticks=3)
+        disc_obs_1 = clone_obs_cpu(res_disc_1["obs"])
         check_result_bits(
             rep, "decode_graph_cached_first_action", res_disc_1, res_cont_1
         )
@@ -2417,12 +2418,13 @@ def main(argv: list[str] | None = None) -> int:
         C.set_state(*base_dev)
         res_cont_2 = A.step(cont2_dev, ticks=3)
         res_disc_2 = C.step(idx2, ticks=3)
+        disc_obs_2 = clone_obs_cpu(res_disc_2["obs"])
         check_result_bits(
             rep, "decode_graph_cached_second_action", res_disc_2, res_cont_2
         )
         rep.check(
             "decode_different_table_rows_change_obs",
-            not maps_bits_equal(res_disc_1["obs"], res_disc_2["obs"]),
+            not maps_bits_equal(disc_obs_1, disc_obs_2),
         )
         A.set_state(*base_dev)
         C.set_state(*base_dev)
@@ -2602,7 +2604,7 @@ def main(argv: list[str] | None = None) -> int:
         term = res_g["terminated"].detach().cpu()
         trunc = res_g["truncated"].detach().cpu()
         done = res_g["done"].detach().cpu()
-        rmask = res_g["reset_mask"].detach().cpu()
+        rmask = G.reset_mask.detach().cpu()
         rep.check("goal_terminated_mask", torch.equal(term, scoring), f"{term.tolist()[:12]}")
         rep.check("goal_truncated_zero", bool((trunc == 0).all().item()))
         rep.check("goal_done_eq_terminated", torch.equal(done, scoring))
@@ -2772,7 +2774,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         mix_res = G.step(zero_dev, ticks=8)
         mix_done = mix_res["done"].detach().cpu()
-        mix_mask = mix_res["reset_mask"].detach().cpu()
+        mix_mask = G.reset_mask.detach().cpu()
         expected_mix = torch.zeros(n, dtype=torch.uint8)
         expected_mix[2] = 1
         rep.check("mixed_step_done_only_index2", torch.equal(mix_done, expected_mix))
@@ -2838,11 +2840,15 @@ def main(argv: list[str] | None = None) -> int:
             atol=0.0,
         )
         res_h1 = H.step(actions1_dev, ticks=2)
-        for key in ("terminated", "truncated", "done", "reset_mask"):
+        for key in ("terminated", "truncated", "done"):
             rep.check(
                 f"goal_prep_step1_{key}_zero",
                 bool((res_h1[key] == 0).all().item()),
             )
+        rep.check(
+            "goal_prep_step1_reset_mask_zero",
+            bool((H.reset_mask == 0).all().item()),
+        )
         q_h1 = res_h1["obs"]["q"].detach().cpu()
         rep.close(
             "nexto_main_obs_after_step1_stores_current_controls",
@@ -2864,11 +2870,15 @@ def main(argv: list[str] | None = None) -> int:
             atol=0.0,
         )
         res_h2 = H.step(actions2_dev, ticks=8)
-        for key in ("terminated", "done", "reset_mask"):
+        for key in ("terminated", "done"):
             rep.check(
                 f"goal_prep_step2_{key}_all_one",
                 bool((res_h2[key] == 1).all().item()),
             )
+        rep.check(
+            "goal_prep_step2_reset_mask_all_one",
+            bool((H.reset_mask == 1).all().item()),
+        )
         rep.check(
             "goal_prep_step2_truncated_zero",
             bool((res_h2["truncated"] == 0).all().item()),
