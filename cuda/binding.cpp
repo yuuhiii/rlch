@@ -573,4 +573,3 @@ PYBIND11_MODULE(rocketsim_cuda_ext, m) {
   m.attr("MatchStepper") = m.attr("Stepper1v1");
   rsc::rl::register_rl(m);
 }
-}
