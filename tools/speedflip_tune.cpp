@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <random>
 
@@ -32,6 +33,7 @@ struct Script {
   int jump_tick;      // first jump
   int jump_hold;
   int gap;            // release before the flip
+  int flip_hold;      // ticks the flip input is held
   float flip_yaw;     // diagonal component (toward the ball side)
   int cancel_ticks;   // hold pitch back after the flip starts
   float roll;         // air roll during the cancel, toward the flip side
@@ -53,8 +55,15 @@ struct Result {
 };
 
 // side = +1 flips to the car's left (toward +x ... handled by mirroring callers).
+// delay: the controls decided at tick t reach the car at t + delay (RLBot input lag).
 Result run(RocketSim::Arena* arena, RocketSim::Car* car, const Spawn& s,
-           const Script& sc, bool baseline, std::FILE* trace = nullptr) {
+           const Script& sc, bool baseline, std::FILE* trace = nullptr, int delay = 0) {
+  RocketSim::CarControls queue[8];
+  for (auto& q : queue) {
+    q = RocketSim::CarControls();
+    q.throttle = 1.f;
+    q.boost = true;
+  }
   RocketSim::BallState ball;
   ball.pos = Vec(0, 0, 93.15f);
   arena->ball->SetState(ball);
@@ -95,7 +104,7 @@ Result run(RocketSim::Arena* arena, RocketSim::Car* car, const Spawn& s,
       c.jump = true;
     } else if (t < flip_tick) {
       c.jump = false;
-    } else if (t < flip_tick + 2) {
+    } else if (t < flip_tick + sc.flip_hold) {
       c.jump = true;
       c.pitch = -1.f;
       c.yaw = side * sc.flip_yaw;
@@ -113,9 +122,9 @@ Result run(RocketSim::Arena* arena, RocketSim::Car* car, const Spawn& s,
       const int k = t - dodge_tick;
       if (k < 6) {
         c.jump = true;
-      } else if (k < 8) {
-        c.jump = false;
       } else if (k < 10) {
+        c.jump = false;
+      } else if (k < 14) {
         c.jump = true;
         c.pitch = -1.f;
       }
@@ -126,7 +135,8 @@ Result run(RocketSim::Arena* arena, RocketSim::Car* car, const Spawn& s,
                    st.pos.x, st.pos.y, std::atan2(fwd.y, fwd.x), st.isOnGround ? 1 : 0, bp.x, bp.y,
                    c.throttle, c.steer, c.pitch, c.yaw, c.roll, c.jump ? 1 : 0, c.boost ? 1 : 0);
     }
-    car->controls = c;
+    queue[(t + delay) % 8] = c;
+    car->controls = queue[t % 8];
     arena->Step(1);
   }
   if (r.hit_tick < kMaxTicks) {
@@ -136,43 +146,43 @@ Result run(RocketSim::Arena* arena, RocketSim::Car* car, const Spawn& s,
   return r;
 }
 
-void print_script(const char* name, const Script& s, const Result& r, const Result& base) {
+constexpr int kDelays = 4;  // score every script under 0..3 ticks of input lag
+
+// Worst case over input delays: the latest hit, and upright / forward in every run.
+Result robust(RocketSim::Arena* arena, RocketSim::Car* car, const Spawn& s, const Script& sc, int* hits) {
+  Result worst;
+  worst.hit_tick = 0;
+  worst.ball_vy = 1e9f;
+  for (int d = 0; d < kDelays; ++d) {
+    Result r = run(arena, car, s, sc, false, nullptr, d);
+    hits[d] = r.hit_tick;
+    worst.hit_tick = std::max(worst.hit_tick, r.hit_tick);
+    worst.upright = worst.upright && r.upright;
+    worst.ball_vy = std::min(worst.ball_vy, r.ball_vy);
+  }
+  return worst;
+}
+
+void print_script(const char* name, const Script& s, const Result& r, const int* hits, const Result& base) {
   std::printf(
-      "{\"spawn\":\"%s\",\"hit_tick\":%d,\"baseline_hit_tick\":%d,\"ball_vy\":%.0f,"
-      "\"steer_ticks\":%d,\"steer\":%.2f,\"jump_tick\":%d,\"jump_hold\":%d,\"gap\":%d,"
-      "\"flip_yaw\":%.2f,\"cancel_ticks\":%d,\"roll\":%.2f,\"dodge_dist\":%d}\n",
-      name, r.hit_tick, base.hit_tick, r.ball_vy, s.steer_ticks, s.steer, s.jump_tick, s.jump_hold,
-      s.gap, s.flip_yaw, s.cancel_ticks, s.roll, s.dodge_dist);
+      "{\"spawn\":\"%s\",\"worst_hit_tick\":%d,\"hits_by_delay\":[%d,%d,%d,%d],\"baseline_hit_tick\":%d,"
+      "\"worst_ball_vy\":%.0f,\"steer_ticks\":%d,\"steer\":%.2f,\"jump_tick\":%d,\"jump_hold\":%d,"
+      "\"gap\":%d,\"flip_hold\":%d,\"flip_yaw\":%.2f,\"cancel_ticks\":%d,\"roll\":%.2f,\"dodge_dist\":%d}\n",
+      name, r.hit_tick, hits[0], hits[1], hits[2], hits[3], base.hit_tick, r.ball_vy, s.steer_ticks, s.steer,
+      s.jump_tick, s.jump_hold, s.gap, s.flip_hold, s.flip_yaw, s.cancel_ticks, s.roll, s.dodge_dist);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: speedflip_tune <mesh root> [samples=20000] [seed=1]\n");
+    std::fprintf(stderr, "usage: speedflip_tune <mesh root> [samples=20000] [seed=1] [trace.csv]\n");
     return 2;
   }
   RocketSim::Init(argv[1], true);
-  if (argc >= 4 && std::strcmp(argv[2], "trace") == 0) {
-    // trace <out.csv>: run the shipped scripts (incl. a mirrored -x diagonal) tick by tick.
-    const Script ships[] = {{17, 0.85f, 42, 9, 2, 0.35f, 96, 1.00f, 418},
-                            {24, 0.60f, 36, 7, 1, 0.49f, 89, 0.63f, 409},
-                            {19, 0.22f, 40, 11, 2, 0.31f, 81, 0.27f, 426}};
-    const Spawn spawns[] = {kSpawns[0], kSpawns[1], kSpawns[2], {"diagonal_mirror", -2048.f, -2560.f}};
-    const int script_of[] = {0, 1, 2, 0};
-    std::FILE* out = std::fopen(argv[3], "w");
-    RocketSim::Arena* arena = RocketSim::Arena::Create(RocketSim::GameMode::SOCCAR);
-    RocketSim::Car* car = arena->AddCar(RocketSim::Team::BLUE, RocketSim::CAR_CONFIG_OCTANE);
-    for (int i = 0; i < 4; ++i) {
-      Result r = run(arena, car, spawns[i], ships[script_of[i]], false, out);
-      std::printf("%s hit_tick=%d upright=%d ball_vy=%.0f\n", spawns[i].name, r.hit_tick, r.upright ? 1 : 0,
-                  r.ball_vy);
-    }
-    std::fclose(out);
-    return 0;
-  }
   const int samples = argc >= 3 ? std::atoi(argv[2]) : 20000;
   std::mt19937 rng(argc >= 4 ? std::atoi(argv[3]) : 1);
+  std::FILE* trace = argc >= 5 ? std::fopen(argv[4], "w") : nullptr;
   RocketSim::Arena* arena = RocketSim::Arena::Create(RocketSim::GameMode::SOCCAR);
   RocketSim::Car* car = arena->AddCar(RocketSim::Team::BLUE, RocketSim::CAR_CONFIG_OCTANE);
   auto ui = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
@@ -187,19 +197,31 @@ int main(int argc, char** argv) {
     }
     Script best{};
     Result best_r;
+    int best_hits[kDelays] = {kMaxTicks, kMaxTicks, kMaxTicks, kMaxTicks};
     for (int i = 0; i < samples; ++i) {
-      Script sc{ui(0, 24), uf(0.f, 1.f), ui(4, 60), ui(2, 12), ui(1, 6), uf(0.3f, 1.f),
+      // Inputs at least 3 ticks wide so a tick of jitter can't swallow a press or release.
+      Script sc{ui(0, 24), uf(0.f, 1.f), ui(4, 60), ui(3, 12), ui(3, 8), ui(3, 6), uf(0.3f, 1.f),
                 ui(20, 100), uf(0.f, 1.f), ui(0, 1) ? ui(250, 900) : 0};
-      Result r = run(arena, car, s, sc, false);
+      int hits[kDelays];
+      Result r = robust(arena, car, s, sc, hits);
       const bool better = r.upright && r.ball_vy > 0.f &&
                           (r.hit_tick < best_r.hit_tick ||
                            (r.hit_tick == best_r.hit_tick && r.ball_vy > best_r.ball_vy));
       if (better) {
         best = sc;
         best_r = r;
+        for (int d = 0; d < kDelays; ++d) best_hits[d] = hits[d];
       }
     }
-    print_script(s.name, best, best_r, best_base);
+    print_script(s.name, best, best_r, best_hits, best_base);
+    if (trace) {
+      run(arena, car, s, best, false, trace, 0);
+      if (s.x > 0) {
+        const Spawn mirror{"mirror", -s.x, s.y};
+        run(arena, car, mirror, best, false, trace, 0);
+      }
+    }
   }
+  if (trace) std::fclose(trace);
   return 0;
 }
