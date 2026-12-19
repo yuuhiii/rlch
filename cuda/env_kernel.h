@@ -92,9 +92,9 @@ cudaError_t launch_export_1v1(const Arena1v1Soa state, float *ball_out,
                               int32_t count, cudaStream_t stream);
 
 cudaError_t launch_reset_match(SoaBuffer state, const uint8_t *mask,
-                               uint32_t seed, int32_t num_blue,
-                               int32_t num_cars, int32_t count,
-                               cudaStream_t stream);
+                               const uint32_t *modes, uint32_t seed,
+                               int32_t num_blue, int32_t num_cars,
+                               int32_t count, cudaStream_t stream);
 
 cudaError_t launch_set_state_match(SoaBuffer state, const float *ball_in,
                                    const float *cars_in,
@@ -105,8 +105,8 @@ cudaError_t launch_set_state_match(SoaBuffer state, const float *ball_in,
 
 cudaError_t launch_step_match(SoaBuffer state, const float *controls,
                               const Shared &shared, unsigned long long *stats,
-                              const StepScratch &scratch, int32_t num_blue,
-                              int32_t num_cars, int32_t count, int32_t ticks,
+                              const StepScratch &scratch, int32_t num_cars,
+                              int32_t count, int32_t ticks,
                               cudaStream_t stream);
 
 cudaError_t launch_export_match(const SoaBuffer state, int32_t num_cars,

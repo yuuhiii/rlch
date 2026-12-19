@@ -82,6 +82,7 @@ RSC_HD inline void reset_match_kickoff(ArenaMatch<C> &a, uint32_t seed,
   const float kyaw[5] = {0.78539816f, 2.3561945f, 1.5707963f, 1.5707963f,
                          1.5707963f};
   a = ArenaMatch<C>{};
+  a.mode = pack_mode(num_blue, num_cars - num_blue);
   a.rng_state = seed != 0 ? seed : 1u;
   a.ball = ball::from_uu({0.f, 0.f, kBallKickoffZUu}, {}, {});
   if (num_blue == 1 && num_cars == 2) {
@@ -662,6 +663,36 @@ RSC_HD inline void export_match_state(const ArenaMatch<C> &a, int32_t num_cars,
     events_out[1 + k] = a.touch[k];
     events_out[1 + num_cars + k] = a.bump[k];
     events_out[1 + 2 * num_cars + k] = a.demo[k];
+  }
+}
+
+template <int32_t C>
+RSC_HD inline void export_match_padded(const ArenaMatch<C> &a, int32_t stride,
+                                       float *ball_out, float *cars_out,
+                                       int32_t *flags_out, float *pads_out,
+                                       int32_t *events_out) {
+  const int32_t active = mode_num_cars(a.mode);
+  write_ball_obs(a.ball, ball_out);
+  for (int32_t k = 0; k < stride; ++k) {
+    float *co = cars_out + k * kExport1v1CarWidth;
+    if (k < active) {
+      write_car_obs19(a.cars[k], co);
+      co[19] = a.cars[k].demo_respawn_timer;
+      flags_out[k] = encode_car_flags(a.cars[k]);
+    } else {
+      for (int32_t j = 0; j < kExport1v1CarWidth; ++j)
+        co[j] = 0.f;
+      flags_out[k] = 0;
+    }
+  }
+  for (int32_t p = 0; p < pads::kNumPads; ++p)
+    pads_out[p] = a.pads.cooldown[p];
+  events_out[0] = a.goal;
+  for (int32_t k = 0; k < stride; ++k) {
+    const bool on = k < active;
+    events_out[1 + k] = on ? a.touch[k] : 0;
+    events_out[1 + stride + k] = on ? a.bump[k] : 0;
+    events_out[1 + 2 * stride + k] = on ? a.demo[k] : 0;
   }
 }
 
