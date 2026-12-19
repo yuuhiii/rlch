@@ -77,23 +77,10 @@ Arena1v1Raw arena_words(const Arena1v1& a) {
       std::memset(reinterpret_cast<uint8_t*>(raw.words) + offset, 0, count);
     }
   };
-  constexpr size_t kCarPadStart1 =
-      offsetof(rsc::car::State, world_contact) + sizeof(bool);
-  constexpr size_t kCarPadEnd1 = offsetof(rsc::car::State, world_normal);
-  constexpr size_t kCarPadStart2 =
-      offsetof(rsc::car::State, last_jump) + sizeof(bool);
-  constexpr size_t kCarPadEnd2 = offsetof(rsc::car::State, flip_rel_torque);
-  constexpr size_t kCarPadStart3 =
-      offsetof(rsc::car::State, is_demoed) + sizeof(bool);
-  constexpr size_t kCarPadEnd3 =
-      offsetof(rsc::car::State, demo_respawn_timer);
-  for (size_t car = 0; car < 2; ++car) {
-    const size_t base =
-        offsetof(Arena1v1, cars) + car * sizeof(rsc::car::State);
-    mask_bytes(base + kCarPadStart1, kCarPadEnd1 - kCarPadStart1);
-    mask_bytes(base + kCarPadStart2, kCarPadEnd2 - kCarPadStart2);
-    mask_bytes(base + kCarPadStart3, kCarPadEnd3 - kCarPadStart3);
-  }
+  constexpr size_t kCarsBegin = offsetof(Arena1v1, cars);
+  constexpr size_t kCarsEnd = offsetof(Arena1v1, pads);
+  constexpr size_t kCarsUsed = kCarsBegin + 2 * sizeof(rsc::car::State);
+  mask_bytes(kCarsUsed, kCarsEnd - kCarsUsed);
   constexpr size_t kPadLockTail =
       offsetof(Arena1v1, pads) + offsetof(rsc::pads::PadState, prev_locked) +
       rsc::pads::kNumPads;

@@ -189,12 +189,12 @@ void customize_raw(Arena1v1& a, int32_t i) {
   a.cars[1].boost = 100.f * static_cast<float>((i * 3) % 11) / 10.f;
   a.cars[0].is_on_ground = (i % 3) != 0;
   a.cars[0].has_jumped = (i % 4) == 0;
-  a.cars[0].has_double_jumped = (i % 8) == 0;
+  a.cars[0].set_double_jumped((i % 8) == 0);
   a.cars[0].has_flipped = (i % 5) == 0;
   a.cars[0].is_flipping = (i % 6) == 0;
   a.cars[0].is_jumping = (i % 7) == 0;
   a.cars[0].is_supersonic = (i % 9) == 0;
-  a.cars[0].is_boosting = (i % 4) == 1;
+  a.cars[0].set_boosting((i % 4) == 1);
   a.cars[1].is_on_ground = (i % 4) != 0;
   a.cars[1].has_flipped = (i % 3) == 0;
   a.cars[1].is_flipping = (i % 5) == 2;
