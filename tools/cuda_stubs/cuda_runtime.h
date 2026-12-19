@@ -338,6 +338,7 @@ RSC_CUDA_STUB_FN float __expf(float a) { return std::exp(a); }
 RSC_CUDA_STUB_FN float __logf(float a) { return std::log(a); }
 RSC_CUDA_STUB_FN float __powf(float a, float b) { return std::pow(a, b); }
 RSC_CUDA_STUB_FN float __fabsf(float a) { return std::fabs(a); }
+RSC_CUDA_STUB_FN int __ffsll(long long x) { return __builtin_ffsll(x); }
 RSC_CUDA_STUB_FN int __popc(unsigned int x) { return __builtin_popcount(x); }
 RSC_CUDA_STUB_FN int __clz(int x) { return x == 0 ? 32 : __builtin_clz((unsigned)x); }
 RSC_CUDA_STUB_FN int __popcll(unsigned long long x) {
