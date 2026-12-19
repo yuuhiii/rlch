@@ -189,6 +189,7 @@ struct KernelRunner {
   std::vector<float> terminal_obs;
   Arena1v1Soa state;
   RlStateSoa rl_state;
+  RlStateSoa rl_terminal_state;
   rsc::rl::RlStepScratch scratch;
   int64_t total_floats = 0;
   const rsc::env::Shared* shared = nullptr;
@@ -228,9 +229,11 @@ struct KernelRunner {
     arena_words.assign(
         static_cast<size_t>(rsc::env::kArena1v1Words) * n, 0u);
     rl_words.assign(static_cast<size_t>(rsc::env::soa::kRlStateWords) * n, 0u);
-    rl_terminal_words = rl_words;
+    rl_terminal_words.assign(
+        static_cast<size_t>(rsc::env::soa::kRlStateWords) * n, 0u);
     state = Arena1v1Soa{arena_words.data(), n};
     rl_state = RlStateSoa{rl_words.data(), n};
+    rl_terminal_state = RlStateSoa{rl_terminal_words.data(), n};
     flags.assign(n, 0);
     scan_offsets.assign(n, 0);
     active.assign(n, 0);
@@ -274,22 +277,20 @@ struct KernelRunner {
   }
 
   cudaError_t step(int32_t ticks, bool collect_terminal = true) {
-    rl_terminal_words = rl_words;
     cudaError_t err = rsc::rl::launch_rl_step(
         state, controls.data(), *shared, accum.data(), scratch, n, ticks,
         nullptr);
     if (err != cudaSuccess) return err;
     err = rsc::rl::launch_rl_finalize(
-        state, rl_state, accum.data(), controls.data(), &reward_cfg,
-        &reset_cfg, &reset_params, rewards.data(), terminated.data(),
-        truncated.data(), done.data(), terminal_state.data(),
-        reset_mask.data(), stats.data(), n, nullptr);
+        state, rl_state, rl_terminal_state, accum.data(), controls.data(),
+        &reward_cfg, &reset_cfg, &reset_params, rewards.data(),
+        terminated.data(), truncated.data(), done.data(),
+        terminal_state.data(), reset_mask.data(), stats.data(), n, nullptr);
     if (err != cudaSuccess) return err;
     err = refresh_obs();
     if (err != cudaSuccess || !collect_terminal) return err;
-    const RlStateSoa terminal_rl{rl_terminal_words.data(), n};
     return rsc::rl::launch_rl_obs_terminal(
-        terminal_state.data(), reset_mask.data(), terminal_rl, sections,
+        terminal_state.data(), reset_mask.data(), rl_terminal_state, sections,
         descs.data(), static_cast<int32_t>(descs.size()), offsets.data(),
         nullptr, terminal_obs.data(), n, nullptr);
   }

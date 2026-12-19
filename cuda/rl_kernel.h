@@ -70,6 +70,7 @@ cudaError_t launch_rl_step(env::Arena1v1Soa state, const float* controls,
                            int32_t ticks, cudaStream_t stream);
 
 cudaError_t launch_rl_finalize(env::Arena1v1Soa state, env::RlStateSoa rl_state,
+                               env::RlStateSoa terminal_rl_state,
                                const StepAccum* accum, const float* controls,
                                const reward::RewardConfig* reward_cfg,
                                const reset::ResetConfig* reset_cfg,
