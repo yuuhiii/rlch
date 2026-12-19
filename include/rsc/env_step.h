@@ -331,17 +331,50 @@ RSC_HD inline bool hot_car_eligible(const car::State &c,
   return car_aabb_world_contact_free(lo, hi, car_thresh, sh);
 }
 
-RSC_HD inline bool hot_ball_free(const ball::BallState &b, const Shared &sh) {
-  return ball::is_asleep(b) || ball_world_contact_free(b, sh);
+RSC_HD inline bool ball_floor_only(const ball::BallState &b, const Shared &sh) {
+  const float r = ball::kRadius + ball::breaking_threshold();
+  const float kx = 4096.f * kUuToBt;
+  const float kz = 2048.f * kUuToBt;
+  if (b.pos.z >= kz - r || b.pos.x <= -kx + r || b.pos.x >= kx - r)
+    return false;
+  const ball::GatherBoxes g = ball::gather_boxes(b.pos);
+  return interior_contains(sh.ball_floor, g.qlo, g.qhi);
 }
 
-RSC_HD inline void hot_ball_step(ball::BallState &b) {
-  if (!ball::is_asleep(b)) {
-    ball::apply_drag(b);
-    b.vel.z += ball::kGravityZ * kUuToBt * ball::kDt;
-    b.pos = b.pos + b.vel * ball::kDt;
-    ball::finish_tick(b);
+RSC_HD inline bool ball_floor_contact(Vec3 pos, const BroadphaseView &bp,
+                                      ball::ListPoint &out) {
+  const ball::GatherBoxes g = ball::gather_boxes(pos);
+  const int32_t s = bp.num_meshes;
+  if ((bp.cell_mask[cell_of(bp, g.bplo)] & (1u << s)) == 0u)
+    return false;
+  if (!aabb_overlap(g.bplo, g.bphi, bp.static_lo[s], bp.static_hi[s]))
+    return false;
+  ball::Manifold m;
+  ball::plane_manifold(0, pos, ball::breaking_threshold(), m);
+  if (m.count == 0)
+    return false;
+  out = {m.pts[0].world_a, m.pts[0].normal, m.pts[0].dist};
+  return true;
+}
+
+RSC_HD inline bool hot_ball_free(const ball::BallState &b, const Shared &sh) {
+  return ball::is_asleep(b) || ball_world_contact_free(b, sh) ||
+         ball_floor_only(b, sh);
+}
+
+RSC_HD inline void hot_ball_step(ball::BallState &b, const Shared &sh) {
+  if (ball::is_asleep(b))
+    return;
+  ball::apply_drag(b);
+  ball::ListPoint floor;
+  if (ball_floor_only(b, sh) && ball_floor_contact(b.pos, sh.bp, floor)) {
+    solve::SystemT<1, 2, 1> sys;
+    ball::solve_ball_world_points(b, &floor, 1, sys);
+    return;
   }
+  b.vel.z += ball::kGravityZ * kUuToBt * ball::kDt;
+  b.pos = b.pos + b.vel * ball::kDt;
+  ball::finish_tick(b);
 }
 
 RSC_HD inline bool hot_tick_eligible_1v0(const Arena &a, const Shared &sh) {
@@ -368,7 +401,7 @@ RSC_HD inline bool step_1v0_tick_hot(Arena &a, const car::Controls &c,
   car::Forces f;
   car::pre_tick(a.car, c, sh.cfg, sh.arena, dt, f, nullptr, nullptr);
   car::integrate_free(a.car, sh.cfg, f, dt);
-  hot_ball_step(a.ball);
+  hot_ball_step(a.ball, sh);
   pads::CarRef ref = {&a.car, kCarId, false};
   pads::check_car(*sh.layout, a.pads, locks, 0, ref, sh.cfg);
   pads::post_tick(a.pads, locks, &ref, 1);
@@ -491,7 +524,7 @@ RSC_HD inline bool step_match_tick_hot(ArenaMatch<C> &a,
                   nullptr, -1, 0);
     car::integrate_free(a.cars[k], sh.cfg, f, dt);
   }
-  hot_ball_step(a.ball);
+  hot_ball_step(a.ball, sh);
   pads::CarRef refs[C];
   for (int32_t k = 0; k < num_cars; ++k) {
     refs[k] = {&a.cars[k], static_cast<uint32_t>(k + 1), false};

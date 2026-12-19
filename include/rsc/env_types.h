@@ -170,6 +170,7 @@ struct Shared {
   car::Config cfg;
   InteriorBox car_free;
   InteriorBox ball_free;
+  InteriorBox ball_floor;
 };
 
 } // namespace rsc::env
