@@ -23,12 +23,19 @@ constexpr int32_t kNumDeviceStats = 10;
 constexpr int32_t kWarpColdMaxCount = 2048;
 
 inline int32_t &warp_cold_max_count() {
-  static int32_t value = kWarpColdMaxCount;
+  static int32_t value = -1;
   return value;
 }
 
+template <int32_t C> inline int32_t effective_warp_cold_max_count() {
+  const int32_t v = warp_cold_max_count();
+  if (v >= 0)
+    return v;
+  return C <= 2 ? 4096 : 8192;
+}
+
 inline bool &obs_staged() {
-  static bool value = false;
+  static bool value = true;
   return value;
 }
 

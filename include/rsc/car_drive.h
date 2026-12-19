@@ -88,42 +88,43 @@ RSC_HD inline void update_steering(State &s, const Controls &c, float abs_fwd) {
   s.wheels[1].steer_angle = angle;
 }
 
-RSC_HD inline void update_wheel_friction(State &s, const WheelFrames &fs,
-                                         float real_throttle) {
+RSC_HD inline void update_single_wheel_friction(State &s, Wheel &w,
+                                                const WheelFrame &fr,
+                                                float real_throttle) {
   const CurvePoint lat_curve[] = {{0.f, 1.f}, {1.f, 0.2f}};
   const CurvePoint hb_long[] = {{0.f, 0.5f}, {1.f, 0.9f}};
   const CurvePoint sticky[] = {{0.f, 0.1f}, {0.7075f, 0.5f}, {1.f, 1.f}};
+  const Vec3 lat_dir = fr.lateral_dir;
+  const Vec3 long_dir = cross(lat_dir, fr.contact_normal);
+  const Vec3 delta = fr.hard_point - s.pos;
+  const Vec3 cross_vec = (cross(s.ang_vel, delta) + s.vel) * kBtToUu;
+  const float base = abs_f(dot(cross_vec, lat_dir));
+  float input = 0.f;
+  if (base > 5.f)
+    input = base / (abs_f(dot(cross_vec, long_dir)) + base);
+  float lat = eval_curve(lat_curve, input);
+  float lng = 1.f;
+  if (s.handbrake_val != 0.f) {
+    lat *= (0.1f - 1.f) * s.handbrake_val + 1.f;
+    lng *= (eval_curve(hb_long, input) - 1.f) * s.handbrake_val + 1.f;
+  }
+  if (real_throttle == 0.f) {
+    const float scale = eval_curve(sticky, fr.contact_normal.z);
+    lat *= scale;
+    lng *= scale;
+  }
+  w.lat_friction = lat;
+  w.long_friction = lng;
+}
+
+RSC_HD inline void update_wheel_friction(State &s, const WheelFrames &fs,
+                                         float real_throttle) {
 #if defined(__CUDACC__)
 #pragma unroll 1
 #endif
   for (int i = 0; i < 4; ++i) {
-    Wheel &w = s.wheels[i];
-    const WheelFrame &fr = fs.f[i];
-    if (!fr.contact)
-      continue;
-    const Vec3 lat_dir = fr.lateral_dir;
-    const Vec3 long_dir = cross(lat_dir, fr.contact_normal);
-    const Vec3 delta = fr.hard_point - s.pos;
-    const Vec3 cross_vec = (cross(s.ang_vel, delta) + s.vel) * kBtToUu;
-    const float base = abs_f(dot(cross_vec, lat_dir));
-    float input = 0.f;
-    if (base > 5.f)
-      input = base / (abs_f(dot(cross_vec, long_dir)) + base);
-    float lat = eval_curve(lat_curve, input);
-    float lng = 1.f;
-    if (s.handbrake_val != 0.f) {
-      lat *= (0.1f - 1.f) * s.handbrake_val + 1.f;
-      lng *= (eval_curve(hb_long, input) - 1.f) * s.handbrake_val + 1.f;
-    } else {
-      lng = 1.f;
-    }
-    if (real_throttle == 0.f) {
-      const float scale = eval_curve(sticky, fr.contact_normal.z);
-      lat *= scale;
-      lng *= scale;
-    }
-    w.lat_friction = lat;
-    w.long_friction = lng;
+    if (fs.f[i].contact)
+      update_single_wheel_friction(s, s.wheels[i], fs.f[i], real_throttle);
   }
 }
 
@@ -137,6 +138,16 @@ RSC_HD inline Vec3 upwards_from_contacts(const State &s,
   return is_zero(sum) ? up(s) : safe_normalized(sum);
 }
 
+RSC_HD inline void apply_sticky_force(Vec3 up_dir, float real_throttle,
+                                      float fwd_uu, Forces &f) {
+  const bool full_stick =
+      real_throttle != 0.f || abs_f(fwd_uu) > kStoppingForwardVel;
+  float scale = 0.5f;
+  if (full_stick)
+    scale += 1.f - abs_f(up_dir.z);
+  f.force += up_dir * scale * (kGravityZ * kUuToBt) * kMass;
+}
+
 RSC_HD inline void update_wheels(State &s, const WheelFrames &fs,
                                  const Controls &c, float dt, int contacts,
                                  float fwd_uu, Forces &f) {
@@ -147,19 +158,11 @@ RSC_HD inline void update_wheels(State &s, const WheelFrames &fs,
   update_wheel_friction(s, fs, real_throttle);
   if (contacts == 0)
     return;
-  const Vec3 up_dir = upwards_from_contacts(s, fs);
-  const bool full_stick =
-      real_throttle != 0.f || abs_f(fwd_uu) > kStoppingForwardVel;
-  float scale = 0.5f;
-  if (full_stick)
-    scale += 1.f - abs_f(up_dir.z);
-  f.force += up_dir * scale * (kGravityZ * kUuToBt) * kMass;
+  apply_sticky_force(upwards_from_contacts(s, fs), real_throttle, fwd_uu, f);
 }
 
-RSC_HD inline void update_auto_roll(const State &s, const WheelFrames &fs,
-                                    Vec3 inertia, Forces &f, int contacts) {
-  const Vec3 ground_up =
-      contacts > 0 ? upwards_from_contacts(s, fs) : s.world_normal;
+RSC_HD inline void update_auto_roll_dir(const State &s, Vec3 ground_up,
+                                        Vec3 inertia, Forces &f) {
   const Vec3 ground_down = -ground_up;
   const Vec3 fwd = forward(s), rgt = right(s);
   const Vec3 cross_right = cross(ground_up, fwd);
@@ -173,6 +176,13 @@ RSC_HD inline void update_auto_roll(const State &s, const WheelFrames &fs,
   const Vec3 torque = dir_forward * fwd_factor + dir_right * right_factor;
   f.force += ground_down * kAutoRollForce * kUuToBt * kMass;
   f.torque += world_inertia_apply(s.basis, inertia, torque) * kAutoRollTorque;
+}
+
+RSC_HD inline void update_auto_roll(const State &s, const WheelFrames &fs,
+                                    Vec3 inertia, Forces &f, int contacts) {
+  const Vec3 ground_up =
+      contacts > 0 ? upwards_from_contacts(s, fs) : s.world_normal;
+  update_auto_roll_dir(s, ground_up, inertia, f);
 }
 
 RSC_HD inline float euler_roll(const Mat3 &m) {
@@ -260,9 +270,90 @@ RSC_HD inline void pre_tick(State &s, Controls in, const Config &cfg,
                             const Vec3 *ball_pos = nullptr,
                             const State *cars = nullptr, int32_t self_idx = -1,
                             int32_t num_cars = 0) {
-  WheelFrames fs;
-  vehicle_first(s, cfg, arena, fs, ball_pos, cars, self_idx, num_cars);
-  pre_tick_after_wheels(s, in, cfg, fs, dt, f);
+  const Controls c = clamp_controls(in);
+  const Vec3 inertia = local_inertia(cfg);
+  const float front_c = std::cos(s.wheels[0].steer_angle);
+  const float front_s = std::sin(s.wheels[0].steer_angle);
+  const float fwd_uu = dot(s.vel, forward(s)) * kBtToUu;
+  update_handbrake(s, c, dt);
+  const float real_throttle = (c.boost && s.boost > 0.f) ? 1.f : c.throttle;
+  int contacts = 0;
+  Vec3 normal_sum{};
+  Vec3 susp_dvel{};
+  Vec3 susp_dang{};
+  Vec3 fric_dvel{};
+  Vec3 fric_dang{};
+  const Vec3 up_dir_car = up(s);
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
+  for (int i = 0; i < 4; ++i) {
+    WheelFrame fr;
+    int8_t hit_car = -1;
+    wheel_frame(s, cfg.wheels.w[i], i < 2 ? front_c : 1.f,
+                i < 2 ? front_s : 0.f, fr);
+    raycast_wheel(s, cfg, i, arena, s.wheels[i], fr, ball_pos, cars, self_idx,
+                  num_cars, &hit_car);
+    const State *dyn =
+        (cars != nullptr && hit_car >= 0) ? &cars[hit_car] : nullptr;
+    calc_friction_impulse(s, inertia, s.wheels[i], fr, dyn);
+    if (!fr.contact)
+      continue;
+    ++contacts;
+    normal_sum += fr.contact_normal;
+    update_single_wheel_friction(s, s.wheels[i], fr, real_throttle);
+    const float spring = (cfg.wheels.w[i].rest_length - fr.suspension_length) *
+                         kSuspensionStiffness * fr.clipped_inv;
+    const float damp =
+        fr.relative_vel < 0.f ? kDampingCompression : kDampingRelaxation;
+    const float sf =
+        (spring - damp * fr.relative_vel) * cfg.wheels.w[i].force_scale;
+    if (sf > 0.f) {
+      const Vec3 rel = fr.contact_point - s.pos;
+      const Vec3 imp =
+          fr.contact_normal * (sf * dt + s.wheels[i].extra_pushback);
+      susp_dvel += imp * kInvMass;
+      susp_dang += world_inv_inertia_apply(s.basis, inertia, cross(rel, imp));
+    }
+    if (!is_zero(fr.impulse)) {
+      const Vec3 offset = fr.contact_point - s.pos;
+      const Vec3 rel = offset - up_dir_car * dot(up_dir_car, offset);
+      const Vec3 imp = fr.impulse * dt;
+      fric_dvel += imp * kInvMass;
+      fric_dang += world_inv_inertia_apply(s.basis, inertia, cross(rel, imp));
+    }
+  }
+  const bool pressed = c.jump && !s.last_jump;
+  s.is_on_ground = contacts >= 3;
+  update_drive_forces(s, c, real_throttle, contacts, fwd_uu);
+  update_steering(s, c, abs_f(fwd_uu));
+  const Vec3 up_dir =
+      is_zero(normal_sum) ? up_dir_car : safe_normalized(normal_sum);
+  if (contacts > 0)
+    apply_sticky_force(up_dir, real_throttle, fwd_uu, f);
+  if (contacts < 3) {
+    update_air_torque(s, c, inertia, contacts == 0, f);
+  } else {
+    s.is_flipping = false;
+  }
+  update_jump(s, c, pressed, dt, f);
+  update_auto_flip(s, pressed, dt);
+  update_double_jump_or_flip(s, c, cfg, pressed, fwd_uu, dt);
+  if (c.throttle != 0.f &&
+      ((contacts > 0 && contacts < 4) || s.world_contact)) {
+    update_auto_roll_dir(s, contacts > 0 ? up_dir : s.world_normal, inertia, f);
+  }
+  s.world_contact = false;
+  s.vel += susp_dvel;
+  s.ang_vel += susp_dang;
+  s.vel += fric_dvel;
+  s.ang_vel += fric_dang;
+  update_boost(s, c, dt, f);
+  if (s.car_contact_cooldown > 0.f) {
+    s.car_contact_cooldown =
+        s.car_contact_cooldown > dt ? s.car_contact_cooldown - dt : 0.f;
+  }
+  s.last_jump = c.jump;
 }
 
 RSC_HD inline void integrate_free(State &s, const Config &cfg, Forces &f,
