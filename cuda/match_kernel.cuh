@@ -1,6 +1,7 @@
 #pragma once
 
 #include "env_kernel.h"
+#include "match_cold_warp.cuh"
 #include "rsc/env_step.h"
 
 namespace rsc::env {
@@ -161,34 +162,6 @@ __global__ void __launch_bounds__(kMatchBlockSize, HotBlocks)
 }
 
 template <int32_t C>
-__global__ void __launch_bounds__(kMatchBlockSize, 16)
-    step_match_cold_kernel(SoaBuffer state, const float *controls,
-                           const __grid_constant__ Shared shared,
-                           unsigned long long *stats,
-                           const int32_t *active_count, const int32_t *active,
-                           const uint8_t *remaining, int32_t num_blue,
-                           int32_t num_cars, int32_t ticks) {
-  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= *active_count)
-    return;
-  const int32_t idx = active[i];
-  ArenaMatchRaw<C> raw;
-  ArenaMatch<C> &a = raw_match<C>(raw);
-  load_soa(state, idx, a);
-  const float *base = controls + idx * (num_cars * kControlWidth);
-  car::Controls ctrls[C];
-  for (int32_t k = 0; k < num_cars; ++k)
-    ctrls[k] = decode_controls(base + k * kControlWidth);
-  const uint8_t saved = remaining[idx];
-  const int32_t rem = saved == 0 ? ticks : static_cast<int32_t>(saved);
-  if (rem == ticks)
-    clear_match_events<C>(a, num_cars);
-  step_match_ticks<C>(a, ctrls, shared, rem, num_blue, num_cars);
-  store_soa(state, idx, a);
-  accumulate_match_stats<C>(a, num_blue, num_cars, stats);
-}
-
-template <int32_t C>
 __global__ void export_match_kernel(const SoaBuffer state, int32_t num_cars,
                                     float *ball_out, float *cars_out,
                                     int32_t *flags_out, float *pads_out,
@@ -268,7 +241,9 @@ cudaError_t launch_match_step_t(SoaBuffer state, const float *controls,
   err = cudaGetLastError();
   if (err != cudaSuccess)
     return err;
-  step_match_cold_kernel<C><<<blocks, kMatchBlockSize, 0, stream>>>(
+  constexpr int32_t W = kColdWarpsPerBlock<C>;
+  const int32_t cold_blocks = (count + W - 1) / W;
+  step_match_cold_warp_kernel<C><<<cold_blocks, W * 32, 0, stream>>>(
       state, controls, shared, stats, scratch.active_count, scratch.active,
       scratch.remaining, num_blue, num_cars, ticks);
   return cudaGetLastError();
