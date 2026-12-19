@@ -180,13 +180,8 @@ set_state_match_kernel(SoaBuffer state, const float *ball_in,
     }
     a.cars[k] = s;
   }
-  if (pads_in != nullptr) {
-    const float *p = pads_in + i * pads::kNumPads;
-    for (int32_t j = 0; j < pads::kNumPads; ++j) {
-      a.pads.cooldown[j] = p[j];
-      a.pads.prev_locked[j] = 0;
-    }
-  }
+  if (pads_in != nullptr)
+    pads::set_cooldowns(a.pads, pads_in + i * pads::kNumPads);
   clear_match_events<C>(a, num_cars);
   store_soa(state, i, a);
 }
