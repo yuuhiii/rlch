@@ -16,16 +16,25 @@ def build_obs(st: dict[str, torch.Tensor]) -> torch.Tensor:
   )
 
 
-def bench_loop(soccar: str, n: int, iters: int, ticks: int) -> None:
-  env = ext.Stepper1v1(soccar, n, 0, 42)
-  obs_dim = 9 + 19 + 19 + 34
+def bench_loop(
+    soccar: str,
+    n: int,
+    iters: int,
+    ticks: int,
+    num_blue: int = 1,
+    num_orange: int = 1,
+    fused_obs: bool = False,
+) -> None:
+  num_cars = num_blue + num_orange
+  env = ext.Stepper1v1(soccar, n, 0, 42, num_blue, num_orange)
+  obs_dim = env.obs_dim
   policy = (
       torch.nn.Sequential(
           torch.nn.Linear(obs_dim, 256),
           torch.nn.SiLU(),
           torch.nn.Linear(256, 256),
           torch.nn.SiLU(),
-          torch.nn.Linear(256, 16),
+          torch.nn.Linear(256, 8 * num_cars),
           torch.nn.Tanh(),
       )
       .cuda()
@@ -33,24 +42,30 @@ def bench_loop(soccar: str, n: int, iters: int, ticks: int) -> None:
   )
   with torch.inference_mode():
     for _ in range(10):
-      st = env.state(False)
-      obs = build_obs(st)
-      act = policy(obs).view(n, 2, 8).contiguous()
+      obs = env.export_obs(False) if fused_obs else build_obs(env.state(False))
+      act = policy(obs).view(n, num_cars, 8).contiguous()
       env.step(act, ticks)
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     for _ in range(iters):
-      st = env.state(False)
-      obs = build_obs(st)
-      act = policy(obs).view(n, 2, 8).contiguous()
+      obs = env.export_obs(False) if fused_obs else build_obs(env.state(False))
+      act = policy(obs).view(n, num_cars, 8).contiguous()
       env.step(act, ticks)
     torch.cuda.synchronize()
     dt = time.perf_counter() - t0
-  sps = (2 * n * iters) / dt
-  print(f"[RL loop fp32] N={n} agent_steps/s={sps:,.0f} env_steps/s={(n*iters)/dt:,.0f}")
+  sps = (num_cars * n * iters) / dt
+  tag = "export_obs" if fused_obs else "state+cat"
+  print(
+      f"[RL loop fp32 {num_blue}v{num_orange} {tag}] N={n} "
+      f"agent_steps/s={sps:,.0f} env_steps/s={(n*iters)/dt:,.0f}"
+  )
 
 
 if __name__ == "__main__":
   soccar = sys.argv[1] if len(sys.argv) > 1 else "collision_meshes/soccar"
   for n in [1024, 4096, 16384]:
-    bench_loop(soccar, n, 200, 8)
+    bench_loop(soccar, n, 200, 8, 1, 1, False)
+  for n in [1024, 4096, 16384]:
+    bench_loop(soccar, n, 200, 8, 1, 1, True)
+  for nb, no in [(2, 2), (3, 3)]:
+    bench_loop(soccar, 8192, 200, 8, nb, no, True)

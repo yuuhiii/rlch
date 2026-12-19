@@ -1,3 +1,4 @@
+#include "rsc/interior_box.h"
 #include "rsc/rl_host_env.h"
 
 #include <cstddef>
@@ -80,6 +81,8 @@ HostRlEnv::HostRlEnv(const StepperSpec& spec, const ArenaGeom& geom,
   shared_.bp = bp_.view();
   shared_.layout = &layout_;
   shared_.cfg = cfg_;
+  env::fill_interior_boxes(shared_, geom_.tris.data(),
+                           static_cast<int32_t>(geom_.tris.size()));
   clear_step_accum(accum_);
   clear_and_init_history();
   update_obs();
