@@ -535,34 +535,44 @@ model = build_policy(p, obs_shapes=env.obs_shapes, action_shape=(8,))
   import/attribute failures raise `ProfileResolutionError` (subclass of both
   `ProfileValidationError` and `ImportError`); non-str/callable/mapping raises
   `TypeError`. `resolve_object` does not apply `args`/`kwargs`/`factory`.
-* `build_policy(profile, obs_shapes, action_shape=None)` reads
+* `build_policy(profile, obs_shapes, action_shape=None, extra=None)` reads
   `profile.architecture` or `profile.policy`; if both are non-empty and
   differ, or if neither is specified, it raises `ProfileValidationError`.
-  With `factory=True` (default) the resolved callable is invoked as
-  `target(*args, **kwargs)`; if the callable's signature accepts keywords
-  `obs_shapes` and/or `action_shape` (or `**kwargs`), they are injected unless
-  already given explicitly in `kwargs` (explicit values win). With
-  `factory=False` the resolved object (e.g. a registered singleton) is
+  With `factory=True` (default) the resolved callable goes through
+  `construct_policy(target, args, kwargs, obs_shapes, action_shape, extra)`:
+  `obs_shapes` and `action_shape` are injected when the signature accepts
+  them (by name or `**kwargs`), each `extra` entry only when the signature
+  names it, and explicit `kwargs` always win. With `factory=False` the
+  resolved object (e.g. a registered singleton, referenced by import path) is
   returned unchanged and must not carry `args`/`kwargs`. Resolution/type
   errors raise `ProfileValidationError`/`ProfileResolutionError`; exceptions
   from the factory call are wrapped as `ProfileResolutionError`.
-* `build_policy` returns whatever the factory returns; it imposes no module
-  interface. The example CLI's `build_policy(profile, args, obs_dim, device)`
-  falls back to the built-in `ActorCritic(obs_dim, hidden=args.hidden)` when
-  no architecture/policy/factory is given. With a factory it passes only the
-  keyword arguments accepted by the factory signature (or all when it takes
-  `**kwargs`) from: `obs_dim`, `action_dim`/`action_width` (8), `hidden`,
-  `device`, `args`, `profile`, metadata from the profile (`data_types`,
-  `dtypes` with `dtypes` also aliased from `data_types`, `metadata`), resolved
-  hooks (`obs_adapter`, `action_adapter`, `action_sampler`), and spec
-  `kwargs` (spec kwargs override the injected names). `nn.Module` results are
-  moved to `device`. The returned object replaces the default MLP in the
-  trainer loop, so it must provide the trainer's expected interface
-  (`model.distribution(obs_flat)` with `log_prob`/`entropy`, `model.value(
-  obs_flat)`, `parameters()`); the default `ActorCritic` exposes exactly
-  those. There is no separate critic slot in the profile: return a composite
-  actor-critic from one factory, or store extra critic configuration under
-  `extra`/`custom` and interpret it in your factory/training loop.
+  `has_policy_spec(profile)` reports whether either key is set.
+* The example CLI uses the same contract: its `build_policy(profile, args,
+  obs_dim, device, obs_shapes=..., action_space=...)` delegates to
+  `rl_profile.build_policy` for TrainingProfile/mapping profiles (duck-typed
+  profiles are resolved locally from `architecture`/`policy` or a
+  `get_policy_factory`/`policy_factory`/`build_policy` attribute, then
+  invoked through `construct_policy`). Without a spec it builds
+  `ActorCritic(obs_dim, action_dim, hidden, discrete)`. `extra` carries
+  `obs_dim` (flattened width), `action_dim`, `action_width` (8),
+  `action_spec` (`{"kind", "shape", "num_actions"}`), `discrete`, `hidden`,
+  `device`, `args`, `profile`, profile metadata (`data_types`, `dtypes`,
+  `metadata`) and resolved hooks. `action_shape` is `(8,)` for continuous
+  controls and `(rows,)` for a discrete lookup table. `nn.Module` results are
+  moved to `device`.
+* Trainer policy interface: `model.value(obs)` plus either
+  `model.distribution(obs)` (a `Normal` over pre-tanh controls, or a
+  `Categorical` over table rows) or `act(obs) -> (stored, logp)` and
+  `evaluate_actions(obs, stored) -> (logp, entropy)`. `stored` is the pre-tanh
+  `[B, 8]` sample or the int64 `[B]` row index. `obs` is one row per agent:
+  the flattened `[N*P, F]` (all outputs in `obs_names` order, shared outputs
+  repeated per seat), or, when the model sets `accepts_dict_obs = True`, a
+  dict `name -> [N*P, ...]` built from `env.obs` with shared outputs
+  repeated per seat (rollout buffers then keep each output at its native
+  shape). There is no separate critic slot in the profile: return a
+  composite actor-critic from one factory, or store extra critic
+  configuration under `extra`/`custom` and interpret it in your factory.
 * Observation/action adapters: the example CLI looks for callable hooks
   under profile hooks/extras named `obs_adapter`/`adapt_obs`/`obs_hook`/
   `obs_transform`/`prepare_obs`, `action_adapter`/`adapt_action`/
@@ -570,9 +580,10 @@ model = build_policy(p, obs_shapes=env.obs_shapes, action_shape=(8,))
   `action_sampler`/`sample_actions`/`action_sampler_hook`; strings are
   resolved through `python.rl_trainer.resolve_profile_object` (callable or
   `module:attr`/`module.attr`, resolved lazily). The first two are applied in
-  the example rollout (`obs_adapter(feat)` on flattened observations,
-  `action_adapter(controls)` on continuous controls); `action_sampler` is
-  exposed on `args` only. `resolve_profile_object(profile, spec)` in
+  the example rollout (`obs_adapter(feat)` on the flattened `[N, P, F]` or
+  the output dict for dict-native models, `action_adapter(controls)` on the
+  float32 `[N, P, 8]` or int64 `[N, P]` actions); `action_sampler(dist)`
+  replaces `dist.sample()` and must return the stored action. `resolve_profile_object(profile, spec)` in
   `python.rl_trainer` resolves string specs (offering them to
   `profile.resolve_object` if present, else importing), and returns
   callables/mappings unchanged. To use

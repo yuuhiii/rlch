@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import importlib
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import torch
 
@@ -70,6 +70,12 @@ __all__ = [
     "compute_gae",
     "team_reward",
     "flatten_obs",
+    "flatten_obs_generic",
+    "obs_output_scopes",
+    "seat_batch_obs",
+    "seat_major",
+    "PER_PLAYER",
+    "SHARED",
     "loss_mask",
     "bootstrap_mask",
 ]
@@ -867,6 +873,137 @@ def flatten_obs(
     return flat[:, player]
 
 
+PER_PLAYER = "per_player"
+SHARED = "shared"
+
+
+def _scope_name(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return {0: SHARED, 1: PER_PLAYER}.get(value)
+    if isinstance(value, str):
+        key = value.strip().lower()
+        if key in ("per_player", "kperplayer"):
+            return PER_PLAYER
+        if key in ("shared", "kshared"):
+            return SHARED
+    return None
+
+
+def _spec_mapping(spec: Any) -> Mapping[str, Any] | None:
+    if spec is None:
+        return None
+    if isinstance(spec, Mapping):
+        return spec
+    to_dict = getattr(spec, "to_dict", None)
+    if callable(to_dict):
+        data = to_dict()
+        if isinstance(data, Mapping):
+            return data
+    return None
+
+
+def _spec_scopes(spec: Mapping[str, Any]) -> dict[str, str]:
+    outputs = spec.get("outputs") or []
+    names = [o.get("name") if isinstance(o, Mapping) else None for o in outputs]
+    scopes: dict[str, str] = {}
+    for section in spec.get("sections") or []:
+        if not isinstance(section, Mapping):
+            continue
+        oid = section.get("output_id")
+        scope = _scope_name(section.get("scope"))
+        if isinstance(oid, bool) or not isinstance(oid, int) or scope is None:
+            continue
+        if 0 <= oid < len(names) and names[oid] is not None:
+            if scopes.get(names[oid]) != PER_PLAYER:
+                scopes[names[oid]] = scope
+    return scopes
+
+
+def obs_output_scopes(
+    names: Sequence[str],
+    shapes: Mapping[str, Sequence[int]],
+    obs_spec: Any = None,
+    seats: int = _SEATS,
+) -> dict[str, str]:
+    """Return ``name -> "per_player" | "shared"`` for every obs output.
+
+    Built-in profiles are all per-player (``[N, P, ...]``). For a custom
+    ``obs_spec`` the scope comes from the sections writing each output; an
+    output with no scoped section falls back to its shape (seat axis ``P`` at
+    dim 1 means per-player). Shared outputs have no seat axis (``[N, ...]``).
+    """
+    spec = _spec_mapping(obs_spec)
+    scopes = _spec_scopes(spec) if spec is not None else {}
+    for name in names:
+        if name in scopes:
+            continue
+        shape = tuple(shapes[name])
+        per_player = spec is None or (len(shape) >= 2 and shape[1] == seats)
+        scopes[name] = PER_PLAYER if per_player else SHARED
+    return {name: scopes[name] for name in names}
+
+
+def seat_major(tensor: torch.Tensor, scope: str, seats: int = _SEATS) -> torch.Tensor:
+    """View an output as ``[N, P, ...]``; shared outputs are broadcast to every seat."""
+    if scope == PER_PLAYER:
+        if tensor.ndim < 2 or tensor.shape[1] != seats:
+            raise ValueError(
+                f"per-player obs output must be [N, {seats}, ...]; got "
+                f"{tuple(tensor.shape)}"
+            )
+        return tensor
+    if scope != SHARED:
+        raise ValueError(f"unknown obs scope {scope!r}")
+    return tensor.unsqueeze(1).expand(tensor.shape[0], seats, *tensor.shape[1:])
+
+
+def flatten_obs_generic(
+    obs_dict: Mapping[str, torch.Tensor],
+    scopes: Mapping[str, str],
+    names: Sequence[str] | None = None,
+    seats: int = _SEATS,
+) -> torch.Tensor:
+    """Flatten any obs dict to ``[N, P, F]`` in ``names`` order.
+
+    Each output is flattened per seat after ``seat_major``; shared outputs are
+    repeated for every seat. A single per-player output is a zero-copy view;
+    otherwise one concatenated buffer is allocated. For ``raw_flat`` and
+    ``nexto`` this matches :func:`flatten_obs`. No host sync.
+    """
+    if not isinstance(obs_dict, Mapping):
+        raise TypeError("obs_dict must be a mapping of output name -> tensor")
+    names = list(obs_dict.keys()) if names is None else list(names)
+    if not names:
+        raise ValueError("obs dict has no outputs to flatten")
+    parts = []
+    for name in names:
+        tensor = _require_tensor(obs_dict[name], f"obs[{name!r}]")
+        major = seat_major(tensor, scopes[name], seats)
+        parts.append(major.reshape(major.shape[0], seats, -1))
+    if len(parts) == 1:
+        return parts[0]
+    return torch.cat(parts, dim=-1)
+
+
+def seat_batch_obs(
+    obs_dict: Mapping[str, torch.Tensor],
+    scopes: Mapping[str, str],
+    seats: int = _SEATS,
+) -> dict[str, torch.Tensor]:
+    """Fold every output to ``[N * P, ...]`` (env-major, seat-minor rows).
+
+    Rows line up with ``flatten_obs(...).reshape(N * P, F)``; shared outputs
+    are repeated for each seat so dict-native models see one row per agent.
+    """
+    out = {}
+    for name, tensor in obs_dict.items():
+        major = seat_major(tensor, scopes[name], seats)
+        out[name] = major.reshape(major.shape[0] * seats, *major.shape[2:])
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Environment wrapper
 # ---------------------------------------------------------------------------
@@ -1320,16 +1457,28 @@ class RLTrainEnv:
     ) -> torch.Tensor:
         """Flatten ``obs`` (default: current ``self.obs``) for a flat MLP.
 
-        ``mode`` defaults to the constructor ``obs_profile``; see the module
-        function :func:`flatten_obs` for shapes (``raw_flat`` ``[N,2,81]`` view,
-        ``nexto`` ``[N,2,920]`` cat) and cost. No host sync. ``player`` 0/1
-        selects a zero-copy ``[N, F]`` seat slice.
+        ``mode`` defaults to the constructor ``obs_profile``, or ``"custom"``
+        when an ``obs_spec`` was given. ``raw_flat``/``nexto`` use the module
+        function :func:`flatten_obs` (``[N,2,81]`` view, ``[N,2,920]`` cat);
+        ``"custom"``/``"auto"`` use :func:`flatten_obs_generic` over every
+        output in ``obs_names`` order with shared outputs repeated per seat.
+        No host sync. ``player`` selects a zero-copy ``[N, F]`` seat slice.
         """
-        if mode is None:
-            mode = self._obs_profile
         if obs is None:
             obs = self._stepper.obs
-        return flatten_obs(obs, mode=mode, player=player)
+        if mode is None:
+            mode = "custom" if self._obs_spec is not None else self._obs_profile
+        if mode not in ("custom", "auto"):
+            return flatten_obs(obs, mode=mode, player=player)
+        names = [name for name in self.obs_names if name in obs]
+        flat = flatten_obs_generic(obs, self.obs_scopes, names, self.num_players)
+        if player is None:
+            return flat
+        if isinstance(player, bool) or not isinstance(player, int) or not (
+            0 <= player < self.num_players
+        ):
+            raise ValueError(f"player must be None or a seat in [0, {self.num_players})")
+        return flat[:, player]
 
     # -- forwarded read-only properties -------------------------------------
 
@@ -1448,6 +1597,47 @@ class RLTrainEnv:
     @property
     def action_profile(self) -> str:
         return self._action_profile
+
+    @property
+    def num_players(self) -> int:
+        """Agent seats per env ``P`` (seat axis of per-player outputs)."""
+        value = getattr(self._stepper, "num_players", None)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        return _SEATS
+
+    @property
+    def obs_scopes(self) -> dict[str, str]:
+        """Output name -> ``"per_player"`` or ``"shared"`` (no sync)."""
+        return obs_output_scopes(
+            self.obs_names, self.obs_shapes, self._obs_spec, self.num_players
+        )
+
+    @property
+    def num_actions(self) -> int | None:
+        """Discrete lookup table rows, or ``None`` for continuous actions."""
+        if self._action_profile != "discrete":
+            return None
+        table = self._action_table
+        if isinstance(table, torch.Tensor) and table.ndim >= 1:
+            return int(table.shape[0])
+        spec = _spec_mapping(self._action_spec)
+        rows = spec.get("rows") if spec is not None else None
+        if isinstance(rows, int) and not isinstance(rows, bool) and rows > 0:
+            return rows
+        if isinstance(table, Sequence):
+            return len(table)
+        return None
+
+    @property
+    def action_shape(self) -> tuple[int, ...]:
+        """``(8,)`` continuous controls, or ``(rows,)`` discrete logits."""
+        if self._action_profile == "discrete":
+            rows = self.num_actions
+            if rows is None:
+                raise ValueError("discrete action profile has no table rows")
+            return (rows,)
+        return (_ACTION_WIDTH,)
 
     @property
     def max_episode_steps(self) -> int:
