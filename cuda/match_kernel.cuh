@@ -8,7 +8,7 @@
 
 namespace rsc::env {
 
-constexpr int32_t kMatchBlockSize = 32;
+constexpr int32_t kMatchBlockSize = 64;
 constexpr int32_t kMatchExportBlockSize = 128;
 constexpr int32_t kWarpColdMaxCount = 2048;
 
@@ -30,8 +30,8 @@ __device__ inline void copy_soa_vec3_scaled(const SoaBuffer &state, int32_t idx,
 
 __device__ inline void compact_push(bool need, int32_t idx,
                                     int32_t *active_count, int32_t *active) {
-  const unsigned mask = __activemask();
-  const unsigned cold_mask = __ballot_sync(mask, need);
+  static_assert((kMatchBlockSize & 31) == 0);
+  const unsigned cold_mask = __ballot_sync(0xffffffffu, need);
   if (cold_mask == 0u)
     return;
   const int32_t leader = __ffs(static_cast<int32_t>(cold_mask)) - 1;
@@ -40,7 +40,7 @@ __device__ inline void compact_push(bool need, int32_t idx,
   if (static_cast<int32_t>(threadIdx.x & 31) == leader) {
     base = atomicAdd(active_count, total);
   }
-  base = __shfl_sync(mask, base, leader);
+  base = __shfl_sync(0xffffffffu, base, leader);
   if (need) {
     const unsigned lane = static_cast<unsigned>(threadIdx.x & 31);
     const unsigned prefix = cold_mask & ((1u << lane) - 1u);
@@ -158,31 +158,33 @@ __global__ void __launch_bounds__(kMatchBlockSize, HotBlocks)
                           int32_t *active, uint8_t *remaining, int32_t num_blue,
                           int32_t num_cars, int32_t count, int32_t ticks) {
   const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count)
-    return;
-  ArenaMatchRaw<C> raw;
-  ArenaMatch<C> &a = raw_match<C>(raw);
-  load_soa(state, i, a);
-  const float *base = controls + i * (num_cars * kControlWidth);
-  car::Controls ctrls[C];
-  for (int32_t k = 0; k < num_cars; ++k)
-    ctrls[k] = decode_controls(base + k * kControlWidth);
-  const int32_t done =
-      step_match_hot_progress<C>(a, ctrls, shared, ticks, num_cars);
-  const bool need_cold = (done < ticks);
-  if (done == ticks) {
-    store_soa(state, i, a);
-    accumulate_match_stats<C>(a, num_blue, num_cars, stats);
-  } else {
-    if (done > 0)
+  const bool valid = (i < count);
+  bool need_cold = false;
+  if (valid) {
+    ArenaMatchRaw<C> raw;
+    ArenaMatch<C> &a = raw_match<C>(raw);
+    load_soa(state, i, a);
+    const float *base = controls + i * (num_cars * kControlWidth);
+    car::Controls ctrls[C];
+    for (int32_t k = 0; k < num_cars; ++k)
+      ctrls[k] = decode_controls(base + k * kControlWidth);
+    const int32_t done =
+        step_match_hot_progress<C>(a, ctrls, shared, ticks, num_cars);
+    need_cold = (done < ticks);
+    if (done == ticks) {
       store_soa(state, i, a);
-    remaining[i] = encode_remaining(ticks - done);
+      accumulate_match_stats<C>(a, num_blue, num_cars, stats);
+    } else {
+      if (done > 0)
+        store_soa(state, i, a);
+      remaining[i] = encode_remaining(ticks - done);
+    }
   }
   compact_push(need_cold, i, active_count, active);
 }
 
 template <int32_t C>
-__global__ void __launch_bounds__(kMatchBlockSize, 16)
+__global__ void __launch_bounds__(kMatchBlockSize, 8)
     step_match_cold_kernel(SoaBuffer state, const float *controls,
                            const __grid_constant__ Shared shared,
                            unsigned long long *stats,
@@ -314,7 +316,7 @@ cudaError_t launch_match_step_t(SoaBuffer state, const float *controls,
       cudaMemsetAsync(scratch.active_count, 0, sizeof(int32_t), stream);
   if (err != cudaSuccess)
     return err;
-  constexpr int32_t kHotBlocks = C <= 2 ? 20 : 16;
+  constexpr int32_t kHotBlocks = C <= 2 ? 10 : 8;
   step_match_hot_kernel<C, kHotBlocks><<<blocks, kMatchBlockSize, 0, stream>>>(
       state, controls, shared, stats, scratch.active_count, scratch.active,
       scratch.remaining, num_blue, num_cars, count, ticks);

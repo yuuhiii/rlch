@@ -46,7 +46,7 @@ struct Manifold {
   float max_pen = 0.f;
 };
 
-RSC_HD inline Vec3 box_axis(const car::Mat3& m, int32_t i) {
+RSC_HD inline Vec3 box_axis(const car::Mat3 &m, int32_t i) {
   return i == 0 ? m.c0 : (i == 1 ? m.c1 : m.c2);
 }
 
@@ -54,18 +54,19 @@ RSC_HD inline float half_at(Vec3 h, int32_t i) {
   return i == 0 ? h.x : (i == 1 ? h.y : h.z);
 }
 
-RSC_HD inline Box make_box(const car::State& s, const car::Config& cfg) {
+RSC_HD inline Box make_box(const car::State &s, const car::Config &cfg) {
   const car::BoxDims d = car::box_dims(cfg);
   return {s.pos + car::apply(s.basis, cfg.hitbox_offset * kUuToBt), s.basis,
           d.core + Vec3{d.margin, d.margin, d.margin}};
 }
 
-RSC_HD inline bool test_cross_axes(const Box& a, const Box& b, Vec3 pp,
+RSC_HD inline bool test_cross_axes(const Box &a, const Box &b, Vec3 pp,
                                    const float r[3][3], float q[3][3],
-                                   Sat& res) {
+                                   Sat &res) {
   constexpr float kFudge2 = 1e-5f;
   for (int32_t i = 0; i < 3; ++i) {
-    for (int32_t j = 0; j < 3; ++j) q[i][j] += kFudge2;
+    for (int32_t j = 0; j < 3; ++j)
+      q[i][j] += kFudge2;
   }
   const float p_arr[3] = {pp.x, pp.y, pp.z};
   for (int32_t i = 0; i < 3; ++i) {
@@ -79,7 +80,8 @@ RSC_HD inline bool test_cross_axes(const Box& a, const Box& b, Vec3 pp,
           half_at(a.half, i1) * q[i2][j] + half_at(a.half, i2) * q[i1][j] +
           half_at(b.half, j1) * q[i][j2] + half_at(b.half, j2) * q[i][j1];
       const float s2 = std::fabs(expr1) - expr2;
-      if (s2 > FLT_EPSILON) return false;
+      if (s2 > FLT_EPSILON)
+        return false;
       float n_loc[3] = {0.f, 0.f, 0.f};
       n_loc[i1] = -r[i2][j];
       n_loc[i2] = r[i1][j];
@@ -100,7 +102,7 @@ RSC_HD inline bool test_cross_axes(const Box& a, const Box& b, Vec3 pp,
   return true;
 }
 
-RSC_HD inline Sat sat_box_box(const Box& a, const Box& b) {
+RSC_HD inline Sat sat_box_box(const Box &a, const Box &b) {
   Sat res;
   const Vec3 delta = b.center - a.center;
   const Vec3 pp = car::apply_transposed(a.basis, delta);
@@ -151,8 +153,8 @@ RSC_HD inline Sat sat_box_box(const Box& a, const Box& b) {
   return res;
 }
 
-RSC_HD inline void build_incident_quad(const Box& box, Vec3 ref_normal,
-                                       ClipPolygon& poly) {
+RSC_HD inline void build_incident_quad(const Box &box, Vec3 ref_normal,
+                                       ClipPolygon &poly) {
   int32_t best_axis = 0;
   float best_align = -1.f;
   Vec3 inc_normal;
@@ -178,8 +180,8 @@ RSC_HD inline void build_incident_quad(const Box& box, Vec3 ref_normal,
   poly.count = 4;
 }
 
-RSC_HD inline void clip_edge_edge(const Sat& sat, const Box& a, const Box& b,
-                                  Manifold& out) {
+RSC_HD inline void clip_edge_edge(const Sat &sat, const Box &a, const Box &b,
+                                  Manifold &out) {
   const int32_t ai = (sat.axis_index - 6) / 3;
   const int32_t bi = (sat.axis_index - 6) % 3;
   Vec3 pa = a.center;
@@ -236,13 +238,16 @@ RSC_HD inline void cull_quad_points(const float px[8], const float py[8],
   out[0] = i0;
   for (int32_t j = 1; j < 4; ++j) {
     float target = static_cast<float>(j) * (0.5f * kPi) + ang[i0];
-    if (target > kPi) target -= 2.f * kPi;
+    if (target > kPi)
+      target -= 2.f * kPi;
     float best_diff = 1e9f;
     int32_t best = i0;
     for (int32_t i = 0; i < n; ++i) {
-      if (!avail[i]) continue;
+      if (!avail[i])
+        continue;
       float diff = std::fabs(ang[i] - target);
-      if (diff > kPi) diff = 2.f * kPi - diff;
+      if (diff > kPi)
+        diff = 2.f * kPi - diff;
       if (diff < best_diff) {
         best_diff = diff;
         best = i;
@@ -253,29 +258,32 @@ RSC_HD inline void cull_quad_points(const float px[8], const float py[8],
   }
 }
 
-RSC_HD inline void clip_face_face(const Sat& sat, const Box& ba, const Box& bb,
-                                  Manifold& out) {
+RSC_HD inline void clip_face_face(const Sat &sat, const Box &ba, const Box &bb,
+                                  Manifold &out) {
   const bool ref_is_a = sat.axis_index < 3;
-  const Box& ref = ref_is_a ? ba : bb;
-  const Box& inc = ref_is_a ? bb : ba;
+  const Box &ref = ref_is_a ? ba : bb;
+  const Box &inc = ref_is_a ? bb : ba;
   const int32_t ref_axis = ref_is_a ? sat.axis_index : sat.axis_index - 3;
   Vec3 ref_normal = box_axis(ref.basis, ref_axis);
-  if (dot(ref_normal, inc.center - ref.center) < 0.f) ref_normal = -ref_normal;
+  if (dot(ref_normal, inc.center - ref.center) < 0.f)
+    ref_normal = -ref_normal;
 
   ClipPolygon poly_a;
   ClipPolygon poly_b;
   build_incident_quad(inc, ref_normal, poly_a);
-  ClipPolygon* in_poly = &poly_a;
-  ClipPolygon* out_poly = &poly_b;
+  ClipPolygon *in_poly = &poly_a;
+  ClipPolygon *out_poly = &poly_b;
   for (int32_t axis = 0; axis < 3 && in_poly->count > 0; ++axis) {
-    if (axis == ref_axis) continue;
+    if (axis == ref_axis)
+      continue;
     const Vec3 side = box_axis(ref.basis, axis);
     const float ext = half_at(ref.half, axis);
     clip_polygon_plane(*in_poly, side, dot(ref.center, side) + ext, *out_poly);
-    ClipPolygon* tmp = in_poly;
+    ClipPolygon *tmp = in_poly;
     in_poly = out_poly;
     out_poly = tmp;
-    if (in_poly->count == 0) break;
+    if (in_poly->count == 0)
+      break;
     clip_polygon_plane(*in_poly, -side, dot(ref.center, -side) + ext,
                        *out_poly);
     tmp = in_poly;
@@ -294,7 +302,8 @@ RSC_HD inline void clip_face_face(const Sat& sat, const Box& ba, const Box& bb,
   float deepest_val = -1.f;
   for (int32_t i = 0; i < in_poly->count && n < 8; ++i) {
     const float depth = dot(ref_center - in_poly->v[i], ref_normal);
-    if (depth < 0.f) continue;
+    if (depth < 0.f)
+      continue;
     const Vec3 on_ref = in_poly->v[i] + ref_normal * depth;
     const Vec3 pa = ref_is_a ? on_ref : in_poly->v[i];
     const Vec3 pb = ref_is_a ? in_poly->v[i] : on_ref;
@@ -306,7 +315,8 @@ RSC_HD inline void clip_face_face(const Sat& sat, const Box& ba, const Box& bb,
       deepest_val = depth;
       deepest_idx = n;
     }
-    if (depth > out.max_pen) out.max_pen = depth;
+    if (depth > out.max_pen)
+      out.max_pen = depth;
     ++n;
   }
   if (n == 0) {
@@ -316,27 +326,31 @@ RSC_HD inline void clip_face_face(const Sat& sat, const Box& ba, const Box& bb,
     return;
   }
   if (n <= 4) {
-    for (int32_t i = 0; i < n; ++i) out.pts[i] = cand[i];
+    for (int32_t i = 0; i < n; ++i)
+      out.pts[i] = cand[i];
     out.count = n;
     return;
   }
   int32_t kept[4];
   cull_quad_points(px, py, n, deepest_idx, kept);
-  for (int32_t i = 0; i < 4; ++i) out.pts[i] = cand[kept[i]];
+  for (int32_t i = 0; i < 4; ++i)
+    out.pts[i] = cand[kept[i]];
   out.count = 4;
 }
 
-RSC_HD inline void collide_cars(const car::State& a, const car::State& b,
-                                const car::Config& cfg, float threshold,
-                                Manifold& out) {
+RSC_HD inline void collide_cars(const car::State &a, const car::State &b,
+                                const car::Config &cfg, float threshold,
+                                Manifold &out) {
   (void)threshold;
   out.count = 0;
   out.max_pen = 0.f;
-  if (a.is_demoed || b.is_demoed) return;
+  if (a.is_demoed || b.is_demoed)
+    return;
   const Box ba = make_box(a, cfg);
   const Box bb = make_box(b, cfg);
   const Sat sat = sat_box_box(ba, bb);
-  if (!sat.overlap) return;
+  if (!sat.overlap)
+    return;
   if (sat.axis_index >= 6) {
     clip_edge_edge(sat, ba, bb, out);
     return;
@@ -362,39 +376,44 @@ RSC_HD inline float bump_up_curve(float speed_uu) {
   return car::eval_curve(pts, speed_uu);
 }
 
-RSC_HD inline bool hit_with_bumper_pt(const car::State& bumper,
-                                      bool bumper_is_a, const Contact& pt) {
+RSC_HD inline bool hit_with_bumper_pt(const car::State &bumper,
+                                      bool bumper_is_a, const Contact &pt) {
   const Vec3 world_pt = bumper_is_a ? pt.point_a : pt.point_b;
   const Vec3 local_pt =
       car::apply_transposed(bumper.basis, world_pt - bumper.pos) * kBtToUu;
   return local_pt.x > kBumpMinForwardDistUu;
 }
 
-RSC_HD inline void try_car_hit(car::State& bumper, uint32_t bumper_id,
-                               car::State& victim, uint32_t victim_id,
-                               bool bumper_is_a, const Contact& pt,
-                               Vec3& victim_vel_cache, bool& out_bump,
-                               bool& out_demo) {
-  if (bumper.is_demoed || victim.is_demoed) return;
+RSC_HD inline void try_car_hit(car::State &bumper, uint32_t bumper_id,
+                               car::State &victim, uint32_t victim_id,
+                               bool bumper_is_a, const Contact &pt,
+                               Vec3 &victim_vel_cache, bool &out_bump,
+                               bool &out_demo, bool allow_demo = true) {
+  if (bumper.is_demoed || victim.is_demoed)
+    return;
   if (bumper.car_contact_id == victim_id && bumper.car_contact_cooldown > 0.f) {
     return;
   }
   const Vec3 delta = (victim.pos - bumper.pos) * kBtToUu;
   const Vec3 b_vel = bumper.vel * kBtToUu;
   const Vec3 v_vel = victim.vel * kBtToUu;
-  if (!(dot(b_vel, delta) > 0.f)) return;
+  if (!(dot(b_vel, delta) > 0.f))
+    return;
   const float b_speed = length(b_vel);
   const float d_len = length(delta);
-  if (b_speed < 1e-6f || d_len < 1e-6f) return;
+  if (b_speed < 1e-6f || d_len < 1e-6f)
+    return;
   const Vec3 vel_dir = b_vel * (1.f / b_speed);
   const Vec3 hit_dir = delta * (1.f / d_len);
   const float closing = dot(b_vel, hit_dir);
-  if (!(closing > dot(v_vel, vel_dir))) return;
-  if (!hit_with_bumper_pt(bumper, bumper_is_a, pt)) return;
+  if (!(closing > dot(v_vel, vel_dir)))
+    return;
+  if (!hit_with_bumper_pt(bumper, bumper_is_a, pt))
+    return;
 
   bumper.car_contact_id = victim_id;
   bumper.car_contact_cooldown = kBumpCooldownTime;
-  if (bumper.is_supersonic) {
+  if (allow_demo && bumper.is_supersonic) {
     victim.is_demoed = true;
     victim.demo_respawn_timer = kDemoRespawnTime;
     out_demo = true;
@@ -409,7 +428,7 @@ RSC_HD inline void try_car_hit(car::State& bumper, uint32_t bumper_id,
   out_bump = true;
 }
 
-RSC_HD inline void respawn_car(car::State& s, bool is_blue, uint32_t seed) {
+RSC_HD inline void respawn_car(car::State &s, bool is_blue, uint32_t seed) {
   const float xs[4] = {2688.f, 2304.f, -2304.f, -2688.f};
   const uint32_t slot = seed & 3u;
   const float sign = is_blue ? 1.f : -1.f;
@@ -426,4 +445,4 @@ RSC_HD inline void respawn_car(car::State& s, bool is_blue, uint32_t seed) {
   s = fresh;
 }
 
-}  // namespace rsc::carcar
+} // namespace rsc::carcar
