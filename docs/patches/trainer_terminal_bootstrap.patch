@@ -1,5 +1,5 @@
 diff --git a/python/rl_arch.py b/python/rl_arch.py
-index 57fd833..212fb5a 100644
+index 08fa53e..401dc41 100644
 --- a/python/rl_arch.py
 +++ b/python/rl_arch.py
 @@ -340,6 +340,21 @@ class StrikerNet(nn.Module):
@@ -25,10 +25,10 @@ index 57fd833..212fb5a 100644
          self,
          obs: Mapping[str, torch.Tensor] | torch.Tensor,
 diff --git a/tests/test_train_d3.py b/tests/test_train_d3.py
-index 3d13b9f..c2b99e0 100644
+index bd46dfb..9627a45 100644
 --- a/tests/test_train_d3.py
 +++ b/tests/test_train_d3.py
-@@ -59,6 +59,35 @@ class FakeModel:
+@@ -59,6 +59,47 @@ class FakeModel:
          return torch.zeros(v.shape[0], dtype=torch.int64), torch.zeros_like(v), v
  
  
@@ -61,10 +61,22 @@ index 3d13b9f..c2b99e0 100644
 +        return out
 +
 +
++class DropTerminalKeysEnv(FakeEnv):
++    def __init__(self, truncate_at, keep):
++        super().__init__(truncate_at)
++        self.keep = keep
++
++    def step(self, actions):
++        out = super().step(actions)
++        full = obs_for(self.t, salt=100.0)
++        self.terminal_obs = {k: full[k] for k in self.keep}
++        return out
++
++
  class RolloutBootstrapTest(unittest.TestCase):
      def test_next_values_match_reference_three_forward_rule(self):
          t_steps = 5
-@@ -74,6 +103,82 @@ class RolloutBootstrapTest(unittest.TestCase):
+@@ -74,6 +115,93 @@ class RolloutBootstrapTest(unittest.TestCase):
              torch.testing.assert_close(buf.next_values[t], expected)
          self.assertEqual(int(buf.truncated.sum()), 3)
  
@@ -85,6 +97,7 @@ index 3d13b9f..c2b99e0 100644
 +            torch.testing.assert_close(buf.next_values[t], expected)
 +            torch.testing.assert_close(buf.terminal_covered[t], trunc.expand(N, 2))
 +        self.assertEqual(int(buf.truncated.sum()), 3)
++        self.assertEqual(int(buf.terminal_overflow), 0)
 +
 +    def test_fixed_capacity_overflow_falls_back_to_shifted_value(self):
 +        old_cap = td.TERMINAL_BOOTSTRAP_CAP
@@ -98,6 +111,7 @@ index 3d13b9f..c2b99e0 100644
 +        finally:
 +            td.TERMINAL_BOOTSTRAP_CAP = old_cap
 +        self.assertEqual(int(buf.terminal_covered.sum()), 2)
++        self.assertEqual(int(buf.terminal_overflow), 2)
 +        trunc = buf.truncated.bool().unsqueeze(-1)
 +        self.assertTrue(bool((buf.terminal_covered <= trunc).all()))
 +        self.assertEqual(model.value_shapes[1], (2, td.NEXTO_Q_DIM))
@@ -127,6 +141,15 @@ index 3d13b9f..c2b99e0 100644
 +            td.collect_rollout_fast(env, model, buf, None)
 +            torch.testing.assert_close(buf.next_values, expected)
 +            self.assertEqual(int(buf.terminal_covered.sum()), 0)
++            self.assertEqual(int(buf.terminal_overflow), 0)
++        for keep in ((), ("q",), ("kv",)):
++            env = DropTerminalKeysEnv({1: [0]}, keep)
++            model = FakeFastModel()
++            buf = td.RolloutStorage(t_steps, N, torch.device("cpu"))
++            td.collect_rollout_fast(env, model, buf, None)
++            torch.testing.assert_close(buf.next_values, expected)
++            self.assertEqual(int(buf.terminal_covered.sum()), 0)
++            self.assertEqual(int(buf.terminal_overflow), 0)
 +
 +
 +class ValueForwardTest(unittest.TestCase):
@@ -148,10 +171,18 @@ index 3d13b9f..c2b99e0 100644
  
  class GoalEnv(FakeEnv):
 diff --git a/tools/train_d3_1v1.py b/tools/train_d3_1v1.py
-index f666fac..9d92ddb 100644
+index f531594..8135925 100644
 --- a/tools/train_d3_1v1.py
 +++ b/tools/train_d3_1v1.py
-@@ -98,6 +98,10 @@ def _extract_nexto_kinematics(
+@@ -23,6 +23,7 @@ import math
+ import os
+ import sys
+ import time
++from collections.abc import Mapping
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -99,6 +100,10 @@ def _extract_nexto_kinematics(
  # Rollout obs are stored in fp16: half the gather/cast traffic in PPO, and the
  # policy acts on the same rounded obs it later trains on, so ratios stay exact.
  OBS_DTYPE = torch.float16
@@ -162,7 +193,7 @@ index f666fac..9d92ddb 100644
  
  
  class CompiledPolicy:
-@@ -109,6 +113,8 @@ class CompiledPolicy:
+@@ -110,6 +115,8 @@ class CompiledPolicy:
          self.cudagraphs = cudagraphs
          hot = "reduce-overhead" if cudagraphs else None
          self.act_and_value = torch.compile(model.act_and_value, mode=hot)
@@ -171,15 +202,16 @@ index f666fac..9d92ddb 100644
          self.value = torch.compile(model.value)
          self.evaluate_actions_and_value = torch.compile(model.evaluate_actions_and_value)
          self._ppo_loss: Any = None
-@@ -176,6 +182,7 @@ class RolloutStorage:
+@@ -177,6 +184,8 @@ class RolloutStorage:
          self.values = torch.empty((t_steps, n_envs, 2), **f32)
          self.rewards = torch.empty((t_steps, n_envs, 2), **f32)
          self.next_values = torch.empty((t_steps, n_envs, 2), **f32)
 +        self.terminal_covered = torch.zeros((t_steps, n_envs, 2), dtype=torch.bool, device=device)
++        self.terminal_overflow = torch.zeros((), dtype=torch.int64, device=device)
          self.terminated = torch.empty((t_steps, n_envs), **u8)
          self.truncated = torch.empty((t_steps, n_envs), **u8)
          # +1 blue scored, -1 orange scored, 0 no goal (needs the "state" obs output)
-@@ -209,6 +216,12 @@ def _packed_seat_obs(q: torch.Tensor, kvp: torch.Tensor) -> dict[str, torch.Tens
+@@ -210,6 +219,16 @@ def _packed_seat_obs(q: torch.Tensor, kvp: torch.Tensor) -> dict[str, torch.Tens
      return {"q": q.reshape(n * 2, NEXTO_Q_DIM).float(), "kvp": kvp.reshape(n * 2, PACKED_KV_DIM).float()}
  
  
@@ -189,17 +221,22 @@ index f666fac..9d92ddb 100644
 +    return {"q": q.to(OBS_DTYPE).float(), "kvp": pack_kv(kv).to(OBS_DTYPE).float()}
 +
 +
++def _has_terminal_obs(obs: Any) -> bool:
++    return isinstance(obs, Mapping) and obs.get("q") is not None and obs.get("kv") is not None
++
++
  def ppo_minibatch_loss(
      model: StrikerNet,
      b_q: torch.Tensor,
-@@ -258,9 +271,24 @@ def collect_rollout_fast(
+@@ -260,8 +279,24 @@ def collect_rollout_fast(
      """Collect rollout in a single actor-critic pass per step (zero host syncs)."""
      model.eval()
      n = env.count
 +    total_rows = n * 2
      use_amp = amp_dtype is not None
      cur_obs = env.obs
- 
++    buf.terminal_overflow.zero_()
++
 +    collect_final = bool(getattr(env, "collect_final_obs", False))
 +    value_fn = getattr(model, "value_only", None)
 +    if value_fn is None:
@@ -213,11 +250,10 @@ index f666fac..9d92ddb 100644
 +            torch.arange(total_rows, device=buf.actions.device, dtype=torch.int64)
 +            if all_rows else None
 +        )
-+
+ 
      graphed = getattr(model, "cudagraphs", False)
      for t in range(buf.t_steps):
-         buf.q[t].copy_(cur_obs["q"])
-@@ -304,21 +332,50 @@ def collect_rollout_fast(
+@@ -309,21 +344,52 @@ def collect_rollout_fast(
                  opp.reset_where(out.done[lo:hi])
  
          cur_obs = out.obs
@@ -234,13 +270,15 @@ index f666fac..9d92ddb 100644
 +            cover = buf.terminal_covered[t].view(-1)
 +            cover.zero_()
 +            t_obs = getattr(env, "terminal_obs", None)
-+            if t_obs is not None:
++            if _has_terminal_obs(t_obs):
 +                scores = out.truncated.reshape(n, 1).to(torch.float32).expand(n, 2).reshape(-1)
 +                if all_rows:
 +                    sel = row_ids
 +                    sel_scores = scores
 +                else:
 +                    sel_scores, sel = torch.topk(scores, k_rows, largest=True, sorted=False)
++                covered = sel_scores.sum().to(torch.int64)
++                buf.terminal_overflow.add_(scores.sum().to(torch.int64) - covered)
 +                q_term = t_obs["q"].reshape(total_rows, NEXTO_Q_DIM)
 +                kv_term = t_obs["kv"].reshape(total_rows, NEXTO_KV_TOKENS, NEXTO_KV_DIM)
 +                term_obs = {
@@ -256,7 +294,7 @@ index f666fac..9d92ddb 100644
 +            buf.next_values[t].zero_()
 +            buf.terminal_covered[t].zero_()
 +            t_obs = getattr(env, "terminal_obs", None)
-+            if t_obs is not None and bool(out.truncated.any()):
++            if _has_terminal_obs(t_obs) and bool(out.truncated.any()):
 +                with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
 +                    v_term = model.value(_seat_obs(t_obs)).reshape(n, 2)
 +                buf.next_values[t].copy_(v_term)
@@ -279,3 +317,24 @@ index f666fac..9d92ddb 100644
  
  
  def ppo_update_fast(
+@@ -877,6 +943,10 @@ def main(argv: list[str] | None = None) -> None:
+             slide.set_update(update)
+         collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards, opponents, args.reward_scale,
+                              smoothness, slide)
++        terminal_overflow = int(buf.terminal_overflow.item())
++        if terminal_overflow:
++            print(f"[terminal-bootstrap] update={update} overflow_seats={terminal_overflow} "
++                  f"cap={TERMINAL_BOOTSTRAP_CAP} -> shifted post-reset value")
+         raw_rew_mean = buf.rewards.mean().item()
+         if normalizer is not None:
+             normalizer.normalize_(buf.rewards, buf.terminated.bool() | buf.truncated.bool())
+@@ -942,7 +1012,8 @@ def main(argv: list[str] | None = None) -> None:
+                 ret_std=normalizer.std.item() if normalizer is not None else None,
+                 lr=optimizer.param_groups[0]["lr"], stage=stages.stage_name, elo=pool.learner_elo,
+                 reward_terms=reward_terms, steer_change=steer_change, slide_bonus=slide_bonus,
+-                handbrake_pct=handbrake_pct, boost_pct=boost_pct, **live_goals,
++                handbrake_pct=handbrake_pct, boost_pct=boost_pct, terminal_overflow=terminal_overflow,
++                **live_goals,
+             )
+ 
+         do_eval = (update % args.eval_interval == 0) or (update == args.updates)

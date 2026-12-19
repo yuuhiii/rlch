@@ -1,15 +1,15 @@
 # Trainer performance patches (overlay `unlabeled`)
 
 Current validation base: clean overlay `E:\rl-bot\unlabeled` at
-`HEAD = 813adab4a8e0f9d46f1476c63de4cd53742a1f41`. The patches are LF-ending unified diffs
+`HEAD = ffdf56c73888e0708c1c8fa337f98f94cbc89dd6`. The patches are LF-ending unified diffs
 rooted at the overlay repository root
 (the `rlch` checkout root after copying the overlay tree over it).
 
 | patch | files | summary |
 |---|---|---|
 | `docs/patches/trainer_terminal_bootstrap.patch` | `python/rl_arch.py`, `tools/train_d3_1v1.py`, `tests/test_train_d3.py` | Critic-only packed `StrikerNet.forward_value`; zero-host-sync fixed-capacity terminal-observation gather in `collect_rollout_fast`. |
-| `docs/patches/trainer_snapshot_compile.patch` | `python/rl_arch.py`, `tools/train_d3_1v1.py`, `tests/test_train_d3.py` | `StrikerNet.actor_logits` / `act_only`; compiled static packed actor-only Gumbel path for `SnapshotActor`, cached per pool snapshot. |
-| `docs/patches/trainer_reward_prune.patch` | `python/rewards/stack.py`, `tests/test_rewards.py` | Host-side active mask: evaluate only non-zero-weight terms per stage; keep full-K breakdown semantics. |
+| `docs/patches/trainer_snapshot_compile.patch` | `python/rl_arch.py`, `tools/train_d3_1v1.py`, `tests/test_train_d3.py` | `StrikerNet.actor_logits` / eager `act_only`; `SnapshotActor` compiles packed actor logits only and samples eagerly with the baseline RNG op/order, cached per pool snapshot. |
+| `docs/patches/trainer_reward_prune.patch` | `python/rewards/stack.py`, `tests/test_rewards.py` | Host-side active mask: evaluate only non-zero-weight terms per stage; keep full-K breakdown labels/zeros and finite-value parity. |
 
 Apply order for this series is **A -> B -> C** (A and B both edit `tools/train_d3_1v1.py` and
 `python/rl_arch.py`; C only touches `stack.py` and `tests/test_rewards.py` and can also be
@@ -29,6 +29,9 @@ git apply         docs/patches/trainer_reward_prune.patch
 `patch -p1` is equivalent where GNU patch is available (it is not installed on the Windows
 authoring host; validation used `git apply --check`, then `git apply`, on fresh temp copies
 with the overlay's `core.autocrlf=true`, and LF patch files).
+If a raw clone/worktree has working-file and Git-blob line endings swapped (LF working files
+with CRLF blobs or vice versa), `git apply --ignore-whitespace <patch>` is the documented
+fallback; it was not needed on this host's overlay working tree.
 
 ## A. Terminal bootstrap / per-step sync fix (largest win)
 
@@ -73,15 +76,29 @@ Patch A changes:
   (`_rounded_packed_seat_obs`: fp16 round of packed KV, matching the old fp16-rounded
   storage semantics without casting the full 37x24 KV tensor) when the fast method exists.
   The final combine is `where(truncated & terminal_covered, next_values, shifted)`.
-- **Overflow semantics:** if more than `K` seats truncate in one step (practically
-  impossible at the default N; expected truncated rows/step is far below 4096), only `K`
-  truncated seats get `V(terminal_obs)` and are covered; every other truncated seat is
-  uncovered and therefore takes the **post-reset next-step value** (`shifted[t]`, which for
-  the last step is `v_last`) instead of the terminal-observation value. This is explicit and
-  device-only, never uninitialized memory; it is the documented best-effort fallback, not a
-  silent garbage path.
-- `collect_final_obs=False` or a missing/`None` `terminal_obs`: no gather runs; coverage is
-  left false; all rows bootstrap from the next-step shifted value (no crash, no sync).
+- **Overflow semantics and synchronized-wave risk:** the `K=4096` cap is **not** practically
+  unreachable. `max_steps_since_touch=225` and `max_episode_steps=900` are per-arena clocks,
+  so a synchronized first wave can truncate every arena in the same step: up to `2*N`
+  truncated seats in one step (at the default `N=32768`, 65,536 seats = 16x `K`, i.e. up to
+  61,440 overflow seats or 93.75% of the batch; larger `N` scales linearly). Only the
+  selected `K` truncated seats get exact `V(terminal_obs)` and are covered; every other
+  truncated seat is uncovered and takes the **post-reset next-step value** (`shifted[t]`,
+  or `v_last` on the last step), a documented approximation rather than terminal-value
+  bootstrapping. It is never uninitialized memory or garbage.
+- **Device-side overflow counter:** `RolloutStorage.terminal_overflow` is an int64 GPU
+  scalar zeroed at the start of `collect_rollout_fast`; each fast step adds
+  `truncated_seats - covered_truncated_seats` entirely on device (no host sync inside the
+  rollout step). The trainer reads it once per update at the existing post-rollout
+  sync/logging boundary (`int(buf.terminal_overflow.item())`), prints a
+  `[terminal-bootstrap] ... overflow_seats=...` warning whenever nonzero, and records
+  `terminal_overflow` in every `runlog.log("train", ...)` row. Overflow is therefore
+  measurable/gateable; a nonzero counter means bootstrap approximation affected that many
+  seat-samples. The legacy fallback model path, missing-key fallbacks and `collect_final_obs=False`
+  keep the counter at zero (they do not represent capacity overflow).
+- `collect_final_obs=False`, `terminal_obs=None`, or a mapping missing/nulling either `q` or
+  `kv` (`{}` and partial dicts are guarded by `_has_terminal_obs` before any gather): no
+  gather runs; coverage is left false; all rows bootstrap from the next-step shifted value
+  (no crash, no host sync, no counter increment).
 - **Fallback for models without a fast method (e.g. CPU tests' `FakeModel`):** the legacy
   `.value()` path is kept with its original `zero_()` / `bool(any())` behavior and marks
   coverage for all rows when it writes terminal values. It is never used by the real
@@ -101,15 +118,22 @@ Patch B changes:
 
 - `StrikerNet.actor_logits(obs)` computes the actor trunk/head only (feature unpacking,
   shared core/pad encoder, fuse, actor blocks, norm, head) with no critic blocks/head.
-- `StrikerNet.act_only(obs, deterministic=False)` computes `log_softmax` from those logits
-  and samples exactly like `act_and_value`: deterministic argmax, or the same Gumbel-max
-  (`rand_like(log_softmax)` + `log(-log(u))`) so the RNG consumption, shape, dtype and
-  sampled actions match the old full forward for the same input/seed.
+- `StrikerNet.act_only(obs, deterministic=False)` is an **eager** actor-only sampling helper
+  for tests/deterministic callers; it is not the compiled snapshot hot path.
 - `SnapshotActor(..., compile=True)` pre-packs `{"q": q.float(), "kvp": pack_kv(kv).float()}`
-  and calls `torch.compile(model.act_only, dynamic=False)` when the model exposes
-  `act_only`; if `compile=False` it still uses packed eager actor-only `act_only`; if the
-  model has no `act_only` (mocks/older callers) it falls back to the original
+  and compiles **only** `model.actor_logits` with `torch.compile(..., dynamic=False)`. The
+  compiled region contains no random ops; after it returns logits, sampling is drawn in
+  eager Python with exactly the old baseline op/order:
+  `F.log_softmax(logits.float(), -1)`, then
+  `torch.rand_like(logp_all).clamp_(1e-20, 1.0)`, then
+  `(logp_all - torch.log(-torch.log(u))).argmax(-1)`, all still inside the same autocast
+  context. Thus compiled random lowering cannot shift draws; the RNG state after a call
+  matches `act_and_value` for the same input/seed (tested bitwise on CPU eager vs eager).
+  If `compile=False` it uses packed eager `actor_logits` + the same eager sampling. If the
+  model has no `actor_logits` (mocks/older callers) it falls back to the original
   `model.act_and_value({"q": q.float(), "kv": kv.float()})[0]` code path unchanged.
+  Compiled logits are expected to match eager within normal Inductor numeric tolerance, not
+  necessarily bitwise; action-stochastic sampling itself is outside the graph.
 - The trainer passes `compile=args.compile` and caches one `SnapshotActor` per live pool
   model in `snap_actors` (pruning entries no longer in the pool or current opponent), so
   static-shape compilation is amortized per snapshot instead of once per update.
@@ -124,7 +148,7 @@ for this piece alone is lower, +0.3-1.2%, because the research's R2 row also val
 packed/compiled reduction of opponent overhead). Combined with A and C the research's
 stage-1 estimate is **~+8-18% e2e** on L4 (plus larger on A100/T4 for the rollout fixes).
 
-## C. Reward stack zero-weight pruning (exact)
+## C. Reward stack zero-weight pruning (finite-value parity, zero-weight exact)
 
 Old `RewardStack` evaluated all 21 TOML terms every step through `raw_values` and only then
 multiplied by `weights`; at the start stage only 7 terms have non-zero weight (and 12-15 in
@@ -140,14 +164,29 @@ Patch C changes `python/rewards/stack.py`:
   (`True` for a known stage, `False` unknown) and updates the GPU tensor as before.
 - Per active-mask closures are cached: eager and compiled (`torch.compile(fn, dynamic=False)`
   when `compile()` was called), so switching stages compiles only a new mask and reuses the
-  same mask's graph. Warm paths evaluate `[t.value(ctx) for t in active_terms]` only; zero
-  weight terms are not called at all, not even their op chains/potential swaps.
+  same mask's graph. `self.terms` entry replacement is detected by object-identity signature
+  and clears/rebuilds the caches; replacing `self.weights` is detected by id/version and
+  clears caches on id change. Cache keys/invalidators are only active mask, term-object
+  identities and weights id/version: in-place mutation of a cached `Term`'s own fields/ops
+  (`reward`, `params`, `ops`, `potential`) or `.data` bypass of the weights version counter is
+  not detected and can leave cached closures/active mask stale. Rebuild a `Term`/stack (or
+  avoid `.data`) when changing those directly. Warm paths evaluate
+  `[t.value(ctx) for t in active_terms]` only; zero weight terms are not called at all, not
+  even their op chains/potential swaps.
 - Weighted total = `stack(active values) * weights.index_select(0, active_index)` summed
   over only active terms. The per-term mean row for the breakdown is computed per active
   term exactly as before (`weighted.mean(dim=(1, 2))`) and copied into a zero `[K]` vector at
-  the active indices, so breakdown labels are all `self.labels` in original order and
+  the active indices using the mean's own dtype (so fp16/bf16 weight tensors do not raise a
+  dtype mismatch), so breakdown labels are all `self.labels` in original order and
   zero-weight terms contribute exactly `0.0`. All-zero weights / zero-term stacks
   short-circuit to zero rewards and zero means without evaluating any term.
+- Parity scope: for finite-valued terms, active values/weights and per-term means are
+  identical to the old full evaluation up to floating-point reduction order; e.g. the
+  `outplay` stage total can differ by ~1.9e-6 absolute because summing only active terms
+  instead of zero-padded rows changes reduction grouping. Zero-weight terms are now skipped
+  entirely, so a zero-weight term that would have produced NaN/Inf (where old `raw * 0`
+  could leak NaN) no longer affects returns—an intentional exact-zero improvement. These
+  caveats plus the cache-mutation ones above are part of the validation gate below.
 - Existing API is retained: `weights` tensor, `terms`, `labels`, `stages`, `raw_values(ctx)`
   (still all-term unweighted `[K,N,2]`), `set_stage`, `step`, `__call__`, `compile`,
   `pop_breakdown`; `_step_eager` remains as the full-coverage eager reference. No new deps.
@@ -183,13 +222,14 @@ an eager-vs-graphed loss parity unit test and an L4 `--cudagraphs` A/B before en
 ## Validation done locally (CPU only) and what remains for Colab
 
 Local host: Windows, Python 3.11.9, `torch 2.15.0+cpu`, no CUDA. Validation was performed by
-copying the current pristine overlay (`813adab`) to temp directories inside the worktree,
-initializing each as a throwaway git repo (with `core.autocrlf=true`, matching the overlay),
-then running `git apply --check` and `git apply` for:
+copying the current pristine overlay (`ffdf56c`) to temp directories inside the worktree,
+initializing a single throwaway git copy per check (no recursion; with `core.autocrlf=true`,
+matching the overlay) and running `git apply --check` and `git apply` for:
 
-- standalone B on the clean overlay (passed);
-- the full series in order A -> B -> C (all three passed);
-- reverse A/B order B -> A -> C (all three passed).
+- standalone checks of A, B and C on the live overlay (all exit 0);
+- the full series in order A -> B -> C on a single temp copy (all passed);
+- reverse A/B order B -> A -> C was also checked in the prior revision and the non-conflicting
+  placement of A/B methods/tests is unchanged.
 
 On the patched copies:
 
@@ -197,21 +237,26 @@ On the patched copies:
   tests/test_train_d3.py tests/test_rewards.py` -> exit 0.
 - `python tests/test_train_d3.py` -> **12 tests OK** (all existing rollout/goal/mask/flag
   tests plus: fast critic-only parity vs reference, overflow fixed-K fallback, collect_final
-  false/missing-terminal shifted fallback, actor-only vs act_and_value same-RNG and
-  deterministic parity, packed actor-only path avoids full forward, fallback when
-  `act_only` absent, `forward_value` vs `value` for shared and split critic).
+  false/`None`/`{}`/missing-key shifted fallback, device-side overflow counter exact count,
+  SnapshotActor actor-logits-only vs act_and_value same-RNG state and deterministic parity,
+  packed actor-logits path avoids full forward, fallback when `actor_logits` absent,
+  `forward_value` vs `value` for shared and split critic).
 - Standalone B copy: `python tests/test_train_d3.py` -> **8 tests OK** (5 existing tests plus
   the 3 snapshot-actor tests).
-- `python tests/test_rewards.py -k StackTest -k LibraryTest` -> **20 tests OK** (existing
+- `python tests/test_rewards.py -k StackTest -k LibraryTest` -> **22 tests OK** (existing
   reward library/stack tests plus: pruned vs old full evaluation parity across stage
   settings and breakdown labels, zero-weight term not evaluated / live `weights` tensor and
-  stage edits, all-zero weight short-circuit). `StateSpecTest` is excluded locally only
+  stage edits, all-zero weight short-circuit, fp16/bf16 weight dtype safety, replacing
+  cached term entries). `StateSpecTest` is excluded locally only
   because the overlay lacks the `rlch` `python.rl_schema` module (a local import stub was
   used for the missing `rl_trainer`/`rl_profile`/`rl_profile_schedule`/`rl_schema` modules
   to make these CPU tests importable; the stubs are not part of the patches or branch).
-- Not run locally: any CUDA/GPU code, `torch.compile`/Inductor/SnapshotActor compiled graph
-  replay, `RewardStack.compile()` GPU graphs, real `StrikerNet` rollout timing, `nsys`, and
-  L4 e2e. No GPU pass is claimed.
+- CPU eager/compiled-wrapper parity: the snapshot test compiles `actor_logits` with
+  `torch.compile(..., dynamic=False, backend="eager")` and checks logits parity; actual
+  Inductor GPU graphs are not runnable here.
+- Not run locally: any CUDA/GPU code, TorchInductor GPU/SnapshotActor compiled graph replay,
+  compiled random-op lowering, `RewardStack.compile()` GPU graphs, real `StrikerNet` rollout
+  timing, `nsys`, and L4 e2e. No GPU pass is claimed.
 
 ### Colab validation / A-B gates before trusting the speedup
 
