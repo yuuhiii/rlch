@@ -61,6 +61,39 @@ def bench_loop(
   )
 
 
+def bench_mixed(soccar: str, n: int, iters: int, ticks: int) -> None:
+  modes = torch.arange(n, device="cuda") % 3 + 1
+  env = ext.Stepper1v1(soccar, n, 0, 42, modes=modes)
+  active = int((modes * 2).sum().item())
+  policy = (
+      torch.nn.Sequential(
+          torch.nn.Linear(env.obs_dim, 256),
+          torch.nn.SiLU(),
+          torch.nn.Linear(256, 256),
+          torch.nn.SiLU(),
+          torch.nn.Linear(256, 8 * env.num_cars),
+          torch.nn.Tanh(),
+      )
+      .cuda()
+      .eval()
+  )
+  with torch.inference_mode():
+    for warm in (True, False):
+      if not warm:
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+      for _ in range(10 if warm else iters):
+        act = policy(env.export_obs(False)).view(n, env.num_cars, 8)
+        env.step(act.contiguous(), ticks)
+    torch.cuda.synchronize()
+    dt = time.perf_counter() - t0
+  print(
+      f"[RL loop fp32 mixed 1v1/2v2/3v3 export_obs] N={n} "
+      f"agent_steps/s={(active * iters) / dt:,.0f} "
+      f"env_steps/s={(n * iters) / dt:,.0f}"
+  )
+
+
 if __name__ == "__main__":
   soccar = sys.argv[1] if len(sys.argv) > 1 else "collision_meshes/soccar"
   for n in [1024, 4096, 16384]:
@@ -69,3 +102,5 @@ if __name__ == "__main__":
     bench_loop(soccar, n, 200, 8, 1, 1, True)
   for nb, no in [(2, 2), (3, 3)]:
     bench_loop(soccar, 8192, 200, 8, nb, no, True)
+  for n in [1024, 4096, 16384, 32768]:
+    bench_mixed(soccar, n, 200, 8)
