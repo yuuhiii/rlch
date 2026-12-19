@@ -14,6 +14,7 @@
 #include "rsc/broadphase.h"
 #include "rsc/cmf.h"
 #include "rsc/grid_bp.h"
+#include "rsc/interior_box.h"
 
 namespace {
 
@@ -80,6 +81,8 @@ struct GeometryBuffers {
     shared.bp.static_hi = device_ptr<rsc::Vec3>(static_hi);
     shared.bp.quicksort_perm = device_ptr<uint8_t>(perm);
     shared.layout = device_ptr<rsc::pads::PadLayout>(layout);
+    rsc::env::fill_interior_boxes(shared, geom.tris.data(),
+                                  static_cast<int32_t>(geom.tris.size()));
   }
 };
 
@@ -530,6 +533,15 @@ private:
 } // namespace
 
 PYBIND11_MODULE(rocketsim_cuda_ext, m) {
+  m.def(
+      "set_warp_cold_max_count",
+      [](int32_t count) {
+        TORCH_CHECK(count >= 0, "warp cold max count must be >= 0");
+        rsc::env::warp_cold_max_count() = count;
+      },
+      py::arg("count"));
+  m.def("get_warp_cold_max_count",
+        []() { return rsc::env::warp_cold_max_count(); });
   py::class_<Stepper>(m, "Stepper")
       .def(py::init<const std::string &, int64_t, int64_t>(),
            py::arg("soccar_dir"), py::arg("num_envs"), py::arg("device") = 0)
