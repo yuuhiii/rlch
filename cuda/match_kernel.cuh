@@ -182,7 +182,7 @@ set_state_match_kernel(SoaBuffer state, const float *ball_in,
       const int32_t f = flags_in[i * stride + k];
       s.is_on_ground = (f & kFlagOnGround) != 0;
       s.has_jumped = (f & kFlagHasJumped) != 0;
-      s.has_double_jumped = (f & kFlagHasDoubleJumped) != 0;
+      s.set_double_jumped((f & kFlagHasDoubleJumped) != 0);
       s.has_flipped = (f & kFlagHasFlipped) != 0;
       s.is_flipping = (f & kFlagIsFlipping) != 0;
       s.is_jumping = (f & kFlagIsJumping) != 0;
@@ -250,8 +250,16 @@ subwarp_run_hot_ticks(const SoaBuffer &state, int32_t idx, const Shared &shared,
         sub_lane < num_cars ? soa_pads_check_car<C>(state, idx, my_car, shared,
                                                     sub_lane, llo | (lhi << 32))
                             : 0u;
-    subwarp_pads_post_tick<C>(state, idx, my_car, my_mask, h, num_cars,
-                              sub_lane, sub_base, sub_mask);
+    const uint32_t mlo = static_cast<uint32_t>(my_mask);
+    const uint32_t mhi = static_cast<uint32_t>(my_mask >> 32);
+    const uint32_t lock_nz =
+        __shfl_sync(sub_mask, h.locked_bits != 0u ? 1u : 0u, sub_base);
+    if (__any_sync(sub_mask, (mlo | mhi) != 0u) || lock_nz != 0u) {
+      HotArenaScalars h_tmp = h;
+      subwarp_pads_post_tick<C>(state, idx, my_car, my_mask, h_tmp, num_cars,
+                                sub_lane, sub_base, sub_mask);
+      h = h_tmp;
+    }
     if (sub_lane < num_cars && my_car.boost > pre_boost)
       ++my_pickup;
     if (sub_lane == 0)
@@ -381,8 +389,16 @@ __device__ inline int32_t subwarp_run_wall_ticks(
         sub_lane < num_cars ? soa_pads_check_car<C>(state, idx, my_car, shared,
                                                     sub_lane, llo | (lhi << 32))
                             : 0u;
-    subwarp_pads_post_tick<C>(state, idx, my_car, my_mask, h, num_cars,
-                              sub_lane, sub_base, sub_mask);
+    const uint32_t mlo = static_cast<uint32_t>(my_mask);
+    const uint32_t mhi = static_cast<uint32_t>(my_mask >> 32);
+    const uint32_t lock_nz =
+        __shfl_sync(sub_mask, h.locked_bits != 0u ? 1u : 0u, sub_base);
+    if (__any_sync(sub_mask, (mlo | mhi) != 0u) || lock_nz != 0u) {
+      HotArenaScalars h_tmp = h;
+      subwarp_pads_post_tick<C>(state, idx, my_car, my_mask, h_tmp, num_cars,
+                                sub_lane, sub_base, sub_mask);
+      h = h_tmp;
+    }
     if (sub_lane < num_cars && my_car.boost > pre_boost)
       ++my_pickup;
     if (sub_lane == 0)
@@ -511,8 +527,6 @@ cold_match_arena(SoaBuffer state, const float *controls, const Shared &shared,
   load_soa(state, idx, a);
   const int32_t num_blue = mode_num_blue(a.mode);
   const int32_t num_cars = mode_num_cars(a.mode);
-  for (int32_t k = 0; k < num_cars; ++k)
-    sync_car_wheel_dups(a.cars[k]);
   car::Controls ctrls[C];
   load_match_controls<C>(controls, idx, stride, num_cars, ctrls);
   const uint8_t saved = remaining[idx];
@@ -733,7 +747,7 @@ cudaError_t launch_match_step_t(SoaBuffer state, const float *controls,
   constexpr int32_t L = kHotLanes<C>;
   const int32_t hot_blocks =
       (count * L + kHotSubwarpBlockSize - 1) / kHotSubwarpBlockSize;
-  constexpr int32_t kHotBlocks = 10;
+  constexpr int32_t kHotBlocks = 14;
   static bool carveout_set = false;
   if (!carveout_set) {
     cudaFuncSetAttribute(step_match_hot_kernel<C, kHotBlocks>,

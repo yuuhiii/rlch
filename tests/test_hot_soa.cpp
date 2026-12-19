@@ -249,7 +249,7 @@ void check_hot_step(const ArenaMatch<C> &a, const rsc::car::Controls *ctrls,
   ++n.checked;
   n.partial += ref_done < kTicks ? 1 : 0;
   for (int32_t k = 0; k < num_cars; ++k)
-    n.flipping += ref.cars[k].is_flipping || ref.cars[k].is_auto_flipping;
+    n.flipping += ref.cars[k].is_flipping || ref.cars[k].is_auto_flipping();
   if (ref_done > 0 &&
       !hot_matches_cold<C>(a, ref, ctrls, sh, num_cars, ref_done)) {
     if (n.cold_failed < 5)

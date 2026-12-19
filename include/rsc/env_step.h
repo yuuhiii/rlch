@@ -268,6 +268,8 @@ RSC_HD inline bool car_aabb_world_contact_free(Vec3 alo, Vec3 ahi,
   if (interior_contains(sh.car_free, lo, hi))
     return true;
   const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
+  if (car::flat_plane_for_ray(sh.arena, lo - eps, hi + eps) >= 0)
+    return true;
   bool hit = false;
   if (for_grid_aabb_any(
           sh.arena.grid, lo, hi,
@@ -347,6 +349,9 @@ RSC_HD inline bool car_obb_world_contact_free(const car::State &c, Vec3 center,
   const Vec3 lo = alo - pad;
   const Vec3 hi = ahi + pad;
   if (interior_contains(sh.car_free, lo, hi))
+    return true;
+  const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
+  if (car::flat_plane_for_ray(sh.arena, lo - eps, hi + eps) >= 0)
     return true;
   bool hit = false;
   if (for_grid_aabb_any(
@@ -708,7 +713,7 @@ RSC_HD inline int32_t encode_car_flags(const car::State &c) {
     f |= kFlagOnGround;
   if (c.has_jumped)
     f |= kFlagHasJumped;
-  if (c.has_double_jumped)
+  if (c.has_double_jumped())
     f |= kFlagHasDoubleJumped;
   if (c.has_flipped)
     f |= kFlagHasFlipped;

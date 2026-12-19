@@ -70,12 +70,8 @@ RSC_HD inline void update_drive_forces(State &s, const Controls &c,
   }
   if (contacts < 3)
     speed_scale /= 4.f;
-  const float engine_force = engine * (kThrottleTorque * kUuToBt) * speed_scale;
-  const float brake_force = brake * (kBrakeTorque * kUuToBt);
-  for (int i = 0; i < 4; ++i) {
-    s.wheels[i].engine_force = engine_force;
-    s.wheels[i].brake = brake_force;
-  }
+  s.engine_force = engine * (kThrottleTorque * kUuToBt) * speed_scale;
+  s.brake = brake * (kBrakeTorque * kUuToBt);
 }
 
 RSC_HD inline void update_steering(State &s, const Controls &c, float abs_fwd) {
@@ -83,9 +79,7 @@ RSC_HD inline void update_steering(State &s, const Controls &c, float abs_fwd) {
   if (s.handbrake_val != 0.f) {
     angle += (powerslide_steer_angle(abs_fwd) - angle) * s.handbrake_val;
   }
-  angle *= c.steer;
-  s.wheels[0].steer_angle = angle;
-  s.wheels[1].steer_angle = angle;
+  s.steer_angle = angle * c.steer;
 }
 
 RSC_HD inline void update_single_wheel_friction(State &s, Wheel &w,
@@ -199,19 +193,19 @@ RSC_HD inline void update_auto_flip(State &s, bool pressed, float dt) {
     const float abs_roll = abs_f(roll);
     if (abs_roll > kAutoFlipRollThreshold) {
       s.auto_flip_timer = kAutoFlipTime * (abs_roll / kPi);
-      s.auto_flip_torque_scale = roll > 0.f ? 1.f : -1.f;
-      s.is_auto_flipping = true;
+      s.set_auto_flip(roll > 0.f ? 1 : -1);
       s.vel += (-up(s)) * kAutoFlipImpulse * kUuToBt * kMass * kInvMass;
     }
   }
-  if (!s.is_auto_flipping)
+  if (!s.is_auto_flipping())
     return;
   if (s.auto_flip_timer <= 0.f) {
-    s.is_auto_flipping = false;
+    s.set_auto_flip(0);
     s.auto_flip_timer = 0.f;
     return;
   }
-  s.ang_vel += forward(s) * kAutoFlipTorque * s.auto_flip_torque_scale * dt;
+  s.ang_vel +=
+      forward(s) * kAutoFlipTorque * s.auto_flip_torque_scale() * dt;
   s.auto_flip_timer -= dt;
 }
 
@@ -237,7 +231,7 @@ RSC_HD inline void pre_tick_after_wheels(State &s, Controls in,
                                          Forces &f) {
   const Controls c = clamp_controls(in);
   const Vec3 inertia = local_inertia(cfg);
-  const bool pressed = c.jump && !s.last_jump;
+  const bool pressed = c.jump && !s.last_jump();
   const int contacts = count_contacts(fs);
   s.is_on_ground = contacts >= 3;
   const float fwd_uu = dot(s.vel, forward(s)) * kBtToUu;
@@ -262,7 +256,7 @@ RSC_HD inline void pre_tick_after_wheels(State &s, Controls in,
     s.car_contact_cooldown =
         s.car_contact_cooldown > dt ? s.car_contact_cooldown - dt : 0.f;
   }
-  s.last_jump = c.jump;
+  s.set_last_jump(c.jump);
 }
 
 RSC_HD inline void pre_tick(State &s, Controls in, const Config &cfg,
@@ -272,8 +266,8 @@ RSC_HD inline void pre_tick(State &s, Controls in, const Config &cfg,
                             int32_t num_cars = 0) {
   const Controls c = clamp_controls(in);
   const Vec3 inertia = local_inertia(cfg);
-  const float front_c = std::cos(s.wheels[0].steer_angle);
-  const float front_s = std::sin(s.wheels[0].steer_angle);
+  const float front_c = std::cos(s.steer_angle);
+  const float front_s = std::sin(s.steer_angle);
   const float fwd_uu = dot(s.vel, forward(s)) * kBtToUu;
   update_handbrake(s, c, dt);
   const float real_throttle = (c.boost && s.boost > 0.f) ? 1.f : c.throttle;
@@ -323,7 +317,7 @@ RSC_HD inline void pre_tick(State &s, Controls in, const Config &cfg,
       fric_dang += world_inv_inertia_apply(s.basis, inertia, cross(rel, imp));
     }
   }
-  const bool pressed = c.jump && !s.last_jump;
+  const bool pressed = c.jump && !s.last_jump();
   s.is_on_ground = contacts >= 3;
   update_drive_forces(s, c, real_throttle, contacts, fwd_uu);
   update_steering(s, c, abs_f(fwd_uu));
@@ -353,7 +347,7 @@ RSC_HD inline void pre_tick(State &s, Controls in, const Config &cfg,
     s.car_contact_cooldown =
         s.car_contact_cooldown > dt ? s.car_contact_cooldown - dt : 0.f;
   }
-  s.last_jump = c.jump;
+  s.set_last_jump(c.jump);
 }
 
 RSC_HD inline void integrate_free(State &s, const Config &cfg, Forces &f,

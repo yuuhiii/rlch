@@ -74,13 +74,17 @@ struct Config {
 };
 
 struct Wheel {
-  float steer_angle = 0.f;
-  float engine_force = 0.f;
-  float brake = 0.f;
   float lat_friction = 0.f;
   float long_friction = 0.f;
   float extra_pushback = 0.f;
 };
+
+constexpr uint8_t kCarAuxDoubleJumped = 1u << 0;
+constexpr uint8_t kCarAuxBoosting = 1u << 1;
+constexpr uint8_t kCarAuxLastJump = 1u << 2;
+constexpr uint8_t kCarAuxAutoFlipPos = 1u << 3;
+constexpr uint8_t kCarAuxAutoFlipNeg = 1u << 4;
+constexpr uint8_t kCarAuxAutoFlipMask = kCarAuxAutoFlipPos | kCarAuxAutoFlipNeg;
 
 struct WheelFrame {
   bool contact = false;
@@ -104,21 +108,6 @@ struct State {
   Vec3 vel;
   Vec3 ang_vel;
   Mat3 basis;
-  bool is_on_ground = false;
-  bool has_jumped = false;
-  bool has_double_jumped = false;
-  bool has_flipped = false;
-  bool is_flipping = false;
-  bool is_jumping = false;
-  bool is_boosting = false;
-  bool is_supersonic = false;
-  bool is_auto_flipping = false;
-  bool world_contact = false;
-  Vec3 world_normal;
-  float auto_flip_timer = 0.f;
-  float auto_flip_torque_scale = 0.f;
-  bool last_jump = false;
-  Vec3 flip_rel_torque;
   float jump_time = 0.f;
   float flip_time = 0.f;
   float air_time = 0.f;
@@ -128,13 +117,65 @@ struct State {
   float boosting_time = 0.f;
   float supersonic_time = 0.f;
   float handbrake_val = 0.f;
-  uint32_t last_extra_tick = 0xFFFFFFFFu;
-  bool is_demoed = false;
-  float demo_respawn_timer = 0.f;
-  uint32_t car_contact_id = 0xFFFFFFFFu;
   float car_contact_cooldown = 0.f;
+  float steer_angle = 0.f;
+  float engine_force = 0.f;
+  float brake = 0.f;
   Wheel wheels[4];
+  bool is_on_ground = false;
+  bool has_jumped = false;
+  bool has_flipped = false;
+  bool is_flipping = false;
+  bool is_jumping = false;
+  bool is_supersonic = false;
+  bool world_contact = false;
+  uint8_t aux_flags = 0u;
+  Vec3 world_normal;
+  Vec3 flip_rel_torque;
+  float auto_flip_timer = 0.f;
+  uint32_t last_extra_tick = 0xFFFFFFFFu;
+  float demo_respawn_timer = 0.f;
+  bool is_demoed = false;
+  int8_t car_contact_id = -1;
+
+  RSC_HD bool has_double_jumped() const {
+    return (aux_flags & kCarAuxDoubleJumped) != 0u;
+  }
+  RSC_HD void set_double_jumped(bool v) {
+    aux_flags = v ? static_cast<uint8_t>(aux_flags | kCarAuxDoubleJumped)
+                  : static_cast<uint8_t>(aux_flags & ~kCarAuxDoubleJumped);
+  }
+  RSC_HD bool is_boosting() const {
+    return (aux_flags & kCarAuxBoosting) != 0u;
+  }
+  RSC_HD void set_boosting(bool v) {
+    aux_flags = v ? static_cast<uint8_t>(aux_flags | kCarAuxBoosting)
+                  : static_cast<uint8_t>(aux_flags & ~kCarAuxBoosting);
+  }
+  RSC_HD bool last_jump() const { return (aux_flags & kCarAuxLastJump) != 0u; }
+  RSC_HD void set_last_jump(bool v) {
+    aux_flags = v ? static_cast<uint8_t>(aux_flags | kCarAuxLastJump)
+                  : static_cast<uint8_t>(aux_flags & ~kCarAuxLastJump);
+  }
+  RSC_HD bool is_auto_flipping() const {
+    return (aux_flags & kCarAuxAutoFlipMask) != 0u;
+  }
+  RSC_HD float auto_flip_torque_scale() const {
+    if ((aux_flags & kCarAuxAutoFlipPos) != 0u)
+      return 1.f;
+    if ((aux_flags & kCarAuxAutoFlipNeg) != 0u)
+      return -1.f;
+    return 0.f;
+  }
+  RSC_HD void set_auto_flip(int8_t dir) {
+    const uint8_t base = static_cast<uint8_t>(aux_flags & ~kCarAuxAutoFlipMask);
+    aux_flags = dir > 0 ? static_cast<uint8_t>(base | kCarAuxAutoFlipPos)
+                        : (dir < 0 ? static_cast<uint8_t>(base | kCarAuxAutoFlipNeg)
+                                   : base);
+  }
 };
+
+static_assert(sizeof(State) == 220, "car::State must stay 55 words (220 B)");
 
 struct Forces {
   Vec3 force;
