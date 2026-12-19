@@ -83,7 +83,7 @@ Fixed limits in `rl_spec.h`: `kMaxObsOutputs = 8`, `kMaxSections = 16`,
 `kMaxTokens = 64`, `kMaxFeaturesPerToken = 128`, `kMaxScalarFeatures = 128`,
 `kMaxRewardTerms = 24`, `kMaxRewardParams = 8`, `kMaxRewardConditions = 4`,
 `kMaxResetScenarios = 8`, `kMaxResetParams = 16`, `kMaxHistorySlots = 16`,
-`kMaxActionTableRows = 512`, `kMaxPrevActionLags = 4`, `kActionWidth = 8`,
+`kMaxActionTableRows = 1024`, `kMaxPrevActionLags = 4`, `kActionWidth = 8`,
 `kMaxPlayers = 2`, `kMaxPaddedCarSlots = 8`, `kNumBoostPads = 34`,
 `kMaxTicksPerStep = 255`. Device code uses float/32-bit words, fixed arrays,
 no dynamic allocation, and no recursion.

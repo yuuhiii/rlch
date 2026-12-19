@@ -847,7 +847,7 @@ std::expected<void, SpecError> validate_action_spec(const ActionSpec& spec) {
   }
   if (spec.rows < 1 || spec.rows > kMaxActionTableRows) {
     return make_error(SpecErrorCode::kActionRowsOutOfRange, "action.rows",
-                      "discrete action rows must be in [1, 512]");
+                      "discrete action rows must be in [1, 1024]");
   }
   return {};
 }
