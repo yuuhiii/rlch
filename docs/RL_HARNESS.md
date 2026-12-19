@@ -227,6 +227,11 @@ host bits. Term-specific support in lowering/evaluation:
 | `invert_condition` (`1<<18`) | `kBoostPickup` (requires an active non-`kAlways` condition), `kBoostBurnPenalty`, `kZonePosition` (with required `own_half|goal_side`), `kSlowBallWhiff`, `kEventCount` only together with `event_edge`, and `kDistanceCondition` | Sets device `kRewardInvertCondition`: flips above/below or condition polarity (pickup height/speed and the listed predicates; strict/equal comparator semantics follow the device evaluators). Rejected for touch, action cost, state delta, non-edge event count, goal/velocity/constant, and `kBoostPickup` without a condition. |
 | `touch_snapshot` (`1<<19`) | `kTouchEvent` only (valid with base, aerial, or backboard touch modifier combinations) | Sets device `kRewardTouchSnapshot`: the touch reward uses the current snapshot ball position/velocity/height instead of the accumulated first/max-height `StepAccum` touch state. Without this bit, touch terms use the decision-step touch event snapshot when `touch_state_mask` has the seat bit. |
 
+`kPlayerToBall` (host 12, device 13) takes no modifiers; `params[0]` is the
+mode (`0` = signed car velocity along the car-to-ball direction, `1` = car
+speed magnitude) and `params[1]` is a positive scale divisor. Both seats use
+their own car, so the term needs no team orientation.
+
 `kBoostBurnPenalty` accepts only `modifier_mask` bits `kRewardModBoostBurn`
 (optional) and `invert_condition`; `params[0]` is the distance threshold
 (`>= 0`) and `params[1]` is the axis code: `0` = default Y, `1` = X, `2` = Y,

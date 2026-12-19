@@ -521,6 +521,7 @@ RewardKind parse_reward_kind(py::handle obj, const std::string& path) {
       {RewardKind::kDistanceCondition, "distance_condition",
        "kDistanceCondition"},
       {RewardKind::kConstant, "constant", "kConstant"},
+      {RewardKind::kPlayerToBall, "player_to_ball", "kPlayerToBall"},
       {RewardKind::kActionCost, "action_cost", "kActionCost"}};
   return schema_enum(obj, path, "RewardKind", kChoices);
 }

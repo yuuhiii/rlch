@@ -72,7 +72,8 @@ enum RewardKind : uint32_t {
   kRewardDistanceCondition = 10,
   kRewardActionCost = 11,
   kRewardConstant = 12,
-  kRewardKindCount = 13,
+  kRewardPlayerToBall = 13,
+  kRewardKindCount = 14,
 };
 
 enum RewardFlagBits : uint32_t {
@@ -184,6 +185,10 @@ constexpr uint32_t kDistanceComparatorParam = 1;
 constexpr uint32_t kDistanceSelectorParam = 2;
 constexpr uint32_t kActionComponentParam = 0;
 constexpr uint32_t kActionDeadzoneParam = 1;
+constexpr uint32_t kPlayerBallModeParam = 0;
+constexpr uint32_t kPlayerBallScaleParam = 1;
+constexpr uint32_t kPlayerBallVelocity = 0;
+constexpr uint32_t kPlayerBallSpeed = 1;
 
 struct RewardTerm {
   uint32_t kind;
@@ -393,6 +398,12 @@ RSC_HD inline bool rl_action_term_valid(const RewardTerm& term) {
          term.p[kActionDeadzoneParam] >= 0.f;
 }
 
+RSC_HD inline bool rl_player_ball_term_valid(const RewardTerm& term) {
+  if (!rl_flags_allowed(term, kRewardTargetFlags)) return false;
+  return rl_valid_param_uint(term.p[kPlayerBallModeParam], 1u) &&
+         term.p[kPlayerBallScaleParam] > 0.f;
+}
+
 RSC_HD inline bool reward_term_valid(const RewardTerm& term) {
   if (!rl_target_flags_valid(term)) return false;
   switch (term.kind) {
@@ -421,6 +432,8 @@ RSC_HD inline bool reward_term_valid(const RewardTerm& term) {
       return rl_distance_term_valid(term);
     case kRewardActionCost:
       return rl_action_term_valid(term);
+    case kRewardPlayerToBall:
+      return rl_player_ball_term_valid(term);
     default:
       return false;
   }
@@ -754,6 +767,28 @@ RSC_HD inline float rl_action_player(const RewardTerm& term,
   return value;
 }
 
+RSC_HD inline float rl_player_ball_player(const RewardTerm& term,
+                                         const RewardSnapshot& snapshot,
+                                         uint32_t player) {
+  uint32_t mode = 0u;
+  rl_param_uint(term.p[kPlayerBallModeParam], 1u, mode);
+  const RlCarObs& car = snapshot.cars[player];
+  float value = 0.f;
+  if (mode == kPlayerBallSpeed) {
+    value = std::sqrt(car.vel[0] * car.vel[0] + car.vel[1] * car.vel[1] +
+                      car.vel[2] * car.vel[2]);
+  } else {
+    const float dx = snapshot.ball.pos[0] - car.pos[0];
+    const float dy = snapshot.ball.pos[1] - car.pos[1];
+    const float dz = snapshot.ball.pos[2] - car.pos[2];
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dist > 1e-3f) {
+      value = (car.vel[0] * dx + car.vel[1] * dy + car.vel[2] * dz) / dist;
+    }
+  }
+  return value / term.p[kPlayerBallScaleParam];
+}
+
 RSC_HD inline void rl_eval_term(const RewardTerm& term,
                                 const RewardSnapshot& snapshot, float raw[2]) {
   raw[0] = 0.f;
@@ -812,6 +847,9 @@ RSC_HD inline void rl_eval_term(const RewardTerm& term,
   } else if (term.kind == kRewardConstant) {
     raw[0] = 1.f;
     raw[1] = 1.f;
+  } else if (term.kind == kRewardPlayerToBall) {
+    raw[0] = rl_player_ball_player(term, snapshot, 0u);
+    raw[1] = rl_player_ball_player(term, snapshot, 1u);
   }
 }
 

@@ -307,6 +307,7 @@ _ENUMS: dict[str, tuple[tuple[str, str, int], ...]] = {
         ("distance_condition", "kDistanceCondition", 9),
         ("constant", "kConstant", 10),
         ("action_cost", "kActionCost", 11),
+        ("player_to_ball", "kPlayerToBall", 12),
     ),
     "RewardTarget": (
         ("blue", "kBlue", 0),

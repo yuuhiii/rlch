@@ -770,6 +770,41 @@ void test_event_delta_distance_action() {
   distance.params[1] = 4.f;
   auto bad_distance = lower_reward_spec(make_term_spec(distance));
   check(!bad_distance.has_value(), "distance bad comparator rejected");
+  RewardTerm to_ball = make_reward_term(RewardKind::kPlayerToBall,
+                                        RewardTarget::kBoth, 2.f);
+  to_ball.params[0] = static_cast<float>(reward::kPlayerBallVelocity);
+  to_ball.params[1] = 1000.f;
+  auto to_ball_cfg = lower_reward_spec(make_term_spec(to_ball));
+  check(to_ball_cfg.has_value(), "player-to-ball lowers");
+  if (to_ball_cfg) {
+    reward::RewardSnapshot snap{};
+    snap.ball.pos[1] = 1000.f;
+    snap.cars[0].vel[1] = 500.f;
+    snap.cars[1].pos[1] = 2000.f;
+    snap.cars[1].vel[0] = 300.f;
+    snap.cars[1].vel[1] = 400.f;
+    const Pair p = eval(*to_ball_cfg, snap);
+    near(p.blue, 1.f, 1e-6f, "player-to-ball closing velocity");
+    near(p.orange, -0.8f, 1e-6f, "player-to-ball moving away is negative");
+  }
+  to_ball.params[0] = static_cast<float>(reward::kPlayerBallSpeed);
+  auto speed_cfg = lower_reward_spec(make_term_spec(to_ball));
+  check(speed_cfg.has_value(), "player speed lowers");
+  if (speed_cfg) {
+    reward::RewardSnapshot snap{};
+    snap.cars[1].vel[0] = 300.f;
+    snap.cars[1].vel[1] = 400.f;
+    const Pair p = eval(*speed_cfg, snap);
+    near(p.blue, 0.f, 0.f, "player speed at rest");
+    near(p.orange, 1.f, 1e-6f, "player speed magnitude");
+  }
+  to_ball.params[0] = 2.f;
+  check(!lower_reward_spec(make_term_spec(to_ball)).has_value(),
+        "player-to-ball bad mode rejected");
+  to_ball.params[0] = 0.f;
+  to_ball.params[1] = 0.f;
+  check(!lower_reward_spec(make_term_spec(to_ball)).has_value(),
+        "player-to-ball zero scale rejected");
   RewardTerm action =
       make_reward_term(RewardKind::kActionCost, RewardTarget::kBoth, -2.f);
   action.params[0] = 4.f;

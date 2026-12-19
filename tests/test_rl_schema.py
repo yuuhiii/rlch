@@ -569,7 +569,7 @@ class SchemaBuilderTests(unittest.TestCase):
 
     def test_enum_tables_are_complete_and_contiguous(self):
         self.assertEqual(len(rs._ENUMS["ObsProperty"]), 67)
-        self.assertEqual(len(rs._ENUMS["RewardKind"]), 12)
+        self.assertEqual(len(rs._ENUMS["RewardKind"]), 13)
         self.assertEqual(len(rs._ENUMS["ObsSource"]), 8)
         for name, table in rs._ENUMS.items():
             values = [entry[2] for entry in table]
