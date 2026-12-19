@@ -22,7 +22,8 @@ cudaError_t launch_match_step_t(SoaBuffer state, const float *controls,
                                 const Shared &shared, unsigned long long *stats,
                                 const StepScratch &scratch, int32_t num_cars,
                                 int32_t count, int32_t ticks,
-                                cudaStream_t stream);
+                                cudaStream_t stream, float *obs_out = nullptr,
+                                uint16_t *obs_out_f16 = nullptr);
 
 template <int32_t C>
 cudaError_t

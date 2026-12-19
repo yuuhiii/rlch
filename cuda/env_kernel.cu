@@ -167,18 +167,21 @@ cudaError_t launch_set_state_match(SoaBuffer state, const float *ball_in,
 cudaError_t launch_step_match(SoaBuffer state, const float *controls,
                               const Shared &shared, unsigned long long *stats,
                               const StepScratch &scratch, int32_t num_cars,
-                              int32_t count, int32_t ticks,
-                              cudaStream_t stream) {
+                              int32_t count, int32_t ticks, cudaStream_t stream,
+                              float *obs_out, uint16_t *obs_out_f16) {
   switch (match_bucket_cap(num_cars)) {
   case 2:
     return launch_match_step_t<2>(state, controls, shared, stats, scratch,
-                                  num_cars, count, ticks, stream);
+                                  num_cars, count, ticks, stream, obs_out,
+                                  obs_out_f16);
   case 4:
     return launch_match_step_t<4>(state, controls, shared, stats, scratch,
-                                  num_cars, count, ticks, stream);
+                                  num_cars, count, ticks, stream, obs_out,
+                                  obs_out_f16);
   default:
     return launch_match_step_t<6>(state, controls, shared, stats, scratch,
-                                  num_cars, count, ticks, stream);
+                                  num_cars, count, ticks, stream, obs_out,
+                                  obs_out_f16);
   }
 }
 

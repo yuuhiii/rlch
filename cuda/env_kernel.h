@@ -106,8 +106,9 @@ cudaError_t launch_set_state_match(SoaBuffer state, const float *ball_in,
 cudaError_t launch_step_match(SoaBuffer state, const float *controls,
                               const Shared &shared, unsigned long long *stats,
                               const StepScratch &scratch, int32_t num_cars,
-                              int32_t count, int32_t ticks,
-                              cudaStream_t stream);
+                              int32_t count, int32_t ticks, cudaStream_t stream,
+                              float *obs_out = nullptr,
+                              uint16_t *obs_out_f16 = nullptr);
 
 cudaError_t launch_export_match(const SoaBuffer state, int32_t num_cars,
                                 float *ball_out, float *cars_out,
