@@ -98,9 +98,11 @@ namespace rsc::rl {
 //                 indices. Both dtypes are staged into separate persistent
 //                 buffers and decode through their matching launcher.
 //     ticks defaults to the constructor ticks; values must be in [1, 255].
-//     The action upload (and rl_state snapshot when collect_final_obs is
-//     enabled) runs on the current stream before the graph launch. Discrete
-//     action decoding is part of the captured graph. Returns a dict with keys
+//     The action upload runs on the current stream before the graph launch.
+//     When collect_final_obs is enabled, the finalize kernel snapshots each
+//     done row's RL state into the terminal buffer before resetting it, so no
+//     per-step full-state D2D copy is needed. Discrete action decoding is part
+//     of the captured graph. Returns a dict with keys
 //     "obs" (dict name -> tensor), "rewards", "terminated", "truncated",
 //     "done". All returned tensors are persistent member views.
 //   pop_stats()
