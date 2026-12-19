@@ -216,18 +216,19 @@ __device__ inline car::Controls load_car_control(const float *controls,
 template <int32_t C>
 __device__ inline int32_t
 subwarp_run_hot_ticks(const SoaBuffer &state, int32_t idx, const Shared &shared,
-                      car::State &my_car, const car::Controls &my_ctrl,
-                      ball::BallState &ball, HotArenaScalars &h,
-                      int32_t &my_pickup, int32_t num_cars, int32_t ticks,
-                      int32_t sub_lane, int32_t sub_base, unsigned sub_mask,
-                      HotProbe &bail_reason) {
+                      car::HotCar &my_car, float &af_timer,
+                      const car::Controls &my_ctrl, ball::BallState &ball,
+                      HotArenaScalars &h, int32_t &my_pickup, int32_t num_cars,
+                      int32_t ticks, int32_t sub_lane, int32_t sub_base,
+                      unsigned sub_mask, HotProbe &bail_reason) {
   int32_t done = 0;
   bail_reason = kHotFree;
   for (; done < ticks; ++done) {
     if (done > 0) {
       bool wf = true;
-      const HotProbe p = subwarp_hot_classify<C>(
-          my_car, ball, shared, num_cars, sub_lane, sub_base, sub_mask, wf);
+      const HotProbe p = subwarp_hot_classify_ext<C>(
+          my_car, false, ball, shared, num_cars, sub_lane, sub_base, sub_mask,
+          wf);
       if (p != kHotFree) {
         bail_reason = p;
         break;
@@ -238,8 +239,15 @@ subwarp_run_hot_ticks(const SoaBuffer &state, int32_t idx, const Shared &shared,
       h.rng_state = xorshift32(h.rng_state);
     }
     const float pre_boost = my_car.boost;
-    if (sub_lane < num_cars)
-      hot_car_tick(my_car, my_ctrl, shared);
+    if (sub_lane < num_cars) {
+      Vec3 wn{};
+      if (done == 0 && my_car.world_contact) {
+        wn = load_soa_vec3_at(state, idx,
+                              soa_car_base<C>(sub_lane) +
+                                  offsetof(car::State, world_normal));
+      }
+      hot_car_tick_fast(my_car, my_ctrl, shared, wn, af_timer);
+    }
     if (sub_lane == 0)
       hot_ball_tick(ball, h.goal, shared);
     const uint64_t llo =
@@ -247,17 +255,18 @@ subwarp_run_hot_ticks(const SoaBuffer &state, int32_t idx, const Shared &shared,
     const uint64_t lhi = __shfl_sync(
         sub_mask, static_cast<uint32_t>(h.locked_bits >> 32), sub_base);
     const uint64_t my_mask =
-        sub_lane < num_cars ? soa_pads_check_car<C>(state, idx, my_car, shared,
-                                                    sub_lane, llo | (lhi << 32))
-                            : 0u;
+        sub_lane < num_cars
+            ? soa_pads_check_car_active<C>(state, idx, my_car, shared, sub_lane,
+                                           llo | (lhi << 32))
+            : 0u;
     const uint32_t mlo = static_cast<uint32_t>(my_mask);
     const uint32_t mhi = static_cast<uint32_t>(my_mask >> 32);
     const uint32_t lock_nz =
         __shfl_sync(sub_mask, h.locked_bits != 0u ? 1u : 0u, sub_base);
     if (__any_sync(sub_mask, (mlo | mhi) != 0u) || lock_nz != 0u) {
       HotArenaScalars h_tmp = h;
-      subwarp_pads_post_tick<C>(state, idx, my_car, my_mask, h_tmp, num_cars,
-                                sub_lane, sub_base, sub_mask);
+      subwarp_pads_post_tick<C>(state, idx, my_car.boost, my_mask, h_tmp,
+                                num_cars, sub_lane, sub_base, sub_mask);
       h = h_tmp;
     }
     if (sub_lane < num_cars && my_car.boost > pre_boost)
@@ -277,7 +286,7 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
                           uint8_t *remaining, int32_t stride, int32_t count,
                           int32_t ticks, float *obs_out,
                           uint16_t *obs_out_f16) {
-  static_assert(alignof(car::State) <= 4);
+  static_assert(alignof(car::HotCar) <= 4);
   static_assert((kHotSubwarpBlockSize & 31) == 0);
   __shared__ uint32_t smem_cars[kHotSubwarpBlockSize][kHotCarStrideWords];
   constexpr int32_t L = kHotLanes<C>;
@@ -296,12 +305,13 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
     const int32_t num_blue = mode_num_blue(mode);
     const int32_t num_cars = mode_num_cars(mode);
     ball::BallState ball{};
-    car::State &my_car = *reinterpret_cast<car::State *>(smem_cars[lane]);
+    car::HotCar &my_car = *reinterpret_cast<car::HotCar *>(smem_cars[threadIdx.x]);
     bool wf = true;
     const HotProbe probe =
-        ticks <= 255 ? subwarp_probe_classify<C>(state, env_idx, shared,
-                                                 num_cars, sub_lane, sub_base,
-                                                 sub_mask, ball, my_car, wf)
+        ticks <= 255 ? subwarp_probe_classify_hot<C>(state, env_idx, shared,
+                                                     num_cars, sub_lane,
+                                                     sub_base, sub_mask, ball,
+                                                     my_car, wf)
                      : kHotCold;
     if (probe != kHotFree) {
       if (sub_lane == 0) {
@@ -312,8 +322,10 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
     } else {
       car::Controls my_ctrl{};
       uint32_t load_conds = 0u;
+      float af_timer = 0.f;
       if (sub_lane < num_cars) {
-        load_conds = load_soa_car_hot<C>(state, env_idx, sub_lane, my_car);
+        load_conds =
+            load_soa_hot_car<C>(state, env_idx, sub_lane, my_car, af_timer);
         my_ctrl = load_car_control<C>(controls, env_idx, stride, sub_lane);
       }
       HotArenaScalars h;
@@ -322,13 +334,14 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
       int32_t my_pickup = 0;
       HotProbe bail = kHotFree;
       const int32_t done = subwarp_run_hot_ticks<C>(
-          state, env_idx, shared, my_car, my_ctrl, ball, h, my_pickup, num_cars,
-          ticks, sub_lane, sub_base, sub_mask, bail);
+          state, env_idx, shared, my_car, af_timer, my_ctrl, ball, h, my_pickup,
+          num_cars, ticks, sub_lane, sub_base, sub_mask, bail);
       if (done > 0) {
         const uint32_t store_conds =
             sub_lane < num_cars ? (load_conds | hot_cond_bits(my_car)) : 0u;
-        subwarp_commit_state<C>(state, env_idx, num_cars, ball, my_car,
-                                store_conds, h, my_pickup, sub_lane);
+        subwarp_commit_state_hot<C>(state, env_idx, num_cars, ball, my_car,
+                                    af_timer, store_conds, done, h, my_pickup,
+                                    sub_lane);
       }
       if (done == ticks) {
         subwarp_accumulate_stats<C>(h.goal, my_pickup, num_blue, num_cars,
@@ -395,8 +408,8 @@ __device__ inline int32_t subwarp_run_wall_ticks(
         __shfl_sync(sub_mask, h.locked_bits != 0u ? 1u : 0u, sub_base);
     if (__any_sync(sub_mask, (mlo | mhi) != 0u) || lock_nz != 0u) {
       HotArenaScalars h_tmp = h;
-      subwarp_pads_post_tick<C>(state, idx, my_car, my_mask, h_tmp, num_cars,
-                                sub_lane, sub_base, sub_mask);
+      subwarp_pads_post_tick<C>(state, idx, my_car.boost, my_mask, h_tmp,
+                                num_cars, sub_lane, sub_base, sub_mask);
       h = h_tmp;
     }
     if (sub_lane < num_cars && my_car.boost > pre_boost)
@@ -408,7 +421,7 @@ __device__ inline int32_t subwarp_run_wall_ticks(
 }
 
 template <int32_t C>
-__global__ void __launch_bounds__(kHotSubwarpBlockSize, kWallBlocksPerSm)
+__global__ void __launch_bounds__(kWallSubwarpBlockSize, kWallBlocksPerSm)
     step_match_wall_kernel(SoaBuffer state, const float *controls,
                            const __grid_constant__ Shared shared,
                            unsigned long long *stats, int32_t *active_count,
@@ -416,8 +429,8 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, kWallBlocksPerSm)
                            uint8_t *remaining, int32_t stride, int32_t ticks,
                            float *obs_out, uint16_t *obs_out_f16) {
   static_assert(alignof(car::State) <= 4);
-  static_assert((kHotSubwarpBlockSize & 31) == 0);
-  __shared__ uint32_t smem_cars[kHotSubwarpBlockSize][kHotCarStrideWords];
+  static_assert((kWallSubwarpBlockSize & 31) == 0);
+  __shared__ uint32_t smem_cars[kWallSubwarpBlockSize][kWallCarStrideWords];
   constexpr int32_t L = kHotLanes<C>;
   constexpr int32_t kEnvsPerWarp = 32 / L;
   const int32_t wall_count = active_count[kWallCountSlot];
@@ -747,7 +760,7 @@ cudaError_t launch_match_step_t(SoaBuffer state, const float *controls,
   constexpr int32_t L = kHotLanes<C>;
   const int32_t hot_blocks =
       (count * L + kHotSubwarpBlockSize - 1) / kHotSubwarpBlockSize;
-  constexpr int32_t kHotBlocks = 14;
+  constexpr int32_t kHotBlocks = 4;
   static bool carveout_set = false;
   if (!carveout_set) {
     cudaFuncSetAttribute(step_match_hot_kernel<C, kHotBlocks>,
@@ -767,8 +780,10 @@ cudaError_t launch_match_step_t(SoaBuffer state, const float *controls,
   if (err != cudaSuccess)
     return err;
   const int32_t sms = sm_count();
-  const int32_t wall_blocks = capped_blocks(hot_blocks, kWallBlocksPerSm, sms);
-  step_match_wall_kernel<C><<<wall_blocks, kHotSubwarpBlockSize, 0, stream>>>(
+  const int32_t wall_work =
+      (count * L + kWallSubwarpBlockSize - 1) / kWallSubwarpBlockSize;
+  const int32_t wall_blocks = capped_blocks(wall_work, kWallBlocksPerSm, sms);
+  step_match_wall_kernel<C><<<wall_blocks, kWallSubwarpBlockSize, 0, stream>>>(
       state, controls, shared, stats, scratch.active_count, scratch.wall_active,
       scratch.active, scratch.remaining, num_cars, ticks, obs_out, obs_out_f16);
   err = cudaGetLastError();

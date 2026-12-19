@@ -15,24 +15,27 @@ constexpr float kBilateralDamping = 0.2f;
 constexpr float kRollingFrictionScale = 113.73963f;
 constexpr float kFrictionScale = kMass / 3.f;
 
-RSC_HD inline Vec3 velocity_at(const State &s, Vec3 rel) {
+template <class Car>
+RSC_HD inline Vec3 velocity_at(const Car &s, Vec3 rel) {
   return s.vel + cross(s.ang_vel, rel);
 }
 
-RSC_HD inline void apply_impulse(State &s, Vec3 inertia, Vec3 impulse,
-                                 Vec3 rel) {
+template <class Car>
+RSC_HD inline void apply_impulse(Car &s, Vec3 inertia, Vec3 impulse, Vec3 rel) {
   s.vel += impulse * kInvMass;
   s.ang_vel += world_inv_inertia_apply(s.basis, inertia, cross(rel, impulse));
 }
 
-RSC_HD inline float impulse_denominator(const State &s, Vec3 inertia, Vec3 rel,
+template <class Car>
+RSC_HD inline float impulse_denominator(const Car &s, Vec3 inertia, Vec3 rel,
                                         Vec3 normal) {
   const Vec3 c0 = cross(rel, normal);
   const Vec3 vec = cross(world_inv_inertia_apply(s.basis, inertia, c0), rel);
   return kInvMass + dot(normal, vec);
 }
 
-RSC_HD inline float extra_pushback(const State &s, Vec3 inertia,
+template <class Car>
+RSC_HD inline float extra_pushback(const Car &s, Vec3 inertia,
                                    const WheelSpec &spec, const Wheel &w,
                                    const WheelFrame &fr) {
   const float up_dot = dot(fr.hard_point - fr.contact_point, up(s));
@@ -48,19 +51,22 @@ RSC_HD inline float extra_pushback(const State &s, Vec3 inertia,
   return (impulse < 0.f ? 0.f : impulse) / 4.f;
 }
 
-RSC_HD inline void wheel_frame(const State &s, const WheelSpec &spec, float c,
+template <class Car>
+RSC_HD inline void wheel_frame(const Car &s, const WheelSpec &spec, float c,
                                float sn, WheelFrame &fr) {
   fr.hard_point = s.pos + apply(s.basis, spec.connection);
   fr.lateral_dir = s.basis.c1 * c - s.basis.c0 * sn;
 }
 
-RSC_HD inline void wheel_frame(const State &s, const WheelSpec &spec, int i,
+template <class Car>
+RSC_HD inline void wheel_frame(const Car &s, const WheelSpec &spec, int i,
                                WheelFrame &fr) {
   const float a = i < 2 ? s.steer_angle : 0.f;
   wheel_frame(s, spec, std::cos(a), std::sin(a), fr);
 }
 
-RSC_HD inline void raycast_wheel(const State &s, const Config &cfg, int i,
+template <class Car>
+RSC_HD inline void raycast_wheel(const Car &s, const Config &cfg, int i,
                                  const ArenaView &arena, Wheel &w,
                                  WheelFrame &fr, const Vec3 *ball_pos = nullptr,
                                  const State *cars = nullptr,
@@ -102,14 +108,16 @@ RSC_HD inline void raycast_wheel(const State &s, const Config &cfg, int i,
       hit.is_static ? extra_pushback(s, local_inertia(cfg), spec, w, fr) : 0.f;
 }
 
-RSC_HD inline float body_diag_inv(const State &s, Vec3 inertia, Vec3 rel,
+template <class Car>
+RSC_HD inline float body_diag_inv(const Car &s, Vec3 inertia, Vec3 rel,
                                   Vec3 axis) {
   const Vec3 aj = apply_transposed(s.basis, cross(rel, axis));
   return kInvMass + aj.x * aj.x / inertia.x + aj.y * aj.y / inertia.y +
          aj.z * aj.z / inertia.z;
 }
 
-RSC_HD inline float bilateral_impulse(const State &s, Vec3 inertia, Vec3 point,
+template <class Car>
+RSC_HD inline float bilateral_impulse(const Car &s, Vec3 inertia, Vec3 point,
                                       Vec3 axis, const State *other = nullptr) {
   const Vec3 rel1 = point - s.pos;
   Vec3 v_rel = velocity_at(s, rel1);
@@ -128,7 +136,8 @@ RSC_HD inline Vec3 safe_normalized(Vec3 v) {
                                          : Vec3{1.f, 0.f, 0.f};
 }
 
-RSC_HD inline float rolling_friction(const State &s, const WheelFrame &fr,
+template <class Car>
+RSC_HD inline float rolling_friction(const Car &s, const WheelFrame &fr,
                                      Vec3 forward_dir,
                                      const State *other = nullptr) {
   if (s.engine_force != 0.f)
@@ -144,7 +153,8 @@ RSC_HD inline float rolling_friction(const State &s, const WheelFrame &fr,
   return v < -s.brake ? -s.brake : (v > s.brake ? s.brake : v);
 }
 
-RSC_HD inline void calc_friction_impulse(const State &s, Vec3 inertia,
+template <class Car>
+RSC_HD inline void calc_friction_impulse(const Car &s, Vec3 inertia,
                                          const Wheel &w, WheelFrame &fr,
                                          const State *other = nullptr) {
   if (!fr.contact) {

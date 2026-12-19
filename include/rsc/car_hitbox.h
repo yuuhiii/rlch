@@ -9,8 +9,8 @@ RSC_HD inline float abs_dot_row(Vec3 half, const Mat3& m, int row) {
          half.z * abs_f(at(m, row, 2));
 }
 
-RSC_HD inline void aabb(const State& s, const Config& cfg, Vec3& lo,
-                        Vec3& hi) {
+template <class Car>
+RSC_HD inline void aabb(const Car& s, const Config& cfg, Vec3& lo, Vec3& hi) {
   const BoxDims d = box_dims(cfg);
   const Vec3 half = d.core + Vec3{d.margin, d.margin, d.margin};
   const Vec3 offset = cfg.hitbox_offset * kUuToBt;

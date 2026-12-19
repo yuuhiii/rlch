@@ -97,7 +97,7 @@ struct HotSpan {
   bool load;
 };
 
-constexpr int32_t kHotSpanCount = 7;
+constexpr int32_t kHotSpanCount = 8;
 
 struct HotSpanTable {
   HotSpan s[kHotSpanCount];
@@ -117,14 +117,16 @@ RSC_HD constexpr HotSpanTable hot_spans() {
        true},
       {offsetof(S, basis), sizeof(car::Mat3), kHotAlways, false},
       {offsetof(S, jump_time),
-       offsetof(S, world_normal) - offsetof(S, jump_time), kHotAlways, true},
-      {offsetof(S, world_normal), sizeof(Vec3), kHotWorldContact, true},
+       offsetof(S, flip_rel_torque) - offsetof(S, jump_time), kHotAlways, true},
       {offsetof(S, flip_rel_torque), sizeof(Vec3), kHotFlipping, true},
+      {offsetof(S, world_normal), sizeof(Vec3), kHotWorldContact, true},
       {offsetof(S, auto_flip_timer), sizeof(float), kHotAutoFlip, true},
+      {offsetof(S, car_contact_cooldown), sizeof(float), kHotAlways, true},
   }};
 }
 
-RSC_HD inline uint32_t hot_cond_bits(const car::State &c) {
+template <class Car>
+RSC_HD inline uint32_t hot_cond_bits(const Car &c) {
   return (1u << kHotAlways) | (c.world_contact ? 1u << kHotWorldContact : 0u) |
          (c.is_auto_flipping() ? 1u << kHotAutoFlip : 0u) |
          (c.is_flipping ? 1u << kHotFlipping : 0u);
@@ -135,15 +137,17 @@ template <int32_t C> RSC_HD constexpr size_t soa_car_base(int32_t k) {
          static_cast<size_t>(k) * sizeof(car::State);
 }
 
+template <class Car>
 RSC_HD inline void load_hot_span(const SoaBuffer &s, int32_t idx, size_t base,
-                                 const HotSpan &sp, car::State &c) {
+                                 const HotSpan &sp, Car &c) {
   uint32_t *dst = reinterpret_cast<uint32_t *>(&c) + (sp.off >> 2);
   for (uint32_t w = 0; w < (sp.bytes >> 2); ++w)
     dst[w] = load_soa_u32_at(s, idx, base + sp.off + 4u * w);
 }
 
+template <class Car>
 RSC_HD inline void store_hot_span(const SoaBuffer &s, int32_t idx, size_t base,
-                                  const HotSpan &sp, const car::State &c) {
+                                  const HotSpan &sp, const Car &c) {
   const uint32_t *src = reinterpret_cast<const uint32_t *>(&c) + (sp.off >> 2);
   for (uint32_t w = 0; w < (sp.bytes >> 2); ++w)
     store_soa_u32_at(s, idx, base + sp.off + 4u * w, src[w]);
@@ -158,6 +162,19 @@ RSC_HD inline void load_soa_car_probe(const SoaBuffer &s, int32_t idx,
   out.basis = {load_soa_vec3_at(s, idx, b), load_soa_vec3_at(s, idx, b + 12),
                load_soa_vec3_at(s, idx, b + 24)};
   out.is_demoed =
+      load_soa_u8_at(s, idx, base + offsetof(car::State, is_demoed)) != 0;
+}
+
+template <int32_t C>
+RSC_HD inline void load_soa_hot_car_probe(const SoaBuffer &s, int32_t idx,
+                                          int32_t k, car::HotCar &out,
+                                          bool &is_demoed) {
+  const size_t base = soa_car_base<C>(k);
+  out.pos = load_soa_vec3_at(s, idx, base + offsetof(car::State, pos));
+  const size_t b = base + offsetof(car::State, basis);
+  out.basis = {load_soa_vec3_at(s, idx, b), load_soa_vec3_at(s, idx, b + 12),
+               load_soa_vec3_at(s, idx, b + 24)};
+  is_demoed =
       load_soa_u8_at(s, idx, base + offsetof(car::State, is_demoed)) != 0;
 }
 
@@ -187,6 +204,32 @@ RSC_HD inline uint32_t load_soa_car_hot(const SoaBuffer &s, int32_t idx,
 }
 
 template <int32_t C>
+RSC_HD inline uint32_t load_soa_hot_car(const SoaBuffer &s, int32_t idx,
+                                        int32_t k, car::HotCar &out,
+                                        float &auto_flip_timer) {
+  constexpr HotSpanTable t = hot_spans();
+  const size_t base = soa_car_base<C>(k);
+  for (int32_t i = 0; i < kHotSpanCount; ++i) {
+    if (t.s[i].load && t.s[i].cond == kHotAlways &&
+        t.s[i].off + t.s[i].bytes <= sizeof(car::HotCar)) {
+      load_hot_span(s, idx, base, t.s[i], out);
+    }
+  }
+  const uint32_t conds = hot_cond_bits(out);
+  if (out.is_flipping) {
+    load_hot_span(s, idx, base, t.s[4], out);
+  } else {
+    out.flip_rel_torque = {};
+  }
+  auto_flip_timer =
+      out.is_auto_flipping()
+          ? load_soa_f32_at(s, idx,
+                            base + offsetof(car::State, auto_flip_timer))
+          : 0.f;
+  return conds;
+}
+
+template <int32_t C>
 RSC_HD inline void store_soa_car_hot(const SoaBuffer &s, int32_t idx, int32_t k,
                                      const car::State &in, uint32_t conds) {
   constexpr HotSpanTable t = hot_spans();
@@ -194,6 +237,32 @@ RSC_HD inline void store_soa_car_hot(const SoaBuffer &s, int32_t idx, int32_t k,
   for (int32_t i = 0; i < kHotSpanCount; ++i) {
     if (((conds >> t.s[i].cond) & 1u) != 0u)
       store_hot_span(s, idx, base, t.s[i], in);
+  }
+}
+
+template <int32_t C>
+RSC_HD inline void store_soa_hot_car(const SoaBuffer &s, int32_t idx, int32_t k,
+                                     const car::HotCar &in,
+                                     float auto_flip_timer, uint32_t conds,
+                                     int32_t done) {
+  constexpr HotSpanTable t = hot_spans();
+  const size_t base = soa_car_base<C>(k);
+  for (int32_t i = 0; i < kHotSpanCount; ++i) {
+    if (t.s[i].off + t.s[i].bytes <= sizeof(car::HotCar) &&
+        ((conds >> t.s[i].cond) & 1u) != 0u) {
+      store_hot_span(s, idx, base, t.s[i], in);
+    }
+  }
+  if (((conds >> kHotAutoFlip) & 1u) != 0u) {
+    store_soa_f32_at(s, idx, base + offsetof(car::State, auto_flip_timer),
+                     auto_flip_timer);
+  }
+  const size_t cd_off = base + offsetof(car::State, car_contact_cooldown);
+  float cd = load_soa_f32_at(s, idx, cd_off);
+  if (cd > 0.f) {
+    for (int32_t step = 0; step < done && cd > 0.f; ++step)
+      cd = cd > kDt ? cd - kDt : 0.f;
+    store_soa_f32_at(s, idx, cd_off, cd);
   }
 }
 
@@ -272,10 +341,33 @@ RSC_HD inline void store_hot_car(const SoaBuffer &s, int32_t idx, int32_t k,
                    static_cast<uint32_t>(pickup));
 }
 
+template <int32_t C>
+RSC_HD inline void store_hot_car_fast(const SoaBuffer &s, int32_t idx,
+                                      int32_t k, const car::HotCar &c,
+                                      float auto_flip_timer, uint32_t conds,
+                                      int32_t done, int32_t pickup) {
+  store_soa_hot_car<C>(s, idx, k, c, auto_flip_timer, conds, done);
+  const size_t off = static_cast<size_t>(k) * 4;
+  store_soa_u32_at(s, idx, offsetof(ArenaMatch<C>, touch) + off, 0u);
+  store_soa_u32_at(s, idx, offsetof(ArenaMatch<C>, bump) + off, 0u);
+  store_soa_u32_at(s, idx, offsetof(ArenaMatch<C>, demo) + off, 0u);
+  store_soa_u32_at(s, idx, offsetof(ArenaMatch<C>, pickup) + off,
+                   static_cast<uint32_t>(pickup));
+}
+
 RSC_HD inline void hot_car_tick(car::State &c, const car::Controls &ctrl,
                                 const Shared &sh) {
   car::Forces f;
   car::pre_tick(c, ctrl, sh.cfg, sh.arena, kDt, f, nullptr, nullptr, -1, 0);
+  car::integrate_free(c, sh.cfg, f, kDt);
+}
+
+RSC_HD inline void hot_car_tick_fast(car::HotCar &c, const car::Controls &ctrl,
+                                     const Shared &sh, Vec3 world_normal,
+                                     float &auto_flip_timer) {
+  car::Forces f;
+  car::pre_tick_body(c, ctrl, sh.cfg, sh.arena, kDt, f, world_normal,
+                     auto_flip_timer, nullptr, nullptr, -1, 0);
   car::integrate_free(c, sh.cfg, f, kDt);
 }
 
@@ -306,9 +398,9 @@ RSC_HD inline void soa_pads_pre_tick(const SoaBuffer &s, int32_t idx,
   }
 }
 
-template <int32_t C>
+template <int32_t C, class Car>
 RSC_HD inline bool soa_pad_colliding(const SoaBuffer &s, int32_t idx,
-                                     const car::State &c, const Shared &sh,
+                                     const Car &c, const Shared &sh,
                                      int32_t pad, uint8_t car_id,
                                      uint64_t locked_bits) {
   constexpr size_t kPrev =
@@ -322,11 +414,12 @@ RSC_HD inline bool soa_pad_colliding(const SoaBuffer &s, int32_t idx,
   return pads::in_cylinder(*sh.layout, pad, c.pos);
 }
 
-template <int32_t C>
+template <int32_t C, class Car>
 RSC_HD inline uint64_t
-soa_pads_check_car(const SoaBuffer &s, int32_t idx, const car::State &c,
-                   const Shared &sh, int32_t car_index, uint64_t locked_bits) {
-  if (c.is_demoed || c.boost >= pads::kBoostMax)
+soa_pads_check_car_active(const SoaBuffer &s, int32_t idx, const Car &c,
+                          const Shared &sh, int32_t car_index,
+                          uint64_t locked_bits) {
+  if (c.boost >= pads::kBoostMax)
     return 0;
   const Vec3 p = c.pos * kBtToUu;
   if (p.z > pads::kGridExtentZ)
@@ -348,6 +441,15 @@ soa_pads_check_car(const SoaBuffer &s, int32_t idx, const car::State &c,
     }
   }
   return mask;
+}
+
+template <int32_t C>
+RSC_HD inline uint64_t
+soa_pads_check_car(const SoaBuffer &s, int32_t idx, const car::State &c,
+                   const Shared &sh, int32_t car_index, uint64_t locked_bits) {
+  if (c.is_demoed)
+    return 0;
+  return soa_pads_check_car_active<C>(s, idx, c, sh, car_index, locked_bits);
 }
 
 // Gives each claimed pad to the highest-index colliding car, as
@@ -383,7 +485,8 @@ soa_pads_resolve(const SoaBuffer &s, int32_t idx, const uint64_t (&masks)[C],
   h.locked_bits = new_locked;
 }
 
-RSC_HD inline void apply_pad_boost(car::State &c, float add) {
+template <class Car>
+RSC_HD inline void apply_pad_boost(Car &c, float add) {
   if (add > 0.f) {
     const float sum = c.boost + add;
     c.boost = sum < pads::kBoostMax ? sum : pads::kBoostMax;

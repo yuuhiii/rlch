@@ -311,7 +311,8 @@ RSC_HD inline bool car_aabb_world_contact_free(Vec3 alo, Vec3 ahi,
   return true;
 }
 
-RSC_HD inline bool car_obb_tri_near(const car::State &c, Vec3 center, Vec3 half,
+template <class Car>
+RSC_HD inline bool car_obb_tri_near(const Car &c, Vec3 center, Vec3 half,
                                     const Tri &t, Vec3 lo, Vec3 hi,
                                     float threshold) {
   if (world::is_flat_plane_tri(t))
@@ -334,7 +335,8 @@ RSC_HD inline bool car_obb_tri_near(const car::State &c, Vec3 center, Vec3 half,
   return true;
 }
 
-RSC_HD inline bool car_obb_world_contact_free(const car::State &c, Vec3 center,
+template <class Car>
+RSC_HD inline bool car_obb_world_contact_free(const Car &c, Vec3 center,
                                               Vec3 half, Vec3 alo, Vec3 ahi,
                                               float plane_thresh,
                                               float threshold,
@@ -402,11 +404,13 @@ RSC_HD inline bool car_world_contact_free(const car::State &s,
                                     sh);
 }
 
-RSC_HD inline bool hot_car_decoupled(const car::State &c,
-                                     const ball::BallState &b, float ball_reach,
-                                     const car::Config &cfg, Vec3 &lo,
-                                     Vec3 &hi) {
-  if (c.is_demoed)
+template <class Car>
+RSC_HD inline bool hot_car_decoupled_ext(const Car &c, bool is_demoed,
+                                         const ball::BallState &b,
+                                         float ball_reach,
+                                         const car::Config &cfg, Vec3 &lo,
+                                         Vec3 &hi) {
+  if (is_demoed)
     return false;
   const Vec3 center = c.pos + car::apply(c.basis, cfg.hitbox_offset * kUuToBt);
   if (length2(b.pos - center) <= ball_reach * ball_reach)
@@ -415,8 +419,16 @@ RSC_HD inline bool hot_car_decoupled(const car::State &c,
   return true;
 }
 
-RSC_HD inline bool car_world_free_with_aabb(const car::State &c, Vec3 lo,
-                                            Vec3 hi, const Shared &sh) {
+RSC_HD inline bool hot_car_decoupled(const car::State &c,
+                                     const ball::BallState &b, float ball_reach,
+                                     const car::Config &cfg, Vec3 &lo,
+                                     Vec3 &hi) {
+  return hot_car_decoupled_ext(c, c.is_demoed, b, ball_reach, cfg, lo, hi);
+}
+
+template <class Car>
+RSC_HD inline bool car_world_free_with_aabb(const Car &c, Vec3 lo, Vec3 hi,
+                                            const Shared &sh) {
   const car::BoxDims dims = car::box_dims(sh.cfg);
   const Vec3 half = dims.core + Vec3{dims.margin, dims.margin, dims.margin};
   const Vec3 center =
@@ -475,11 +487,12 @@ RSC_HD inline bool ball_floor_contact(Vec3 pos, const BroadphaseView &bp,
     return false;
   if (!aabb_overlap(g.bplo, g.bphi, bp.static_lo[s], bp.static_hi[s]))
     return false;
-  ball::Manifold m;
-  ball::plane_manifold(0, pos, ball::breaking_threshold(), m);
-  if (m.count == 0)
+  ball::ContactPoint cp;
+  if (!ball::sphere_plane(pos, Vec3{}, Vec3{0.f, 0.f, 1.f},
+                          ball::breaking_threshold(), cp)) {
     return false;
-  out = {m.pts[0].world_a, m.pts[0].normal, m.pts[0].dist};
+  }
+  out = {cp.world_a, cp.normal, cp.dist};
   return true;
 }
 
@@ -494,8 +507,7 @@ RSC_HD inline void hot_ball_step(ball::BallState &b, const Shared &sh) {
   ball::apply_drag(b);
   ball::ListPoint floor;
   if (ball_floor_only(b, sh) && ball_floor_contact(b.pos, sh.bp, floor)) {
-    solve::SystemT<1, 2, 1> sys;
-    ball::solve_ball_world_points(b, &floor, 1, sys);
+    ball::solve_ball_floor_fast(b, floor);
     return;
   }
   b.vel.z += ball::kGravityZ * kUuToBt * ball::kDt;

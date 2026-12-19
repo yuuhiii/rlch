@@ -81,11 +81,33 @@ void random_controls(Rng &r, rsc::car::Controls *out, int32_t n) {
 }
 
 template <int32_t C>
-bool eligible(const rsc::ball::BallState &b, const rsc::car::State *cars,
-              const rsc::env::Shared &sh, int32_t num_cars) {
-  return rsc::env::hot_eligible_core<C>(
-      b, [cars](int32_t k) -> const rsc::car::State & { return cars[k]; }, sh,
-      num_cars);
+bool eligible_hot(const rsc::ball::BallState &b, const rsc::car::HotCar *cars,
+                  const bool *demoed, const rsc::env::Shared &sh,
+                  int32_t num_cars) {
+  const rsc::car::BoxDims dims = rsc::car::box_dims(sh.cfg);
+  const float ball_reach = rsc::ball::kRadius + dims.margin +
+                           rsc::length(dims.core) +
+                           rsc::ball::breaking_threshold() + 0.4f;
+  rsc::Vec3 lo[C];
+  rsc::Vec3 hi[C];
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if (!rsc::env::hot_car_decoupled_ext(cars[k], demoed[k], b, ball_reach,
+                                         sh.cfg, lo[k], hi[k])) {
+      return false;
+    }
+    if (!rsc::env::car_world_free_with_aabb(cars[k], lo[k], hi[k], sh))
+      return false;
+  }
+  const rsc::Vec3 pad = {0.4f, 0.4f, 0.4f};
+  for (int32_t i = 0; i < num_cars; ++i) {
+    for (int32_t j = i + 1; j < num_cars; ++j) {
+      if (rsc::boxes_overlap(lo[i] - pad, hi[i] + pad, lo[j] - pad,
+                             hi[j] + pad)) {
+        return false;
+      }
+    }
+  }
+  return rsc::env::hot_ball_free(b, sh);
 }
 
 // Mirrors subwarp_run_hot_ticks with the lanes run one after another; the
@@ -96,32 +118,42 @@ int32_t emulate_hot_step(Soa<C> &soa, const rsc::car::Controls *ctrls,
   namespace env = rsc::env;
   SoaBuffer s = soa.view();
   rsc::ball::BallState ball = env::load_soa_ball<C>(s, kIdx);
-  rsc::car::State cars[C] = {};
+  rsc::car::HotCar cars[C] = {};
+  bool demoed[C] = {};
   for (int32_t k = 0; k < num_cars; ++k)
-    env::load_soa_car_probe<C>(s, kIdx, k, cars[k]);
-  if (!eligible<C>(ball, cars, sh, num_cars))
+    env::load_soa_hot_car_probe<C>(s, kIdx, k, cars[k], demoed[k]);
+  if (!eligible_hot<C>(ball, cars, demoed, sh, num_cars))
     return 0;
   uint32_t conds[C] = {};
+  float af_timer[C] = {};
   for (int32_t k = 0; k < num_cars; ++k)
-    conds[k] = env::load_soa_car_hot<C>(s, kIdx, k, cars[k]);
+    conds[k] = env::load_soa_hot_car<C>(s, kIdx, k, cars[k], af_timer[k]);
   env::HotArenaScalars h = env::load_hot_arena<C>(s, kIdx);
   int32_t pickup[C] = {};
   int32_t done = 0;
+  const bool no_demo[C] = {};
   for (; done < kTicks; ++done) {
-    if (done > 0 && !eligible<C>(ball, cars, sh, num_cars))
+    if (done > 0 && !eligible_hot<C>(ball, cars, no_demo, sh, num_cars))
       break;
     env::soa_pads_pre_tick<C>(s, kIdx, h.active_bits);
     h.rng_state = rsc::env::xorshift32(h.rng_state);
     float pre_boost[C];
     for (int32_t k = 0; k < num_cars; ++k) {
       pre_boost[k] = cars[k].boost;
-      env::hot_car_tick(cars[k], ctrls[k], sh);
+      rsc::Vec3 wn{};
+      if (done == 0 && cars[k].world_contact) {
+        wn = env::load_soa_vec3_at(s, kIdx,
+                                   env::soa_car_base<C>(k) +
+                                       offsetof(rsc::car::State, world_normal));
+      }
+      env::hot_car_tick_fast(cars[k], ctrls[k], sh, wn, af_timer[k]);
     }
     env::hot_ball_tick(ball, h.goal, sh);
     uint64_t masks[C] = {};
-    for (int32_t k = 0; k < num_cars; ++k)
-      masks[k] =
-          env::soa_pads_check_car<C>(s, kIdx, cars[k], sh, k, h.locked_bits);
+    for (int32_t k = 0; k < num_cars; ++k) {
+      masks[k] = env::soa_pads_check_car_active<C>(s, kIdx, cars[k], sh, k,
+                                                   h.locked_bits);
+    }
     float add[C] = {};
     env::soa_pads_resolve<C>(s, kIdx, masks, num_cars, h, add);
     for (int32_t k = 0; k < num_cars; ++k) {
@@ -130,9 +162,11 @@ int32_t emulate_hot_step(Soa<C> &soa, const rsc::car::Controls *ctrls,
     }
     ++h.tick;
   }
-  for (int32_t k = 0; k < num_cars; ++k)
-    env::store_hot_car<C>(s, kIdx, k, cars[k],
-                          conds[k] | env::hot_cond_bits(cars[k]), pickup[k]);
+  for (int32_t k = 0; k < num_cars; ++k) {
+    env::store_hot_car_fast<C>(s, kIdx, k, cars[k], af_timer[k],
+                               conds[k] | env::hot_cond_bits(cars[k]), done,
+                               pickup[k]);
+  }
   env::store_hot_arena<C>(s, kIdx, ball, h);
   return done;
 }
