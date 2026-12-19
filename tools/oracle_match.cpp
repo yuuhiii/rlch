@@ -25,6 +25,7 @@ struct Options {
   int cars_per_team = 2;
   int level = 0;
   int scenario = -1;
+  int dump_idx = -1;
   unsigned seed = 42;
 };
 
@@ -271,14 +272,53 @@ bool parse_options(int argc, char** argv, Options& o) {
   if (argc >= 7) o.level = std::atoi(argv[6]);
   if (argc >= 8) o.ticks = std::atoi(argv[7]);
   if (argc >= 9) o.scenario = std::atoi(argv[8]);
+  if (argc >= 10) o.dump_idx = std::atoi(argv[9]);
   return o.count > 0 && o.ticks > 0 && o.cars_per_team >= 1 &&
          o.cars_per_team <= 3 && (o.level == 0 || o.level == 1) &&
          o.scenario < mo::kScenarioCount;
 }
 
+const char* body_name(const RocketSim::Arena* arena,
+                      const std::vector<RocketSim::Car*>& cars,
+                      const btCollisionObject* body, char* buf) {
+  for (size_t k = 0; k < cars.size(); ++k) {
+    if (body == &cars[k]->_rigidBody) {
+      std::snprintf(buf, 16, "car%zu", k);
+      return buf;
+    }
+  }
+  return body == &arena->ball->_rigidBody ? "ball" : "world";
+}
+
+void dump_manifolds(RocketSim::Arena* arena,
+                    const std::vector<RocketSim::Car*>& cars, int tick) {
+  auto* disp = arena->_bulletWorld.getDispatcher();
+  for (int m = 0; m < disp->getNumManifolds(); ++m) {
+    btPersistentManifold* man = disp->getManifoldByIndexInternal(m);
+    char name_a[16];
+    char name_b[16];
+    const char* a = body_name(arena, cars, man->getBody0(), name_a);
+    const char* b = body_name(arena, cars, man->getBody1(), name_b);
+    if (a[0] != 'c' && b[0] != 'c') continue;
+    std::printf("t=%d manifold m=%d A=%s B=%s n=%d thr=%.9f\n", tick, m, a, b,
+                man->getNumContacts(), man->getContactBreakingThreshold());
+    for (int p = 0; p < man->getNumContacts(); ++p) {
+      const btManifoldPoint& cp = man->getContactPoint(p);
+      std::printf(
+          "  n(%.4f %.4f %.4f) d=%.9f imp=%.4f A(%.5f %.5f %.5f) B(%.5f %.5f "
+          "%.5f)\n",
+          cp.m_normalWorldOnB.x(), cp.m_normalWorldOnB.y(),
+          cp.m_normalWorldOnB.z(), cp.m_distance1, cp.m_appliedImpulse,
+          cp.m_positionWorldOnA.x(), cp.m_positionWorldOnA.y(),
+          cp.m_positionWorldOnA.z(), cp.m_positionWorldOnB.x(),
+          cp.m_positionWorldOnB.y(), cp.m_positionWorldOnB.z());
+    }
+  }
+}
+
 bool run_trajectory(const Options& opt, std::mt19937& rng, int scenario,
                     RocketSim::Arena* arena, EventTracker& tracker,
-                    std::FILE* out) {
+                    std::FILE* out, bool dump) {
   const int num_cars = 2 * opt.cars_per_team;
   const Spawn sp = make_spawn(scenario, rng, opt.cars_per_team);
   arena->ball->SetState(sp.ball);
@@ -309,6 +349,7 @@ bool run_trajectory(const Options& opt, std::mt19937& rng, int scenario,
       tracker.bits[k] = 0;
     }
     arena->Step(1);
+    if (dump) dump_manifolds(arena, tracker.cars, t);
     for (int k = 0; k < num_cars; ++k) {
       const RocketSim::BallHitInfo& hit =
           tracker.cars[k]->GetState().ballHitInfo;
@@ -328,11 +369,11 @@ bool run_trajectory(const Options& opt, std::mt19937& rng, int scenario,
 int main(int argc, char** argv) {
   Options opt;
   if (argc < 4 || !parse_options(argc, argv, opt)) {
-    std::fprintf(
-        stderr,
-        "usage: oracle_match <mesh root> <count> <out> [seed=42] "
-        "[cars_per_team=2 (1..3)] [level=0 (0 drive, 1 random)] "
-        "[ticks=120] [scenario=-1 (0 kickoff, 1 cluster, 2 scatter)]\n");
+    std::fprintf(stderr,
+                 "usage: oracle_match <mesh root> <count> <out> [seed=42] "
+                 "[cars_per_team=2 (1..3)] [level=0 (0 drive, 1 random)] "
+                 "[ticks=120] [scenario=-1 (0 kickoff, 1 cluster, 2 scatter)] "
+                 "[dump_idx=-1]\n");
     return 2;
   }
   RocketSim::Init(argv[1], true);
@@ -369,7 +410,8 @@ int main(int argc, char** argv) {
     const int scenario = opt.scenario >= 0
                              ? opt.scenario
                              : static_cast<int>(rng() % mo::kScenarioCount);
-    ok = run_trajectory(opt, rng, scenario, arena, tracker, out);
+    ok = run_trajectory(opt, rng, scenario, arena, tracker, out,
+                        i == opt.dump_idx);
   }
   delete arena;
   const bool closed = std::fclose(out) == 0;
