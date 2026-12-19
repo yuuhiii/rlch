@@ -19,8 +19,9 @@ include/rsc/rl_reward.h):
   main ``obs`` returned by ``step`` is the POST-reset observation for that row.
   With ``collect_final_obs=True``, ``terminal_obs`` holds the pre-reset
   observation for done rows only (non-done rows are stale). For the ``nexto``
-  profile the history fields in ``terminal_obs`` (e.g. ``prev_action``) reflect
-  the pre-finalize state and lag the terminal step; ``raw_flat`` is unaffected.
+  and ``nexto_packed`` profiles the history fields in ``terminal_obs`` (e.g.
+  ``prev_action``) reflect the pre-finalize state and lag the terminal step;
+  ``raw_flat`` is unaffected.
 * All tensors returned by ``step`` and the read-only properties are persistent
   extension views: they are overwritten by the next ``step``/``reset`` /
   ``set_state``. Copy them if you need to retain values across steps.
@@ -80,7 +81,7 @@ __all__ = [
     "bootstrap_mask",
 ]
 
-_OBS_PROFILES = ("raw_flat", "nexto")
+_OBS_PROFILES = ("raw_flat", "nexto", "nexto_packed")
 _REWARD_PROFILES = ("nexto", "zero")
 _RESET_PROFILES = ("default", "none")
 _ACTION_PROFILES = ("continuous", "discrete")
@@ -91,6 +92,10 @@ _NEXTO_KV_TOKENS = 37
 _NEXTO_KV_FEATURES = 24
 _NEXTO_KV_FLAT = _NEXTO_KV_TOKENS * _NEXTO_KV_FEATURES  # 888
 _NEXTO_FLAT_FEATURES = _NEXTO_Q_FEATURES + _NEXTO_KV_FLAT  # 920
+# Nexto's packed KV: 3 entity tokens x 24 features + 34 boost-pad tokens x 5
+# fields (yaw-local pos xyz, size, active).
+_NEXTO_PACKED_KV_FEATURES = 3 * _NEXTO_KV_FEATURES + 34 * 5  # 242
+_NEXTO_PACKED_FLAT_FEATURES = _NEXTO_Q_FEATURES + _NEXTO_PACKED_KV_FEATURES  # 274
 _ACTION_WIDTH = 8
 _UNSET = object()
 _MISSING = object()
@@ -815,15 +820,37 @@ def flatten_obs(
         token-major flattened ``kv``. This allocates one new cat buffer on the
         obs device (one GPU kernel, no sync).
 
+    ``mode="nexto_packed"``
+        The layout of the built-in ``obs_profile="nexto_packed"``:
+        ``obs_dict["q"]`` is float32 ``[N, 2, 32]`` and ``obs_dict["kvp"]`` is
+        float32 ``[N, 2, 242]``. ``kvp`` is Nexto's packed KV: the three
+        entity tokens (car, car, ball) x 24 features followed by 34 boost-pad
+        tokens x 5 fields (indices ``[5, 6, 7, 20, 21]`` of the old 24-feature
+        pad token: yaw-local position xyz, size, active). Returns
+        ``torch.cat([q, kvp], dim=-1)`` of shape ``[N, 2, 274]``. For the same
+        values this is bit-exact equal to the ``nexto`` ``[N, 2, 920]``
+        result with its last 888 features passed through the overlay's
+        ``rl_arch.py::pack_kv``. Inputs must both be float32 on the same
+        device with the same batch size ``N``. Allocates one new cat buffer on
+        the obs device (one GPU kernel, no sync).
+
+    Built-in modes return only the profile's own outputs. When an ``obs_spec``
+    appends custom outputs (for example ``"state"`` next to ``q``/``kvp``),
+    use :func:`flatten_obs_generic` or ``RLTrainEnv.flatten_obs`` in its
+    default ``"custom"`` mode to include them.
+
     Reshape ``[N, 2, F]`` to ``[N*2, F]`` (a view) to run one MLP over both
     seats of all envs, or select ``player=0`` / ``player=1`` (a zero-copy
     slice ``[N, F]``) for a single-seat-per-env setup. The returned view for
     ``raw_flat`` aliases the extension's persistent obs storage; clone/copy it
-    before calling ``step`` again if you need to keep it.
+    before calling ``step`` again if you need to keep it. The ``nexto`` and
+    ``nexto_packed`` outputs are freshly allocated cat buffers; their player
+    slices are zero-copy views into that new buffer.
     """
     if mode not in _OBS_PROFILES:
         raise ValueError(
-            f"unknown obs mode {mode!r} (expected 'raw_flat' or 'nexto')"
+            f"unknown obs mode {mode!r} (expected 'raw_flat', 'nexto', or "
+            "'nexto_packed')"
         )
     if not isinstance(obs_dict, Mapping):
         raise TypeError("obs_dict must be a mapping of output name -> tensor")
@@ -840,7 +867,7 @@ def flatten_obs(
                 f"{tuple(raw.shape)}"
             )
         flat = raw.reshape(raw.shape[0], _SEATS, _RAW_FLAT_FEATURES)
-    else:
+    elif mode == "nexto":
         missing = [k for k in ("q", "kv") if k not in obs_dict]
         if missing:
             raise KeyError(
@@ -872,6 +899,45 @@ def flatten_obs(
             )
         n = q.shape[0]
         flat = torch.cat([q, kv.reshape(n, _SEATS, _NEXTO_KV_FLAT)], dim=-1)
+    else:
+        missing = [k for k in ("q", "kvp") if k not in obs_dict]
+        if missing:
+            raise KeyError(
+                "obs dict for mode 'nexto_packed' is missing "
+                f"{missing}; available outputs: {sorted(obs_dict.keys())}"
+            )
+        q = _require_tensor(obs_dict["q"], "obs['q']")
+        kvp = _require_tensor(obs_dict["kvp"], "obs['kvp']")
+        if q.dtype != torch.float32:
+            raise ValueError(
+                f"q obs for nexto_packed must be float32; got {q.dtype}"
+            )
+        if kvp.dtype != torch.float32:
+            raise ValueError(
+                f"kvp obs for nexto_packed must be float32; got {kvp.dtype}"
+            )
+        if q.ndim != 3 or q.shape[1] != _SEATS or q.shape[2] != _NEXTO_Q_FEATURES:
+            raise ValueError(
+                f"q obs must have shape [N, 2, 32]; got {tuple(q.shape)}"
+            )
+        if (
+            kvp.ndim != 3
+            or kvp.shape[1] != _SEATS
+            or kvp.shape[2] != _NEXTO_PACKED_KV_FEATURES
+        ):
+            raise ValueError(
+                "kvp obs must have shape [N, 2, 242]; got "
+                f"{tuple(kvp.shape)}"
+            )
+        if q.shape[0] != kvp.shape[0]:
+            raise ValueError(
+                f"q and kvp batch sizes differ: {q.shape[0]} vs {kvp.shape[0]}"
+            )
+        if q.device != kvp.device:
+            raise ValueError(
+                f"q and kvp must be on the same device: {q.device} vs {kvp.device}"
+            )
+        flat = torch.cat([q, kvp], dim=-1)
     if player is None:
         return flat
     if isinstance(player, bool) or not isinstance(player, int) or player not in (0, 1):
@@ -975,8 +1041,13 @@ def flatten_obs_generic(
 
     Each output is flattened per seat after ``seat_major``; shared outputs are
     repeated for every seat. A single per-player output is a zero-copy view;
-    otherwise one concatenated buffer is allocated. For ``raw_flat`` and
-    ``nexto`` this matches :func:`flatten_obs`. No host sync.
+    otherwise one concatenated buffer is allocated. For ``raw_flat``,
+    ``nexto`` and ``nexto_packed`` this matches :func:`flatten_obs` when given
+    that profile's outputs in order (``q``, ``kvp`` for ``nexto_packed``).
+    Unlike :func:`flatten_obs`, it also accepts custom appended outputs such
+    as ``state`` from an ``obs_spec`` and concatenates them after the packed
+    features in ``names`` order, repeating shared outputs per seat. No host
+    sync.
     """
     if not isinstance(obs_dict, Mapping):
         raise TypeError("obs_dict must be a mapping of output name -> tensor")
@@ -1002,6 +1073,10 @@ def seat_batch_obs(
 
     Rows line up with ``flatten_obs(...).reshape(N * P, F)``; shared outputs
     are repeated for each seat so dict-native models see one row per agent.
+    Every output is folded independently, so ``nexto_packed`` gives ``q`` as
+    ``[N * P, 32]`` and ``kvp`` as ``[N * P, 242]`` (plus any appended
+    ``obs_spec`` outputs such as ``state`` as ``[N * P, S]``); the packed
+    layout itself is not concatenated here.
     """
     out = {}
     for name, tensor in obs_dict.items():
@@ -1024,8 +1099,12 @@ class StepResult:
 
     * ``obs``: dict mapping output name to float32 CUDA tensor. Shapes per
       profile: ``raw_flat`` -> ``{"raw_flat": [N, 2, 81]}``; ``nexto`` ->
-      ``{"q": [N, 2, 32], "kv": [N, 2, 37, 24]}``. For done rows (auto-reset)
-      this is the POST-reset observation.
+      ``{"q": [N, 2, 32], "kv": [N, 2, 37, 24]}``; ``nexto_packed`` ->
+      ``{"q": [N, 2, 32], "kvp": [N, 2, 242]}`` where ``kvp`` is Nexto's
+      packed KV (bit-exact with the old ``kv`` through ``pack_kv``; 3 entity
+      tokens x 24 + 34 pads x 5 fields). An ``obs_spec`` may append custom
+      outputs (for example a ``state`` tensor) after the profile's outputs.
+      For done rows (auto-reset) this is the POST-reset observation.
     * ``rewards``: float32 CUDA ``[N, 2]`` per-player team rewards (seat 0
       blue, seat 1 orange); use :func:`team_reward` to select a seat.
     * ``terminated``: uint8 CUDA ``[N]``, 1 on a goal (no bootstrap).
@@ -1068,8 +1147,14 @@ class RLTrainEnv:
                      action_spec=None)
 
     Profiles:
-      * ``obs_profile``: ``"raw_flat"`` (``[N,2,81]``) or ``"nexto"``
-        (``q [N,2,32]``, ``kv [N,2,37,24]``).
+      * ``obs_profile``: ``"raw_flat"`` (``[N,2,81]``), ``"nexto"``
+        (``q [N,2,32]``, ``kv [N,2,37,24]``; flattened ``[N,2,920]``) or
+        ``"nexto_packed"`` (``q [N,2,32]``, ``kvp [N,2,242]``; flattened
+        ``[N,2,274]``). ``nexto_packed`` is Nexto's KV pre-packed in the
+        engine (3 entity tokens x 24 features + 34 boost pads x 5 fields);
+        for the same values ``q`` and ``kvp`` are bit-exact with ``q`` and
+        the overlay's ``pack_kv(kv)``. It supports appended ``obs_spec``
+        outputs such as ``state`` exactly like ``nexto``.
       * ``reward_profile``: ``"nexto"`` or ``"zero"`` (still terminates and
         truncates).
       * ``reset_profile``: ``"default"`` or ``"none"``.
@@ -1111,6 +1196,12 @@ class RLTrainEnv:
         flat = env.flatten_obs(result.obs)   # [64, 2, 920], no host sync
         blue_rewards = team_reward(result.rewards, player=0)  # [64]
         stats = env.pop_stats()              # syncs: copies device stats
+
+        packed = RLTrainEnv(soccar_dir, count=64, obs_profile="nexto_packed")
+        result = packed.step(controls)
+        # result.obs: {"q": [64, 2, 32], "kvp": [64, 2, 242]}
+        flat = packed.flatten_obs()          # [64, 2, 274], no host sync
+        seat0 = packed.flatten_obs(player=0) # [64, 274] view, no host sync
     """
 
     def __init__(
@@ -1468,10 +1559,13 @@ class RLTrainEnv:
         """Flatten ``obs`` (default: current ``self.obs``) for a flat MLP.
 
         ``mode`` defaults to the constructor ``obs_profile``, or ``"custom"``
-        when an ``obs_spec`` was given. ``raw_flat``/``nexto`` use the module
-        function :func:`flatten_obs` (``[N,2,81]`` view, ``[N,2,920]`` cat);
-        ``"custom"``/``"auto"`` use :func:`flatten_obs_generic` over every
-        output in ``obs_names`` order with shared outputs repeated per seat.
+        when an ``obs_spec`` was given. ``raw_flat``/``nexto``/``nexto_packed``
+        use the module function :func:`flatten_obs` (``[N,2,81]`` view,
+        ``[N,2,920]`` cat, ``[N,2,274]`` cat). ``"custom"``/``"auto"`` use
+        :func:`flatten_obs_generic` over every output in ``obs_names`` order
+        with shared outputs repeated per seat; this is also how a
+        ``nexto_packed`` env with appended ``obs_spec`` outputs such as
+        ``state`` is flattened by default (``q``, ``kvp``, then ``state``).
         No host sync. ``player`` selects a zero-copy ``[N, F]`` seat slice.
         """
         if obs is None:
@@ -1499,7 +1593,12 @@ class RLTrainEnv:
 
     @property
     def obs(self) -> dict[str, torch.Tensor]:
-        """Current observation views; shapes per ``obs_profile``."""
+        """Current observation views; shapes per ``obs_profile``.
+
+        ``raw_flat`` -> ``raw_flat [N, 2, 81]``; ``nexto`` -> ``q [N, 2, 32]``
+        and ``kv [N, 2, 37, 24]``; ``nexto_packed`` -> ``q [N, 2, 32]`` and
+        ``kvp [N, 2, 242]``. Custom ``obs_spec`` outputs append after these.
+        """
         return self._stepper.obs
 
     @property
@@ -1559,7 +1658,12 @@ class RLTrainEnv:
 
     @property
     def obs_names(self) -> list[str]:
-        """Output names in output id order."""
+        """Output names in output id order.
+
+        Built-ins are ``["raw_flat"]``, ``["q", "kv"]`` (``nexto``) or
+        ``["q", "kvp"]`` (``nexto_packed``); custom ``obs_spec`` outputs such
+        as ``state`` appear after them.
+        """
         return self._stepper.obs_names
 
     @property
@@ -1594,6 +1698,7 @@ class RLTrainEnv:
 
     @property
     def obs_profile(self) -> str:
+        """Constructor ``obs_profile``: raw_flat, nexto, or nexto_packed."""
         return self._obs_profile
 
     @property
@@ -1618,7 +1723,14 @@ class RLTrainEnv:
 
     @property
     def obs_scopes(self) -> dict[str, str]:
-        """Output name -> ``"per_player"`` or ``"shared"`` (no sync)."""
+        """Output name -> ``"per_player"`` or ``"shared"`` (no sync).
+
+        Built-in ``nexto_packed`` outputs ``q`` and ``kvp`` (like ``nexto``'s
+        ``q``/``kv`` and ``raw_flat``) are per-player; appended ``obs_spec``
+        outputs take their scope from the spec sections, falling back to the
+        shape. Thus an appended per-player ``state [N, 2, S]`` is included
+        in the default ``flatten_obs`` generic path as a per-seat block.
+        """
         return obs_output_scopes(
             self.obs_names, self.obs_shapes, self._obs_spec, self.num_players
         )

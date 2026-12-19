@@ -394,6 +394,16 @@ class MaskAndRewardTests(unittest.TestCase):
             team_reward(rewards, player=torch.zeros(3, dtype=torch.float32))
 
 
+_NEXTO_PAD_FIELDS = (5, 6, 7, 20, 21)  # overlay rl_arch.py::PAD_FIELDS
+
+
+def _pack_nexto_kv(kv):
+    """Test-side reference for ``rl_arch.py::pack_kv`` (``[..., 37, 24]``)."""
+    tokens = kv[..., :3, :].flatten(-2)
+    pads = kv[..., 3:37, _NEXTO_PAD_FIELDS].flatten(-2)
+    return torch.cat((tokens, pads), dim=-1)
+
+
 class FlattenObsTests(unittest.TestCase):
     def test_raw_flat_is_zero_copy_reshape_view(self):
         raw = torch.arange(3 * 2 * 81, dtype=torch.float32).reshape(3, 2, 81)
@@ -469,6 +479,199 @@ class FlattenObsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             flatten_obs({"raw_flat": torch.zeros(2, 2, 81)}, mode="raw_flat", player=True)
 
+    def test_nexto_packed_cat_matches_nexto_q_plus_packed_kv(self):
+        torch.manual_seed(11)
+        n = 5
+        q = torch.randn(n, 2, 32)
+        kv = torch.randn(n, 2, 37, 24)
+        kvp = _pack_nexto_kv(kv)
+        self.assertEqual(tuple(kvp.shape), (n, 2, 242))
+        kvp_before = kvp.clone()
+        q_before = q.clone()
+        out = flatten_obs({"q": q, "kvp": kvp}, mode="nexto_packed")
+        self.assertEqual(tuple(out.shape), (n, 2, 274))
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertTrue(torch.equal(out[..., :32], q))
+        self.assertTrue(torch.equal(out[..., 32:], kvp))
+        # q is a prefix; everything after it is the packed KV in bit-exact
+        # token-major layout (cat copies raw bits, including -0.0/NaN).
+        self.assertTrue(torch.equal(out[..., :32].view(torch.int32), q_before.view(torch.int32)))
+        self.assertTrue(
+            torch.equal(out[..., 32:].contiguous().view(torch.int32), kvp_before.view(torch.int32))
+        )
+        # Result is a fresh buffer; inputs are untouched; both seats reshape
+        # into one MLP batch without copying.
+        self.assertNotEqual(out.data_ptr(), q.data_ptr())
+        self.assertNotEqual(out.data_ptr(), kvp.data_ptr())
+        self.assertTrue(torch.equal(q, q_before))
+        self.assertTrue(torch.equal(kvp, kvp_before))
+        both = out.reshape(n * 2, 274)
+        self.assertEqual(both.data_ptr(), out.data_ptr())
+        # Parity with old nexto (q + [37,24] kv flattened to 920): packing
+        # the old kv tail by hand gives exactly the packed profile's 274.
+        old = flatten_obs({"q": q, "kv": kv}, mode="nexto")
+        self.assertEqual(tuple(old.shape), (n, 2, 920))
+        old_as_packed = torch.cat(
+            [old[..., :32], _pack_nexto_kv(old[..., 32:].reshape(n, 2, 37, 24))],
+            dim=-1,
+        )
+        self.assertEqual(tuple(old_as_packed.shape), (n, 2, 274))
+        self.assertTrue(
+            torch.equal(old_as_packed.view(torch.int32), out.view(torch.int32))
+        )
+        # Default mode stays "nexto": it still requires the full kv.
+        with self.assertRaises(KeyError):
+            flatten_obs({"q": q, "kvp": kvp})
+        with self.assertRaises(KeyError):
+            flatten_obs({"q": q, "kv": kv}, mode="nexto_packed")
+
+    def test_nexto_packed_player_slices_are_views_into_cat_buffer(self):
+        torch.manual_seed(13)
+        n = 4
+        q = torch.randn(n, 2, 32)
+        kvp = torch.randn(n, 2, 242)
+        out = flatten_obs({"q": q, "kvp": kvp}, mode="nexto_packed")
+        blue = flatten_obs({"q": q, "kvp": kvp}, mode="nexto_packed", player=0)
+        orange = flatten_obs({"q": q, "kvp": kvp}, mode="nexto_packed", player=1)
+        self.assertEqual(tuple(blue.shape), (n, 274))
+        self.assertEqual(tuple(orange.shape), (n, 274))
+        self.assertTrue(torch.equal(blue, out[:, 0]))
+        self.assertTrue(torch.equal(orange, out[:, 1]))
+        self.assertEqual(orange.untyped_storage().nbytes(), out.untyped_storage().nbytes())
+        self.assertEqual(orange.storage_offset(), 274)
+        self.assertEqual(blue.storage_offset(), 0)
+        self.assertIsNotNone(orange._base)
+        self.assertEqual(orange._base.shape, out.shape)
+        self.assertTrue(torch.equal(orange._base, out))
+        self.assertEqual(
+            orange.untyped_storage().data_ptr(),
+            orange._base.untyped_storage().data_ptr(),
+        )
+        self.assertEqual(blue.untyped_storage().nbytes(), out.untyped_storage().nbytes())
+        # Each seat's first 32 features are q, the rest are kvp.
+        self.assertTrue(torch.equal(blue[:, :32], q[:, 0]))
+        self.assertTrue(torch.equal(blue[:, 32:], kvp[:, 0]))
+        self.assertTrue(torch.equal(orange[:, :32], q[:, 1]))
+        self.assertTrue(torch.equal(orange[:, 32:], kvp[:, 1]))
+        # N = 1 also validates dynamically.
+        one = flatten_obs(
+            {"q": q[:1], "kvp": kvp[:1]}, mode="nexto_packed", player=1
+        )
+        self.assertEqual(tuple(one.shape), (1, 274))
+        self.assertTrue(torch.equal(one, orange[:1]))
+
+    def test_nexto_packed_validation_errors_are_clear(self):
+        q = torch.zeros(2, 2, 32, dtype=torch.float32)
+        kvp = torch.zeros(2, 2, 242, dtype=torch.float32)
+        self.assertEqual(rt._NEXTO_PACKED_KV_FEATURES, 242)
+        self.assertEqual(rt._NEXTO_PACKED_FLAT_FEATURES, 274)
+        self.assertIn("nexto_packed", rt._OBS_PROFILES)
+        with self.assertRaises(ValueError) as ctx:
+            flatten_obs({"q": q, "kvp": kvp}, mode="bogus")
+        for name in ("raw_flat", "nexto", "nexto_packed"):
+            self.assertIn(name, str(ctx.exception))
+        with self.assertRaises(KeyError) as ctx:
+            flatten_obs({"q": q}, mode="nexto_packed")
+        self.assertIn("kvp", str(ctx.exception))
+        with self.assertRaises(KeyError) as ctx:
+            flatten_obs({"kvp": kvp}, mode="nexto_packed")
+        self.assertIn("q", str(ctx.exception))
+        with self.assertRaises(KeyError):
+            flatten_obs({"q": q, "kv": torch.zeros(2, 2, 37, 24)}, mode="nexto_packed")
+        with self.assertRaises(KeyError):
+            flatten_obs({"q": q, "kvp": kvp}, mode="raw_flat")
+        with self.assertRaises(KeyError):
+            flatten_obs({"q": q, "kvp": kvp}, mode="nexto")
+        bad_q = (
+            torch.zeros(2, 2, 31),  # wrong feature count
+            torch.zeros(2, 2, 1, 32),  # wrong rank
+            torch.zeros(2, 32),  # missing seats
+            torch.zeros(2, 1, 32),  # one seat
+        )
+        for value in bad_q:
+            with self.assertRaises(ValueError) as ctx:
+                flatten_obs({"q": value, "kvp": kvp}, mode="nexto_packed")
+            self.assertIn("[N, 2, 32]", str(ctx.exception))
+            self.assertIn("q", str(ctx.exception))
+        bad_kvp = (
+            torch.zeros(2, 2, 241),  # 888 unpacked features instead of 242
+            torch.zeros(2, 2, 888),  # flattened old kv, not packed
+            torch.zeros(2, 2, 34, 5),  # pads only / wrong rank
+            torch.zeros(2, 242),  # missing seats
+            torch.zeros(2, 1, 242),  # one seat
+        )
+        for value in bad_kvp:
+            with self.assertRaises(ValueError) as ctx:
+                flatten_obs({"q": q, "kvp": value}, mode="nexto_packed")
+            self.assertIn("[N, 2, 242]", str(ctx.exception))
+            self.assertIn("kvp", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            flatten_obs({"q": q, "kvp": torch.zeros(3, 2, 242)}, mode="nexto_packed")
+        self.assertIn("batch sizes differ", str(ctx.exception))
+        self.assertIn("2 vs 3", str(ctx.exception))
+        for bad_dtype in (torch.float64, torch.float16, torch.bfloat16):
+            with self.assertRaises(ValueError) as ctx:
+                flatten_obs(
+                    {"q": q.to(bad_dtype), "kvp": kvp}, mode="nexto_packed"
+                )
+            self.assertIn("q obs", str(ctx.exception))
+            self.assertIn("float32", str(ctx.exception))
+            with self.assertRaises(ValueError) as ctx:
+                flatten_obs(
+                    {"q": q, "kvp": kvp.to(bad_dtype)}, mode="nexto_packed"
+                )
+            self.assertIn("kvp obs", str(ctx.exception))
+            self.assertIn("float32", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            flatten_obs(
+                {"q": torch.zeros(2, 2, 32, dtype=torch.int32), "kvp": kvp},
+                mode="nexto_packed",
+            )
+        self.assertIn("q obs", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            flatten_obs(
+                {"q": q.to("meta"), "kvp": kvp}, mode="nexto_packed"
+            )
+        self.assertIn("same device", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            flatten_obs(
+                {"q": q, "kvp": kvp.to("meta")}, mode="nexto_packed"
+            )
+        self.assertIn("same device", str(ctx.exception))
+        for bad_player in (2, -1, True, 0.0, "0"):
+            with self.assertRaises(ValueError):
+                flatten_obs(
+                    {"q": q, "kvp": kvp}, mode="nexto_packed", player=bad_player
+                )
+
+    def test_nexto_packed_flatten_does_no_host_sync_or_copy(self):
+        torch.manual_seed(17)
+        n = 3
+        q = torch.randn(n, 2, 32)
+        kvp = torch.randn(n, 2, 242)
+        fail = AssertionError("flatten_obs must not synchronize with the host")
+        with mock.patch.object(torch.Tensor, "item", side_effect=fail), \
+                mock.patch.object(torch.Tensor, "tolist", side_effect=fail), \
+                mock.patch.object(torch.Tensor, "cpu", side_effect=fail), \
+                mock.patch.object(torch.Tensor, "numpy", side_effect=fail), \
+                mock.patch.object(torch.cuda, "synchronize", side_effect=fail), \
+                mock.patch.object(torch.Tensor, "to", side_effect=fail):
+            out = flatten_obs({"q": q, "kvp": kvp}, mode="nexto_packed")
+            orange = flatten_obs(
+                {"q": q, "kvp": kvp}, mode="nexto_packed", player=1
+            )
+            again = flatten_obs({"q": q, "kvp": kvp}, mode="nexto_packed")
+        self.assertEqual(tuple(out.shape), (n, 2, 274))
+        self.assertEqual(tuple(orange.shape), (n, 274))
+        self.assertTrue(out.is_contiguous())
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertTrue(torch.equal(orange, out[:, 1]))
+        # The allocation size is exactly q + kvp per seat.
+        self.assertEqual(out.untyped_storage().nbytes(), n * 2 * 274 * 4)
+        self.assertNotEqual(again.data_ptr(), out.data_ptr())
+        self.assertEqual(q.dtype, torch.float32)
+        self.assertEqual(kvp.dtype, torch.float32)
+
 
 class _FakeStepper:
     """Mock of rocketsim_cuda_ext.TrainStepper (CPU tensors, no GPU)."""
@@ -512,8 +715,10 @@ class _FakeStepper:
     def reset(self, mask=None, seed=None):
         self.calls.append(("reset", {"mask": mask, "seed": seed}))
         # Simulate the binding's immediate post-reset obs refresh.
-        self._obs["raw_flat"].fill_(7.0)
-        self._terminal_obs["raw_flat"].zero_()
+        for tensor in self._obs.values():
+            tensor.fill_(7.0)
+        for tensor in self._terminal_obs.values():
+            tensor.zero_()
         self._reset_mask.zero_()
 
     def set_state(self, ball, cars, car_flags=None, pads=None, mask=None):
@@ -530,8 +735,10 @@ class _FakeStepper:
             )
         )
         # Simulate the binding's immediate post-set_state obs refresh.
-        self._obs["raw_flat"].fill_(3.0)
-        self._terminal_obs["raw_flat"].zero_()
+        for tensor in self._obs.values():
+            tensor.fill_(3.0)
+        for tensor in self._terminal_obs.values():
+            tensor.zero_()
         self._reset_mask.zero_()
 
     def step(self, actions, ticks=None):
@@ -620,6 +827,42 @@ class _FakeStepper:
     @property
     def reset_mask(self):
         return self._reset_mask
+
+
+class _FakePackedStepper(_FakeStepper):
+    """Mock ``TrainStepper`` for ``obs_profile="nexto_packed"`` (CPU tensors).
+
+    Returns ``q [N,2,32]`` and ``kvp [N,2,242]``; when the forwarded
+    ``obs_spec`` declares a ``state`` output, appends ``state [N,2,6]`` just
+    like the binding's packed profile with an appended custom output.
+    """
+
+    def __init__(self, soccar_dir, count, **kwargs):
+        super().__init__(soccar_dir, count, **kwargs)
+        n = count
+        self._obs = {
+            "q": torch.zeros((n, 2, 32), dtype=torch.float32),
+            "kvp": torch.zeros((n, 2, 242), dtype=torch.float32),
+        }
+        spec = kwargs.get("obs_spec")
+        outputs = spec.get("outputs") if isinstance(spec, dict) else None
+        if any(
+            isinstance(output, dict) and output.get("name") == "state"
+            for output in (outputs or [])
+        ):
+            self._obs["state"] = torch.zeros(
+                (n, 2, 6), dtype=torch.float32
+            )
+        self._terminal_obs = {
+            name: tensor.clone() for name, tensor in self._obs.items()
+        }
+        self.obs_names = list(self._obs)
+        self.obs_shapes = {
+            name: list(tensor.shape) for name, tensor in self._obs.items()
+        }
+        self.obs_shape_list = [list(tensor.shape) for tensor in self._obs.values()]
+        self.obs_numel = sum(tensor[0].numel() for tensor in self._obs.values())
+        self.numel = n * self.obs_numel
 
 
 class WrapperTests(unittest.TestCase):
@@ -982,6 +1225,222 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(tuple(nxt.shape), (2, 2, 920))
         seat = env.flatten_obs(obs, mode="nexto", player=0)
         self.assertEqual(tuple(seat.shape), (2, 920))
+        # Packed mode works through the wrapper method for explicit obs dicts
+        # even when the env itself is not packed.
+        packed = {"q": obs["q"], "kvp": torch.zeros(2, 2, 242)}
+        packed_out = env.flatten_obs(packed, mode="nexto_packed")
+        self.assertEqual(tuple(packed_out.shape), (2, 2, 274))
+        packed_seat = env.flatten_obs(packed, mode="nexto_packed", player=1)
+        self.assertEqual(tuple(packed_seat.shape), (2, 274))
+        self.assertTrue(torch.equal(packed_seat, packed_out[:, 1]))
+        with self.assertRaises(ValueError):
+            env.flatten_obs(packed, mode="nexto_packed", player=2)
+
+
+class PackedWrapperTests(unittest.TestCase):
+    """CPU-only wrapper tests for ``obs_profile="nexto_packed"``."""
+
+    def setUp(self):
+        _FakePackedStepper.init_calls = []
+        self.fake_module = types.ModuleType("rocketsim_cuda_ext")
+        self.fake_module.TrainStepper = _FakePackedStepper
+        patcher = mock.patch.dict(
+            sys.modules, {"rocketsim_cuda_ext": self.fake_module}
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_constructor_forwards_nexto_packed_and_exposes_metadata(self):
+        torch.manual_seed(19)
+        env = RLTrainEnv(
+            "some/soccar", 3, seed=7, ticks=4, obs_profile="nexto_packed"
+        )
+        soccar, count, kwargs = _FakePackedStepper.init_calls[-1]
+        self.assertEqual((soccar, count), ("some/soccar", 3))
+        self.assertEqual(kwargs["obs_profile"], "nexto_packed")
+        self.assertEqual(kwargs["seed"], 7)
+        self.assertEqual(kwargs["ticks"], 4)
+        self.assertIsNone(kwargs["obs_spec"])
+        self.assertIsInstance(env.stepper, _FakePackedStepper)
+        self.assertEqual(env.obs_profile, "nexto_packed")
+        self.assertEqual(env.obs_names, ["q", "kvp"])
+        self.assertEqual(
+            env.obs_shapes, {"q": [3, 2, 32], "kvp": [3, 2, 242]}
+        )
+        self.assertEqual(env.obs_shape_list, [[3, 2, 32], [3, 2, 242]])
+        self.assertEqual(env.obs_numel, 2 * 274)
+        self.assertEqual(env.numel, 3 * 2 * 274)
+        self.assertEqual(env.obs_scopes, {"q": rt.PER_PLAYER, "kvp": rt.PER_PLAYER})
+        self.assertEqual(env.obs["q"].dtype, torch.float32)
+        self.assertEqual(env.obs["kvp"].dtype, torch.float32)
+        self.assertEqual(tuple(env.obs["q"].shape), (3, 2, 32))
+        self.assertEqual(tuple(env.obs["kvp"].shape), (3, 2, 242))
+        self.assertIs(env.obs, env.stepper._obs)
+
+    def test_nexto_packed_env_step_reset_and_flatten_default_mode(self):
+        n = 3
+        env = RLTrainEnv("d", n, obs_profile="nexto_packed")
+        stepper = env.stepper
+        mask = torch.tensor([1, 0, 1], dtype=torch.uint8)
+        env.reset(mask=mask, seed=5)
+        self.assertEqual(stepper.calls[-1], ("reset", {"mask": mask, "seed": 5}))
+        self.assertTrue(torch.all(env.obs["q"] == 7.0))
+        self.assertTrue(torch.all(env.obs["kvp"] == 7.0))
+        # Put distinctive values in the persistent views and step: the
+        # wrapper returns the exact extension dict and views.
+        q = torch.randn(n, 2, 32)
+        kvp = torch.randn(n, 2, 242)
+        stepper._obs["q"].copy_(q)
+        stepper._obs["kvp"].copy_(kvp)
+        actions = torch.zeros((n, 2, 8), dtype=torch.float32)
+        result = env.step(actions)
+        self.assertIsInstance(result, StepResult)
+        self.assertIs(result.obs, stepper._obs)
+        self.assertEqual(stepper.calls[-1], ("step", actions, None))
+        flat = env.flatten_obs()
+        self.assertEqual(tuple(flat.shape), (n, 2, 274))
+        self.assertEqual(flat.dtype, torch.float32)
+        self.assertTrue(torch.equal(flat[..., :32], q))
+        self.assertTrue(torch.equal(flat[..., 32:], kvp))
+        expected = flatten_obs(result.obs, mode="nexto_packed")
+        self.assertTrue(torch.equal(flat, expected))
+        blue = env.flatten_obs(player=0)
+        orange = env.flatten_obs(mode="nexto_packed", player=1)
+        self.assertEqual(tuple(blue.shape), (n, 274))
+        self.assertEqual(tuple(orange.shape), (n, 274))
+        self.assertTrue(torch.equal(blue, flat[:, 0]))
+        self.assertTrue(torch.equal(orange, flat[:, 1]))
+        self.assertEqual(orange.untyped_storage().nbytes(), flat.untyped_storage().nbytes())
+        self.assertEqual(orange.storage_offset(), 274)
+        self.assertIsNotNone(orange._base)
+        self.assertEqual(orange._base.shape, flat.shape)
+        self.assertTrue(torch.equal(orange._base, flat))
+        self.assertEqual(blue.storage_offset(), 0)
+        self.assertTrue(torch.equal(blue._base, flat))
+        with self.assertRaises(ValueError):
+            env.flatten_obs(player=2)
+        env.set_state(
+            torch.zeros((n, 9)),
+            torch.zeros((n, 2, 20)),
+            car_flags=torch.zeros((n, 2), dtype=torch.int32),
+            pads=torch.zeros((n, 34)),
+        )
+        self.assertTrue(torch.all(env.obs["q"] == 3.0))
+        self.assertTrue(torch.all(env.obs["kvp"] == 3.0))
+        self.assertTrue(torch.all(env.terminal_obs["q"] == 0.0))
+        stepped = env.flatten_obs()
+        self.assertEqual(tuple(stepped.shape), (n, 2, 274))
+        self.assertTrue(torch.all(stepped == 3.0))
+
+    def test_nexto_packed_with_appended_state_obs_spec(self):
+        n = 4
+        obs_spec = {
+            "outputs": [
+                {"name": "q", "shape": {"rank": 2, "sizes": [2, 32]}},
+                {"name": "kvp", "shape": {"rank": 2, "sizes": [2, 242]}},
+                {"name": "state", "shape": {"rank": 2, "sizes": [2, 6]}},
+            ],
+            "sections": [
+                {"kind": "scalar", "output_id": 2, "scope": "per_player"},
+            ],
+        }
+        env = RLTrainEnv(
+            "d",
+            n,
+            obs_profile="nexto_packed",
+            obs_spec=obs_spec,
+            collect_final_obs=True,
+        )
+        _, _, kwargs = _FakePackedStepper.init_calls[-1]
+        self.assertEqual(kwargs["obs_profile"], "nexto_packed")
+        self.assertIs(kwargs["obs_spec"], obs_spec)
+        self.assertTrue(kwargs["collect_final_obs"])
+        self.assertIs(env.obs_spec, obs_spec)
+        self.assertEqual(env.obs_profile, "nexto_packed")
+        self.assertEqual(env.obs_names, ["q", "kvp", "state"])
+        self.assertEqual(
+            env.obs_shapes,
+            {
+                "q": [n, 2, 32],
+                "kvp": [n, 2, 242],
+                "state": [n, 2, 6],
+            },
+        )
+        self.assertEqual(env.obs_numel, 2 * 280)
+        self.assertEqual(env.numel, n * 2 * 280)
+        self.assertEqual(
+            env.obs_scopes,
+            {
+                "q": rt.PER_PLAYER,
+                "kvp": rt.PER_PLAYER,
+                "state": rt.PER_PLAYER,
+            },
+        )
+        # An appended spec gives distinct values per output.
+        q = torch.arange(n * 2 * 32, dtype=torch.float32).reshape(n, 2, 32)
+        kvp = torch.arange(n * 2 * 242, dtype=torch.float32).reshape(n, 2, 242) * 0.5
+        state = torch.arange(n * 2 * 6, dtype=torch.float32).reshape(n, 2, 6) + 0.25
+        stepper = env.stepper
+        stepper._obs["q"].copy_(q)
+        stepper._obs["kvp"].copy_(kvp)
+        stepper._obs["state"].copy_(state)
+        result = env.step(torch.zeros((n, 2, 8), dtype=torch.float32))
+        self.assertEqual(tuple(result.obs["state"].shape), (n, 2, 6))
+        # obs_spec -> default mode is "custom": q, kvp, then state in
+        # obs_names order, bit-exact.
+        flat = env.flatten_obs()
+        expected = torch.cat([q, kvp, state], dim=-1)
+        self.assertEqual(tuple(flat.shape), (n, 2, 280))
+        self.assertTrue(torch.equal(flat.view(torch.int32), expected.view(torch.int32)))
+        self.assertTrue(
+            torch.equal(flat[..., :274], flatten_obs(result.obs, mode="nexto_packed"))
+        )
+        self.assertTrue(
+            torch.equal(
+                flat,
+                rt.flatten_obs_generic(result.obs, env.obs_scopes, env.obs_names),
+            )
+        )
+        orange = env.flatten_obs(player=1)
+        self.assertTrue(torch.equal(orange, flat[:, 1]))
+        self.assertEqual(tuple(orange.shape), (n, 280))
+        self.assertEqual(orange.untyped_storage().nbytes(), flat.untyped_storage().nbytes())
+        self.assertEqual(orange.storage_offset(), 280)
+        self.assertIsNotNone(orange._base)
+        self.assertEqual(orange._base.shape, flat.shape)
+        self.assertTrue(torch.equal(orange._base, flat))
+        # Explicit built-in mode still ignores the appended output.
+        builtin_only = env.flatten_obs(result.obs, mode="nexto_packed")
+        self.assertEqual(tuple(builtin_only.shape), (n, 2, 274))
+        with self.assertRaises(ValueError):
+            env.flatten_obs(player=2)
+
+    def test_nexto_packed_append_state_shared_scope(self):
+        n = 2
+        obs_spec = {
+            "outputs": [
+                {"name": "q", "shape": {"rank": 2, "sizes": [2, 32]}},
+                {"name": "kvp", "shape": {"rank": 2, "sizes": [2, 242]}},
+                {"name": "state", "shape": {"rank": 2, "sizes": [2, 6]}},
+            ],
+            "sections": [
+                {"kind": "scalar", "output_id": 0, "scope": "per_player"},
+                {"kind": "scalar", "output_id": 1, "scope": "per_player"},
+                {"kind": "scalar", "output_id": 2, "scope": "shared"},
+            ],
+        }
+        env = RLTrainEnv("d", n, obs_profile="nexto_packed", obs_spec=obs_spec)
+        # Metadata says shared via the spec section even though the fake's
+        # state tensor still carries a seat axis.
+        self.assertEqual(
+            env.obs_scopes,
+            {
+                "q": rt.PER_PLAYER,
+                "kvp": rt.PER_PLAYER,
+                "state": rt.SHARED,
+            },
+        )
+        self.assertEqual(env.obs_names, ["q", "kvp", "state"])
 
 
 class _DuckProfile:
@@ -1614,6 +2073,87 @@ class StructuredObsTests(unittest.TestCase):
         torch.testing.assert_close(rows["ball"][3], ball[1])
         with self.assertRaises(ValueError):
             rt.seat_major(torch.zeros(3, 5), rt.PER_PLAYER)
+
+    def test_generic_helpers_handle_packed_dict_and_appended_state(self):
+        torch.manual_seed(23)
+        n = 3
+        q = torch.randn(n, 2, 32)
+        kvp = torch.randn(n, 2, 242)
+        state = torch.randn(n, 2, 7)
+        per_player = {"q": rt.PER_PLAYER, "kvp": rt.PER_PLAYER, "state": rt.PER_PLAYER}
+        obs = {"q": q, "kvp": kvp, "state": state}
+        builtin = flatten_obs({"q": q, "kvp": kvp}, mode="nexto_packed")
+        # Generic flatten over the packed outputs alone equals flatten_obs.
+        generic = rt.flatten_obs_generic(
+            {"q": q, "kvp": kvp},
+            {"q": rt.PER_PLAYER, "kvp": rt.PER_PLAYER},
+            ["q", "kvp"],
+        )
+        self.assertEqual(tuple(generic.shape), (n, 2, 274))
+        self.assertTrue(torch.equal(generic, builtin))
+        # Appended per-player state is concatenated after q + kvp in order.
+        with_state = rt.flatten_obs_generic(obs, per_player, ["q", "kvp", "state"])
+        self.assertEqual(tuple(with_state.shape), (n, 2, 281))
+        self.assertTrue(
+            torch.equal(with_state, torch.cat([q, kvp, state], dim=-1))
+        )
+        self.assertTrue(torch.equal(with_state[..., :274], builtin))
+        self.assertTrue(torch.equal(with_state[..., 274:], state))
+        # obs_names order controls the layout, not dict insertion order.
+        reordered = rt.flatten_obs_generic(
+            obs, per_player, ["state", "kvp", "q"]
+        )
+        self.assertTrue(
+            torch.equal(reordered, torch.cat([state, kvp, q], dim=-1))
+        )
+        # seat_batch_obs folds each packed output independently to [N*P, ...].
+        rows = rt.seat_batch_obs(obs, per_player)
+        self.assertEqual(tuple(rows["q"].shape), (n * 2, 32))
+        self.assertEqual(tuple(rows["kvp"].shape), (n * 2, 242))
+        self.assertEqual(tuple(rows["state"].shape), (n * 2, 7))
+        self.assertTrue(torch.equal(rows["q"][3], q[1, 1]))
+        self.assertTrue(torch.equal(rows["kvp"][3], kvp[1, 1]))
+        self.assertTrue(torch.equal(rows["state"][3], state[1, 1]))
+        self.assertTrue(
+            torch.equal(
+                torch.cat([rows["q"], rows["kvp"]], dim=-1),
+                builtin.reshape(n * 2, 274),
+            )
+        )
+        # Shared appended output is repeated per seat by both helpers.
+        shared_state = torch.randn(n, 5)
+        shared_scopes = {
+            "q": rt.PER_PLAYER,
+            "kvp": rt.PER_PLAYER,
+            "state": rt.SHARED,
+        }
+        shared_obs = {"q": q, "kvp": kvp, "state": shared_state}
+        shared_flat = rt.flatten_obs_generic(
+            shared_obs, shared_scopes, ["q", "kvp", "state"]
+        )
+        self.assertEqual(tuple(shared_flat.shape), (n, 2, 279))
+        self.assertTrue(torch.equal(shared_flat[:, 0, :274], builtin[:, 0]))
+        self.assertTrue(torch.equal(shared_flat[:, 1, :274], builtin[:, 1]))
+        self.assertTrue(torch.equal(shared_flat[:, 0, 274:], shared_state))
+        self.assertTrue(torch.equal(shared_flat[:, 1, 274:], shared_state))
+        shared_rows = rt.seat_batch_obs(shared_obs, shared_scopes)
+        self.assertEqual(tuple(shared_rows["state"].shape), (n * 2, 5))
+        self.assertTrue(torch.equal(shared_rows["state"][3], shared_state[1]))
+        self.assertTrue(torch.equal(shared_rows["q"][3], q[1, 1]))
+        self.assertTrue(torch.equal(shared_rows["kvp"][3], kvp[1, 1]))
+        # Built-in packed outputs are all per-player from shape metadata.
+        scopes = rt.obs_output_scopes(
+            ["q", "kvp", "state"],
+            {
+                "q": [n, 2, 32],
+                "kvp": [n, 2, 242],
+                "state": [n, 2, 7],
+            },
+        )
+        self.assertEqual(
+            scopes,
+            {"q": rt.PER_PLAYER, "kvp": rt.PER_PLAYER, "state": rt.PER_PLAYER},
+        )
 
     def test_scopes_come_from_spec_sections_not_shapes(self):
         spec = {
