@@ -20,6 +20,7 @@ namespace rsc::rl {
 // Profiles:
 //   obs_profile:    "raw_flat" -> make_raw_flat_obs_spec()
 //                   "nexto"    -> make_nexto_obs_spec()
+//                   "nexto_packed" -> make_nexto_packed_obs_spec()
 //   reward_profile: "nexto"    -> make_nexto_reward_spec()
 //                   "zero"     -> empty RewardSpec (still terminates/truncates)
 //   reset_profile:  "default"  -> make_default_reset_spec()

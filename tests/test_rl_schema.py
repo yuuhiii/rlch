@@ -638,6 +638,70 @@ class SchemaBuilderTests(unittest.TestCase):
         self.assertEqual(tokens[3]["fields"][5]["property"], "pad_pos_x")
         self.assertEqual(rs.ObsSpec.from_dict(nexto).to_dict(), nexto)
 
+        packed = rs.make_obs_profile("nexto_packed")
+        self.assertEqual(
+            [output["name"] for output in packed["outputs"]],
+            ["q", "kvp"],
+        )
+        self.assertEqual(
+            [output["layout"] for output in packed["outputs"]],
+            ["scalar_flat", "scalar_flat"],
+        )
+        self.assertEqual(
+            [output["shape"]["sizes"] for output in packed["outputs"]],
+            [[2, 32], [2, 242]],
+        )
+        self.assertEqual(
+            [section["kind"] for section in packed["sections"]],
+            ["scalar", "action_history", "scalar", "scalar"],
+        )
+        packed_q, packed_history = packed["sections"][:2]
+        self.assertEqual(packed_q, q_section)
+        self.assertEqual(packed_history, history)
+        kvp_sections = packed["sections"][2:]
+        self.assertEqual(
+            [section["start_offset"] for section in kvp_sections],
+            [0, 128],
+        )
+        self.assertEqual(
+            [len(section["fields"]) for section in kvp_sections],
+            [128, 114],
+        )
+        self.assertTrue(
+            all(section["output_id"] == 1 for section in kvp_sections)
+        )
+        self.assertTrue(
+            all(section["scope"] == "per_player" for section in kvp_sections)
+        )
+        self.assertTrue(
+            all(not section["team_mirror"] for section in kvp_sections)
+        )
+        self.assertTrue(
+            all(section["frame"] == "yaw_local2d" for section in kvp_sections)
+        )
+        self.assertTrue(
+            all(section["anchor"] == "ball" for section in kvp_sections)
+        )
+        self.assertTrue(
+            all(
+                len(section["fields"]) <= 128
+                for section in kvp_sections
+            )
+        )
+        expected_kvp_fields = []
+        for row in tokens[:3]:
+            expected_kvp_fields.extend(row["fields"])
+        for row in tokens[3:]:
+            expected_kvp_fields.extend(
+                row["fields"][index] for index in (5, 6, 7, 20, 21)
+            )
+        packed_kvp_fields = []
+        for section in kvp_sections:
+            packed_kvp_fields.extend(section["fields"])
+        self.assertEqual(len(expected_kvp_fields), 242)
+        self.assertEqual(packed_kvp_fields, expected_kvp_fields)
+        self.assertEqual(rs.ObsSpec.from_dict(packed).to_dict(), packed)
+
         reward = rs.make_reward_profile("nexto")
         self.assertEqual(
             [term["kind"] for term in reward["terms"]],
@@ -680,13 +744,15 @@ class SchemaBuilderTests(unittest.TestCase):
         self.assertEqual(rs.ResetSpec.from_dict(default_reset).to_dict(), default_reset)
         self.assertEqual(rs.make_reset_profile("none"), {"scenarios": []})
 
-        for name in ("raw_flat", "nexto"):
+        for name in ("raw_flat", "nexto", "nexto_packed"):
             first = rs.make_obs_profile(name)
             second = rs.make_obs_profile(name)
             self.assertIsNot(first, second)
             self.assertEqual(first, second)
             json.dumps(first)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(
+            ValueError, "expected raw_flat, nexto or nexto_packed"
+        ):
             rs.make_obs_profile("missing")
         with self.assertRaises(ValueError):
             rs.make_reward_profile("missing")
