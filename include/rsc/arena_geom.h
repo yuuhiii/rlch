@@ -20,6 +20,7 @@ struct ArenaGeom {
   std::vector<SubtreeRange> subtrees;
   std::vector<MeshQuant> meshes;
   FlatFloor flat;
+  FlatFloor flat_boxes[kNumFlatBoxes];
 
   ArenaView view() const {
     ArenaView v;
@@ -31,14 +32,16 @@ struct ArenaGeom {
     v.meshes = meshes.data();
     v.num_meshes = static_cast<int32_t>(meshes.size());
     v.flat = flat;
+    for (int32_t i = 0; i < kNumFlatBoxes; ++i)
+      v.flat_boxes[i] = flat_boxes[i];
     return v;
   }
 };
 
-std::vector<EdgeInfo> build_edge_info(const TriMesh& mesh);
+std::vector<EdgeInfo> build_edge_info(const TriMesh &mesh);
 
-FlatFloor find_flat_floor(const std::vector<Tri>& tris);
+FlatFloor find_flat_floor(const std::vector<Tri> &tris);
 
-ArenaGeom build_arena_geom(const std::vector<TriMesh>& meshes);
+ArenaGeom build_arena_geom(const std::vector<TriMesh> &meshes);
 
-}  // namespace rsc
+} // namespace rsc

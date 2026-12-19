@@ -659,12 +659,12 @@ uint32_t host_car_flags(const car::State& state) noexcept {
   if (state.is_on_ground) flags |= rsc::obs::kCarFlagOnGround;
   if (state.is_demoed) flags |= rsc::obs::kCarFlagDemoed;
   if (state.has_jumped) flags |= rsc::obs::kCarFlagHasJumped;
-  if (state.has_double_jumped) flags |= rsc::obs::kCarFlagHasDoubleJumped;
+  if (state.has_double_jumped()) flags |= rsc::obs::kCarFlagHasDoubleJumped;
   if (state.has_flipped) flags |= rsc::obs::kCarFlagHasFlipped;
   if (state.is_flipping) flags |= rsc::obs::kCarFlagIsFlipping;
   if (state.is_jumping) flags |= rsc::obs::kCarFlagIsJumping;
   if (state.is_supersonic) flags |= rsc::obs::kCarFlagIsSupersonic;
-  if (state.is_boosting) flags |= rsc::obs::kCarFlagIsBoosting;
+  if (state.is_boosting()) flags |= rsc::obs::kCarFlagIsBoosting;
   if (state.world_contact) flags |= rsc::obs::kCarFlagWorldContact;
   return flags;
 }

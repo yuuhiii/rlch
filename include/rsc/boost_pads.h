@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cstdint>
 
 #include "rsc/car_hitbox.h"
@@ -30,10 +31,45 @@ struct PadLayout {
   int8_t grid[kGridX * kGridY];
 };
 
+constexpr uint64_t kAllPadsMask = (uint64_t{1} << kNumPads) - 1u;
+
 struct PadState {
   float cooldown[kNumPads] = {};
   uint8_t prev_locked[kNumPads] = {};
+  uint16_t pad_ = 0u;
+  uint32_t active_bits[2] = {static_cast<uint32_t>(kAllPadsMask),
+                             static_cast<uint32_t>(kAllPadsMask >> 32)};
+  uint32_t locked_bits[2] = {};
 };
+
+RSC_HD inline uint64_t get_mask(const uint32_t (&w)[2]) {
+  return static_cast<uint64_t>(w[0]) | (static_cast<uint64_t>(w[1]) << 32);
+}
+
+RSC_HD inline void put_mask(uint32_t (&w)[2], uint64_t m) {
+  w[0] = static_cast<uint32_t>(m);
+  w[1] = static_cast<uint32_t>(m >> 32);
+}
+
+RSC_HD inline int32_t lowest_bit(uint64_t m) {
+#if defined(__CUDA_ARCH__)
+  return __ffsll(static_cast<long long>(m)) - 1;
+#else
+  return std::countr_zero(m);
+#endif
+}
+
+RSC_HD inline void set_cooldowns(PadState &st, const float *cd) {
+  uint64_t active = 0;
+  for (int32_t i = 0; i < kNumPads; ++i) {
+    st.cooldown[i] = cd[i];
+    st.prev_locked[i] = 0;
+    if (cd[i] == 0.f)
+      active |= uint64_t{1} << i;
+  }
+  put_mask(st.active_bits, active);
+  put_mask(st.locked_bits, 0);
+}
 
 template <int32_t MaxC = 2> struct PadLocksT {
   uint64_t mask[MaxC] = {};
@@ -99,17 +135,19 @@ RSC_HD inline bool pad_active(const PadState &st, int32_t i) {
 template <int32_t MaxC>
 RSC_HD inline void pre_tick(PadState &st, PadLocksT<MaxC> &locks, float dt) {
   locks = PadLocksT<MaxC>{};
-#if defined(__CUDACC__)
-#pragma unroll 1
-#endif
-  for (int32_t i = 0; i < kNumPads; ++i) {
+  uint64_t active = get_mask(st.active_bits);
+  for (uint64_t cooling = ~active & kAllPadsMask; cooling != 0;
+       cooling &= cooling - 1) {
+    const int32_t i = lowest_bit(cooling);
     if (st.cooldown[i] > 0.f) {
       const float next = st.cooldown[i] - dt;
       st.cooldown[i] = next > 0.f ? next : 0.f;
     }
     if (st.cooldown[i] == 0.f)
-      locks.active |= (uint64_t{1} << i);
+      active |= (uint64_t{1} << i);
   }
+  put_mask(st.active_bits, active);
+  locks.active = active;
 }
 
 RSC_HD inline bool overlaps_box(const PadLayout &l, int32_t i, Vec3 car_lo,
@@ -178,28 +216,43 @@ RSC_HD inline void check_car(const PadLayout &l, const PadState &st,
 }
 
 template <int32_t MaxC>
+RSC_HD inline uint8_t claim_pad(PadState &st, PadLocksT<MaxC> &locks,
+                                const CarRef *cars, int32_t num_cars,
+                                int32_t i) {
+  const uint64_t bit = uint64_t{1} << i;
+  uint32_t locked_id = 0;
+  for (int32_t c = 0; c < num_cars; ++c) {
+    if ((locks.mask[c] & bit) == 0)
+      continue;
+    locked_id = cars[c].id;
+    if ((locks.active & bit) == 0)
+      continue;
+    float &boost = cars[c].state->boost;
+    const float sum = boost + (is_big(i) ? kAmountBig : kAmountSmall);
+    boost = sum < kBoostMax ? sum : kBoostMax;
+    locks.active &= ~bit;
+    st.cooldown[i] = is_big(i) ? kCooldownBig : kCooldownSmall;
+  }
+  return static_cast<uint8_t>(locked_id);
+}
+
+template <int32_t MaxC>
 RSC_HD inline void post_tick(PadState &st, PadLocksT<MaxC> &locks,
                              const CarRef *cars, int32_t num_cars) {
-#if defined(__CUDACC__)
-#pragma unroll 1
-#endif
-  for (int32_t i = 0; i < kNumPads; ++i) {
-    const uint64_t bit = uint64_t{1} << i;
-    uint32_t locked_id = 0;
-    for (int32_t c = 0; c < num_cars; ++c) {
-      if ((locks.mask[c] & bit) == 0)
-        continue;
-      locked_id = cars[c].id;
-      if ((locks.active & bit) == 0)
-        continue;
-      float &boost = cars[c].state->boost;
-      const float sum = boost + (is_big(i) ? kAmountBig : kAmountSmall);
-      boost = sum < kBoostMax ? sum : kBoostMax;
-      locks.active &= ~bit;
-      st.cooldown[i] = is_big(i) ? kCooldownBig : kCooldownSmall;
-    }
-    st.prev_locked[i] = static_cast<uint8_t>(locked_id);
+  uint64_t claimed = 0;
+  for (int32_t c = 0; c < num_cars; ++c)
+    claimed |= locks.mask[c];
+  uint64_t locked = 0;
+  for (uint64_t todo = claimed | get_mask(st.locked_bits); todo != 0;
+       todo &= todo - 1) {
+    const int32_t i = lowest_bit(todo);
+    const uint8_t id = claim_pad(st, locks, cars, num_cars, i);
+    st.prev_locked[i] = id;
+    if (id != 0)
+      locked |= uint64_t{1} << i;
   }
+  put_mask(st.locked_bits, locked);
+  put_mask(st.active_bits, locks.active);
 }
 
 } // namespace rsc::pads

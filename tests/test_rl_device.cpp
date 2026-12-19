@@ -210,15 +210,15 @@ void randomize_raw_arena(Arena1v1Raw& raw, Rng& rng) {
     c.is_on_ground = rng.coin();
     c.is_demoed = rng.coin();
     c.has_jumped = rng.coin();
-    c.has_double_jumped = rng.coin();
+    c.set_double_jumped(rng.coin());
     c.has_flipped = rng.coin();
     c.is_flipping = rng.coin();
     c.is_jumping = rng.coin();
     c.is_supersonic = rng.coin();
-    c.is_boosting = rng.coin();
-    c.is_auto_flipping = rng.coin();
+    c.set_boosting(rng.coin());
+    c.set_auto_flip(rng.coin() ? (rng.coin() ? 1 : -1) : 0);
     c.world_contact = rng.coin();
-    c.last_jump = rng.coin();
+    c.set_last_jump(rng.coin());
   }
   for (int32_t i = 0; i < pads::kNumPads; ++i) {
     const uint32_t pick = rng.next() % 6u;

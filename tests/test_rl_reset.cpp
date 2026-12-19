@@ -52,14 +52,14 @@ Vec3 car_pos_uu(const State& c) { return c.pos * rsc::kBtToUu; }
 Vec3 car_vel_uu(const State& c) { return c.vel * rsc::kBtToUu; }
 
 bool flags_clear(const State& c) {
-  return !c.is_on_ground && !c.has_jumped && !c.has_double_jumped &&
-         !c.has_flipped && !c.is_flipping && !c.is_jumping && !c.is_boosting &&
-         !c.is_supersonic && !c.is_auto_flipping && !c.world_contact &&
-         !c.last_jump && !c.is_demoed;
+  return !c.is_on_ground && !c.has_jumped && !c.has_double_jumped() &&
+         !c.has_flipped && !c.is_flipping && !c.is_jumping &&
+         !c.is_boosting() && !c.is_supersonic && !c.is_auto_flipping() &&
+         !c.world_contact && !c.last_jump() && !c.is_demoed;
 }
 
 bool timers_zero(const State& c) {
-  return c.auto_flip_timer == 0.f && c.auto_flip_torque_scale == 0.f &&
+  return c.auto_flip_timer == 0.f && c.auto_flip_torque_scale() == 0.f &&
          c.jump_time == 0.f && c.flip_time == 0.f && c.air_time == 0.f &&
          c.air_time_since_jump == 0.f && c.time_since_boosted == 0.f &&
          c.boosting_time == 0.f && c.supersonic_time == 0.f &&
@@ -68,10 +68,12 @@ bool timers_zero(const State& c) {
 }
 
 bool wheels_zero(const State& c) {
+  if (c.steer_angle != 0.f || c.engine_force != 0.f || c.brake != 0.f) {
+    return false;
+  }
   for (int32_t i = 0; i < 4; ++i) {
     const rsc::car::Wheel& w = c.wheels[i];
-    if (w.steer_angle != 0.f || w.engine_force != 0.f || w.brake != 0.f ||
-        w.lat_friction != 0.f || w.long_friction != 0.f ||
+    if (w.lat_friction != 0.f || w.long_friction != 0.f ||
         w.extra_pushback != 0.f) {
       return false;
     }
@@ -409,18 +411,17 @@ void dirty_car(State& c) {
   c.basis = {{2.f, 3.f, 4.f}, {5.f, 6.f, 7.f}, {8.f, 9.f, 10.f}};
   c.is_on_ground = true;
   c.has_jumped = true;
-  c.has_double_jumped = true;
+  c.set_double_jumped(true);
   c.has_flipped = true;
   c.is_flipping = true;
   c.is_jumping = true;
-  c.is_boosting = true;
+  c.set_boosting(true);
   c.is_supersonic = true;
-  c.is_auto_flipping = true;
+  c.set_auto_flip(1);
   c.world_contact = true;
   c.world_normal = {1.f, 1.f, 1.f};
   c.auto_flip_timer = 1.f;
-  c.auto_flip_torque_scale = 1.f;
-  c.last_jump = true;
+  c.set_last_jump(true);
   c.flip_rel_torque = {1.f, 2.f, 3.f};
   c.jump_time = 1.f;
   c.flip_time = 1.f;
@@ -434,9 +435,12 @@ void dirty_car(State& c) {
   c.last_extra_tick = 5u;
   c.is_demoed = true;
   c.demo_respawn_timer = 2.f;
-  c.car_contact_id = 7u;
+  c.car_contact_id = 7;
   c.car_contact_cooldown = 3.f;
-  for (int32_t i = 0; i < 4; ++i) c.wheels[i] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+  c.steer_angle = 1.f;
+  c.engine_force = 2.f;
+  c.brake = 3.f;
+  for (int32_t i = 0; i < 4; ++i) c.wheels[i] = {4.f, 5.f, 6.f};
 }
 
 void dirty_arena(Arena1v1& a) {

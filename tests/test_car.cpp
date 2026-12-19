@@ -46,7 +46,7 @@ float angle_between_deg(const rsc::car::Mat3& a, const rsc::car::Mat3& b) {
 }
 
 uint32_t flags_of(const rsc::car::State& s) {
-  return (s.has_jumped ? 2u : 0u) | (s.has_double_jumped ? 4u : 0u) |
+  return (s.has_jumped ? 2u : 0u) | (s.has_double_jumped() ? 4u : 0u) |
          (s.has_flipped ? 8u : 0u) | (s.is_flipping ? 16u : 0u) |
          (s.is_jumping ? 32u : 0u);
 }

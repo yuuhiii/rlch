@@ -84,21 +84,20 @@ rsc::env::Arena1v1 make_random_arena(std::mt19937& rng) {
                   random_range(rng, -1.f, 1.f)};
     c.is_on_ground = random_bool(rng);
     c.has_jumped = random_bool(rng);
-    c.has_double_jumped = random_bool(rng);
+    c.set_double_jumped(random_bool(rng));
     c.has_flipped = random_bool(rng);
     c.is_flipping = random_bool(rng);
     c.is_jumping = random_bool(rng);
-    c.is_boosting = random_bool(rng);
+    c.set_boosting(random_bool(rng));
     c.is_supersonic = random_bool(rng);
-    c.is_auto_flipping = random_bool(rng);
+    c.set_auto_flip(random_bool(rng) ? (random_bool(rng) ? 1 : -1) : 0);
     c.world_contact = random_bool(rng);
-    c.last_jump = random_bool(rng);
+    c.set_last_jump(random_bool(rng));
     c.is_demoed = random_bool(rng);
     c.world_normal = {random_range(rng, -1.f, 1.f),
                       random_range(rng, -1.f, 1.f),
                       random_range(rng, 0.f, 1.f)};
     c.auto_flip_timer = random_range(rng, -1.f, 3.f);
-    c.auto_flip_torque_scale = random_range(rng, -2.f, 2.f);
     c.flip_rel_torque = {random_range(rng, -5.f, 5.f),
                          random_range(rng, -5.f, 5.f),
                          random_range(rng, -5.f, 5.f)};
@@ -113,12 +112,12 @@ rsc::env::Arena1v1 make_random_arena(std::mt19937& rng) {
     c.handbrake_val = random_range(rng, 0.f, 1.f);
     c.last_extra_tick = rng();
     c.demo_respawn_timer = random_range(rng, 0.f, 3.f);
-    c.car_contact_id = rng();
+    c.car_contact_id = static_cast<int8_t>(rng() & 0xFFu);
     c.car_contact_cooldown = random_range(rng, 0.f, 1.f);
+    c.steer_angle = random_range(rng, -1.f, 1.f);
+    c.engine_force = random_range(rng, -100.f, 100.f);
+    c.brake = random_range(rng, 0.f, 1.f);
     for (int32_t w = 0; w < 4; ++w) {
-      c.wheels[w].steer_angle = random_range(rng, -1.f, 1.f);
-      c.wheels[w].engine_force = random_range(rng, -100.f, 100.f);
-      c.wheels[w].brake = random_range(rng, 0.f, 1.f);
       c.wheels[w].lat_friction = random_range(rng, 0.f, 2.f);
       c.wheels[w].long_friction = random_range(rng, 0.f, 2.f);
       c.wheels[w].extra_pushback = random_range(rng, -1.f, 1.f);

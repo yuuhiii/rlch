@@ -143,6 +143,15 @@ struct SystemT
 
 using System = SystemT<kMaxBodies, kMaxRows, kMaxFrictions>;
 
+template <class Sys> RSC_HD inline void reset_first_body(Sys &s) {
+  s.bodies[0] = Body{};
+  s.num_contacts = 0;
+  s.num_frictions = 0;
+  s.num_pairs = 0;
+  s.dropped = 0;
+  s.has_pen = false;
+}
+
 RSC_HD inline Vec3 point_velocity(const Body &b, Vec3 rel) {
   return b.lin + b.ext_lin + cross(b.ang + b.ext_ang, rel);
 }
@@ -467,10 +476,204 @@ template <class Sys> RSC_HD inline void solve_one_body(Sys &s) {
   s.bodies[0].dang = dang;
 }
 
+struct Lanes3 {
+  Vec3 x0;
+  Vec3 x1;
+  Vec3 x2;
+
+  RSC_HD Vec3 get(int32_t i) const { return i == 0 ? x0 : (i == 1 ? x1 : x2); }
+
+  RSC_HD void add(int32_t i, Vec3 d) {
+    if (i == 0) {
+      x0 += d;
+    } else if (i == 1) {
+      x1 += d;
+    } else {
+      x2 += d;
+    }
+  }
+};
+
+struct Mass3 {
+  float m0;
+  float m1;
+  float m2;
+
+  RSC_HD float get(int32_t i) const { return i == 0 ? m0 : (i == 1 ? m1 : m2); }
+};
+
+template <class Sys, class RowType>
+RSC_HD inline float lanes_delta(const Sys &s, const RowType &r, Vec3 t2,
+                                float rhs, const Lanes3 &lin,
+                                const Lanes3 &ang) {
+  float delta = rhs;
+  float dv1 = 0.f;
+  float dv2 = 0.f;
+  if (r.a >= 0)
+    dv1 = dot(r.n1, lin.get(r.a)) + dot(r.t1, ang.get(r.a));
+  if (r.b >= 0)
+    dv2 = dot(-r.n1, lin.get(r.b)) + dot(t2, ang.get(r.b));
+  delta -= dv1 * r.jac;
+  delta -= dv2 * r.jac;
+  return delta;
+}
+
+template <class RowType>
+RSC_HD inline void lanes_apply(const RowType &r, Vec3 c2, float delta,
+                               const Mass3 &im, Lanes3 &lin, Lanes3 &ang) {
+  if (r.a >= 0) {
+    lin.add(r.a, (r.n1 * im.get(r.a)) * delta);
+    ang.add(r.a, r.c1 * delta);
+  }
+  if (r.b >= 0) {
+    lin.add(r.b, ((-r.n1) * im.get(r.b)) * delta);
+    ang.add(r.b, c2 * delta);
+  }
+}
+
+template <class Sys>
+RSC_HD inline void solve_lanes_push(Sys &s, const Mass3 &im) {
+  constexpr bool kThree = Sys::kMaxBodiesCap > 2;
+  constexpr int32_t kLast = kThree ? 2 : 1;
+  Lanes3 push = {s.bodies[0].push, s.bodies[1].push,
+                 kThree ? s.bodies[kLast].push : Vec3{}};
+  Lanes3 turn = {s.bodies[0].turn, s.bodies[1].turn,
+                 kThree ? s.bodies[kLast].turn : Vec3{}};
+  for (int32_t it = 0; it < kIterations; ++it) {
+    bool changed = false;
+    for (int32_t i = 0; i < s.num_contacts; ++i) {
+      Row &r = s.contacts[i];
+      if (r.rhs_pen == 0.f)
+        continue;
+      Vec3 t2;
+      Vec3 c2;
+      if (r.b >= 0) {
+        t2 = s.contact_t2[r.pair_slot];
+        c2 = s.contact_c2[r.pair_slot];
+      }
+      float delta = lanes_delta(s, r, t2, r.rhs_pen, push, turn);
+      const float sum = r.applied_push + delta;
+      if (sum < 0.f) {
+        delta = -r.applied_push;
+        r.applied_push = 0.f;
+      } else {
+        r.applied_push = sum;
+      }
+      lanes_apply(r, c2, delta, im, push, turn);
+      if (delta != 0.f)
+        changed = true;
+    }
+    if (!changed)
+      break;
+  }
+  s.bodies[0].push = push.x0;
+  s.bodies[1].push = push.x1;
+  s.bodies[0].turn = turn.x0;
+  s.bodies[1].turn = turn.x1;
+  if constexpr (kThree) {
+    s.bodies[kLast].push = push.x2;
+    s.bodies[kLast].turn = turn.x2;
+  }
+}
+
+template <class RowType>
+RSC_HD inline float clamp_applied(RowType &r, float delta, float lower,
+                                  float upper, bool clamp_upper) {
+  const float sum = r.applied + delta;
+  if (sum < lower) {
+    delta = lower - r.applied;
+    r.applied = lower;
+  } else if (clamp_upper && sum > upper) {
+    delta = upper - r.applied;
+    r.applied = upper;
+  } else {
+    r.applied = sum;
+  }
+  return delta;
+}
+
+template <class Sys>
+RSC_HD inline void solve_lanes_iteration(Sys &s, const Mass3 &im, Lanes3 &lin,
+                                         Lanes3 &ang) {
+  for (int32_t i = 0; i < s.num_contacts; ++i) {
+    Row &r = s.contacts[i];
+    if ((r.flags & kRowSpecial) != 0u)
+      continue;
+    Vec3 t2;
+    Vec3 c2;
+    if (r.b >= 0) {
+      t2 = s.contact_t2[r.pair_slot];
+      c2 = s.contact_c2[r.pair_slot];
+    }
+    float delta = lanes_delta(s, r, t2, r.rhs, lin, ang);
+    delta = clamp_applied(r, delta, 0.f, kUpperLimit, false);
+    lanes_apply(r, c2, delta, im, lin, ang);
+  }
+  for (int32_t i = 0; i < s.num_frictions; ++i) {
+    FrictionRow &f = s.frictions[i];
+    const float total = s.contacts[f.contact].applied;
+    if (!(total > 0.f))
+      continue;
+    const float limit = f.friction * total;
+    Vec3 t2;
+    Vec3 c2;
+    if (f.b >= 0) {
+      const int8_t slot = s.contacts[f.contact].pair_slot;
+      t2 = s.friction_t2[slot];
+      c2 = s.friction_c2[slot];
+    }
+    float delta = lanes_delta(s, f, t2, f.rhs, lin, ang);
+    delta = clamp_applied(f, delta, -limit, limit, true);
+    lanes_apply(f, c2, delta, im, lin, ang);
+  }
+}
+
+template <class Sys> RSC_HD inline void solve_lanes(Sys &s) {
+  constexpr bool kThree = Sys::kMaxBodiesCap > 2;
+  constexpr int32_t kLast = kThree ? 2 : 1;
+  const Mass3 im = {s.bodies[0].inv_mass, s.bodies[1].inv_mass,
+                    kThree ? s.bodies[kLast].inv_mass : 0.f};
+  if (s.has_pen)
+    solve_lanes_push(s, im);
+  Lanes3 lin = {s.bodies[0].dlin, s.bodies[1].dlin,
+                kThree ? s.bodies[kLast].dlin : Vec3{}};
+  Lanes3 ang = {s.bodies[0].dang, s.bodies[1].dang,
+                kThree ? s.bodies[kLast].dang : Vec3{}};
+  for (int32_t it = 0; it < kIterations; ++it)
+    solve_lanes_iteration(s, im, lin, ang);
+  s.bodies[0].dlin = lin.x0;
+  s.bodies[1].dlin = lin.x1;
+  s.bodies[0].dang = ang.x0;
+  s.bodies[1].dang = ang.x1;
+  if constexpr (kThree) {
+    s.bodies[kLast].dlin = lin.x2;
+    s.bodies[kLast].dang = ang.x2;
+  }
+}
+
+RSC_HD inline int32_t max_i32(int32_t x, int32_t y) { return x > y ? x : y; }
+
+template <class Sys> RSC_HD inline int32_t max_row_body(const Sys &s) {
+  int32_t top = 0;
+  for (int32_t i = 0; i < s.num_contacts; ++i)
+    top = max_i32(top, max_i32(s.contacts[i].a, s.contacts[i].b));
+  for (int32_t i = 0; i < s.num_frictions; ++i)
+    top = max_i32(top, max_i32(s.frictions[i].a, s.frictions[i].b));
+  return top;
+}
+
 template <class Sys> RSC_HD inline void solve(Sys &s) {
   if constexpr (Sys::kMaxBodiesCap == 1) {
     solve_one_body(s);
     return;
+  } else if constexpr (Sys::kMaxBodiesCap <= 3) {
+    solve_lanes(s);
+    return;
+  } else {
+    if (max_row_body(s) < 3) {
+      solve_lanes(s);
+      return;
+    }
   }
   if (s.has_pen) {
     for (int32_t it = 0; it < kIterations; ++it) {

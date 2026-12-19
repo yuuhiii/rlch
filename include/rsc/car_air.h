@@ -48,7 +48,8 @@ constexpr float kAirDampingPitch = 30.f;
 constexpr float kAirDampingYaw = 20.f;
 constexpr float kAirDampingRoll = 50.f;
 
-RSC_HD inline void update_handbrake(State& s, const Controls& c, float dt) {
+template <class Car>
+RSC_HD inline void update_handbrake(Car& s, const Controls& c, float dt) {
   s.handbrake_val +=
       (c.handbrake ? kPowerslideRiseRate : -kPowerslideFallRate) * dt;
   s.handbrake_val = s.handbrake_val < 0.f
@@ -56,7 +57,8 @@ RSC_HD inline void update_handbrake(State& s, const Controls& c, float dt) {
                         : (s.handbrake_val > 1.f ? 1.f : s.handbrake_val);
 }
 
-RSC_HD inline bool apply_flip_torque(const State& s, const Controls& c,
+template <class Car>
+RSC_HD inline bool apply_flip_torque(const Car& s, const Controls& c,
                                      Vec3 inertia, Forces& f) {
   Vec3 rel = s.flip_rel_torque;
   if (is_zero(rel)) return true;
@@ -73,7 +75,8 @@ RSC_HD inline bool apply_flip_torque(const State& s, const Controls& c,
   return air_control;
 }
 
-RSC_HD inline void apply_air_control(const State& s, const Controls& c,
+template <class Car>
+RSC_HD inline void apply_air_control(const Car& s, const Controls& c,
                                      Vec3 inertia, Forces& f) {
   const Vec3 pitch_dir = -right(s);
   const Vec3 yaw_dir = up(s);
@@ -102,7 +105,8 @@ RSC_HD inline void apply_air_control(const State& s, const Controls& c,
       world_inertia_apply(s.basis, inertia, torque - damping) * kTorqueScale;
 }
 
-RSC_HD inline void update_air_torque(State& s, const Controls& c, Vec3 inertia,
+template <class Car>
+RSC_HD inline void update_air_torque(Car& s, const Controls& c, Vec3 inertia,
                                      bool update_control, Forces& f) {
   bool air_control = false;
   if (s.is_flipping) {
@@ -113,14 +117,15 @@ RSC_HD inline void update_air_torque(State& s, const Controls& c, Vec3 inertia,
   } else {
     air_control = true;
   }
-  air_control = air_control && !s.is_auto_flipping && update_control;
+  air_control = air_control && !s.is_auto_flipping() && update_control;
   if (air_control) apply_air_control(s, c, inertia, f);
   if (c.throttle != 0.f) {
     f.force += forward(s) * c.throttle * kThrottleAirAccel * kUuToBt * kMass;
   }
 }
 
-RSC_HD inline void update_jump(State& s, const Controls& c, bool pressed,
+template <class Car>
+RSC_HD inline void update_jump(Car& s, const Controls& c, bool pressed,
                                float dt, Forces& f) {
   if (s.is_on_ground && !s.is_jumping) {
     if (!(s.has_jumped && s.jump_time < kJumpMinTime + kJumpResetTimePad)) {
@@ -153,7 +158,8 @@ RSC_HD inline Vec3 dodge_direction(const Controls& c) {
                                          : Vec3{1.f, 0.f, 0.f};
 }
 
-RSC_HD inline void begin_flip(State& s, const Controls& c, float fwd_speed_uu) {
+template <class Car>
+RSC_HD inline void begin_flip(Car& s, const Controls& c, float fwd_speed_uu) {
   s.flip_time = 0.f;
   s.has_flipped = true;
   s.is_flipping = true;
@@ -180,11 +186,12 @@ RSC_HD inline void begin_flip(State& s, const Controls& c, float fwd_speed_uu) {
   s.vel += delta * kUuToBt * kMass * kInvMass;
 }
 
-RSC_HD inline void update_double_jump_or_flip(State& s, const Controls& c,
+template <class Car>
+RSC_HD inline void update_double_jump_or_flip(Car& s, const Controls& c,
                                               const Config& cfg, bool pressed,
                                               float fwd_speed_uu, float dt) {
   if (s.is_on_ground) {
-    s.has_double_jumped = false;
+    s.set_double_jumped(false);
     s.has_flipped = false;
     s.air_time = 0.f;
     s.air_time_since_jump = 0.f;
@@ -196,12 +203,12 @@ RSC_HD inline void update_double_jump_or_flip(State& s, const Controls& c,
     if (pressed && s.air_time_since_jump < kDoubleJumpMaxDelay) {
       const float input = abs_f(c.yaw) + abs_f(c.pitch) + abs_f(c.roll);
       const bool can_use =
-          !s.has_double_jumped && !s.has_flipped && !s.is_auto_flipping;
+          !s.has_double_jumped() && !s.has_flipped && !s.is_auto_flipping();
       if (can_use && input >= cfg.dodge_deadzone) {
         begin_flip(s, c, fwd_speed_uu);
       } else if (can_use) {
         s.vel += up(s) * kJumpImmediateForce * kUuToBt * kMass * kInvMass;
-        s.has_double_jumped = true;
+        s.set_double_jumped(true);
       }
     }
   }
@@ -217,19 +224,20 @@ RSC_HD inline void update_double_jump_or_flip(State& s, const Controls& c,
   }
 }
 
-RSC_HD inline void update_boost(State& s, const Controls& c, float dt,
+template <class Car>
+RSC_HD inline void update_boost(Car& s, const Controls& c, float dt,
                                 Forces& f) {
   if (s.boost > 0.f) {
-    if (s.is_boosting) {
-      s.is_boosting = c.boost || s.boosting_time < kBoostMinTime;
+    if (s.is_boosting()) {
+      s.set_boosting(c.boost || s.boosting_time < kBoostMinTime);
     } else if (c.boost) {
-      s.is_boosting = true;
+      s.set_boosting(true);
     }
   } else {
-    s.is_boosting = false;
+    s.set_boosting(false);
   }
-  s.boosting_time = s.is_boosting ? s.boosting_time + dt : 0.f;
-  if (s.is_boosting) {
+  s.boosting_time = s.is_boosting() ? s.boosting_time + dt : 0.f;
+  if (s.is_boosting()) {
     const float used = s.boost - kBoostUsedPerSecond * dt;
     s.boost = used > 0.f ? used : 0.f;
     const float accel = s.is_on_ground ? kBoostAccelGround : kBoostAccelAir;
@@ -263,11 +271,13 @@ RSC_HD inline void integrate_pose(Vec3& pos, Mat3& basis, Vec3 vel,
   }
 }
 
-RSC_HD inline void integrate_transform(State& s, float dt) {
+template <class Car>
+RSC_HD inline void integrate_transform(Car& s, float dt) {
   integrate_pose(s.pos, s.basis, s.vel, s.ang_vel, dt);
 }
 
-RSC_HD inline void update_supersonic(State& s) {
+template <class Car>
+RSC_HD inline void update_supersonic(Car& s) {
   const float speed2 = length2(s.vel) * kBtToUu * kBtToUu;
   const float start = kSupersonicStart * kSupersonicStart;
   const float keep = kSupersonicMaintain * kSupersonicMaintain;
@@ -277,7 +287,8 @@ RSC_HD inline void update_supersonic(State& s) {
   s.supersonic_time = s.is_supersonic ? s.supersonic_time + 1.f / 120.f : 0.f;
 }
 
-RSC_HD inline void finish_tick(State& s) {
+template <class Car>
+RSC_HD inline void finish_tick(Car& s) {
   update_supersonic(s);
   const float max_speed = kMaxSpeed * kUuToBt;
   if (length2(s.vel) > max_speed * max_speed) {
