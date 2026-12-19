@@ -353,20 +353,21 @@ step_coupled_match(ball::BallState &b, car::State cars[MaxC],
     }
     ball::gather_contacts(arena, bp, b.pos, list);
   }
+  bool demoed_before[MaxC];
+  for (int32_t k = 0; k < num_cars; ++k)
+    demoed_before[k] = cars[k].is_demoed;
   Vec3 car_cache[MaxC];
   for (int32_t p = 0; p < pairs.count; ++p) {
     const uint32_t ca = pairs.car_a[p];
     const uint32_t cb = pairs.car_b[p];
-    if ((static_cast<int32_t>(ca) < num_blue) ==
-        (static_cast<int32_t>(cb) < num_blue)) {
-      continue;
-    }
+    const bool allow_demo = (static_cast<int32_t>(ca) < num_blue) !=
+                            (static_cast<int32_t>(cb) < num_blue);
     const carcar::Manifold &m = pairs.cc[p];
     for (int32_t i = 0; i < m.count; ++i) {
       carcar::try_car_hit(cars[cb], cb, cars[ca], ca, false, m.pts[i],
-                          car_cache[ca], ev.bump[cb], ev.demo[cb]);
+                          car_cache[ca], ev.bump[cb], ev.demo[cb], allow_demo);
       carcar::try_car_hit(cars[ca], ca, cars[cb], cb, true, m.pts[i],
-                          car_cache[cb], ev.bump[ca], ev.demo[ca]);
+                          car_cache[cb], ev.bump[ca], ev.demo[ca], allow_demo);
     }
   }
   {
@@ -375,7 +376,7 @@ step_coupled_match(ball::BallState &b, car::State cars[MaxC],
     if (ball_hit)
       ball::setup_body(sys.bodies[0], b, asleep);
     for (int32_t k = 0; k < num_cars; ++k) {
-      if (!cars[k].is_demoed)
+      if (!demoed_before[k])
         setup_car_body(sys.bodies[1 + k], cars[k], cfg, f[k]);
     }
     for (int32_t k = 0; k < num_cars; ++k) {
@@ -388,7 +389,7 @@ step_coupled_match(ball::BallState &b, car::State cars[MaxC],
       add_car_car_rows(sys, 1 + ca, 1 + cb, cars[ca], cars[cb], pairs.cc[p]);
     }
     for (int32_t k = 0; k < num_cars; ++k) {
-      if (!cars[k].is_demoed)
+      if (!demoed_before[k])
         add_car_world_rows(sys, 1 + k, cars[k], wl[k]);
     }
     if (ball_hit && !asleep)
@@ -397,7 +398,7 @@ step_coupled_match(ball::BallState &b, car::State cars[MaxC],
     if (ball_hit)
       ball::write_back(b, sys.bodies[0], ball_cache);
     for (int32_t k = 0; k < num_cars; ++k) {
-      if (!cars[k].is_demoed)
+      if (!demoed_before[k])
         write_back_car(cars[k], sys.bodies[1 + k], car_cache[k]);
     }
   }
