@@ -115,7 +115,10 @@ int32_t emulate_hot_step(Soa<C> &soa, const rsc::car::Controls *ctrls,
     float pre_boost[C];
     for (int32_t k = 0; k < num_cars; ++k) {
       pre_boost[k] = cars[k].boost;
-      env::hot_car_tick(cars[k], ctrls[k], sh);
+      rsc::Vec3 lo, hi;
+      rsc::car::aabb(cars[k], sh.cfg, lo, hi);
+      const bool wf = env::car_world_free_with_aabb(cars[k], lo, hi, sh);
+      env::hot_car_tick(cars[k], ctrls[k], sh, wf);
     }
     env::hot_ball_tick(ball, h.goal, sh);
     uint64_t masks[C] = {};

@@ -20,7 +20,7 @@ constexpr int32_t kStatPickupsBlue = 8;
 constexpr int32_t kStatPickupsOrange = 9;
 constexpr int32_t kNumDeviceStats = 10;
 
-constexpr int32_t kWarpColdMaxCount = 65536;
+constexpr int32_t kWarpColdMaxCount = 2048;
 
 inline int32_t &warp_cold_max_count() {
   static int32_t value = kWarpColdMaxCount;
