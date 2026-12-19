@@ -206,6 +206,14 @@ RSC_HD inline uint32_t load_soa_car_hot(const SoaBuffer &s, int32_t idx,
       load_hot_span(s, idx, base, t.s[i], out);
   }
   const uint32_t conds = hot_cond_bits(out);
+  if (!out.world_contact)
+    out.world_normal = {};
+  if (!out.is_auto_flipping) {
+    out.auto_flip_timer = 0.f;
+    out.auto_flip_torque_scale = 0.f;
+  }
+  if (!out.is_flipping)
+    out.flip_rel_torque = {};
   for (int32_t i = 0; i < kHotSpanCount; ++i) {
     if (t.s[i].cond != kHotAlways && ((conds >> t.s[i].cond) & 1u) != 0u)
       load_hot_span(s, idx, base, t.s[i], out);
