@@ -1,4 +1,4 @@
-﻿#include <algorithm>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1610,6 +1610,121 @@ void test_nexto_reference_parity() {
   check(max_err <= 1e-5f, "nexto reference parity within 1e-5");
 }
 
+void test_pickup_extended_conditions() {
+  RewardConfig cfg{};
+  RewardTerm& speed = add_term(
+      cfg, kRewardBoostPickup,
+      kRewardTargetBoth | (kRewardConditionBallVel
+                           << kRewardConditionSourceShift),
+      0.15f);
+  speed.p[kPickupScaleParam] = 100.f;
+  speed.p[kPickupConditionAxisParam] =
+      static_cast<float>(kRewardConditionSpeedAxis);
+  speed.p[kPickupConditionThresholdParam] = 5.f;
+  check(reward_term_valid(speed), "pickup ball speed magnitude valid");
+  RewardSnapshot snap{};
+  snap.cars[0].boost = 80.f;
+  snap.cars[1].boost = 60.f;
+  snap.history.prev_boost[0] = 50.f;
+  snap.history.prev_boost[1] = 50.f;
+  snap.ball.vel[0] = 3.f;
+  snap.ball.vel[1] = 4.f;
+  Pair p = eval(cfg, snap);
+  near(p.blue, 0.045f, 1e-6f, "pickup ball speed inclusive blue");
+  near(p.orange, 0.015f, 1e-6f, "pickup ball speed inclusive orange");
+  snap.ball.vel[0] = 0.f;
+  snap.ball.vel[1] = 0.f;
+  snap.ball.vel[2] = 4.f;
+  p = eval(cfg, snap);
+  near(p.blue, 0.f, 0.f, "pickup ball speed below threshold blue");
+  near(p.orange, 0.f, 0.f, "pickup ball speed below threshold orange");
+  speed.flags |= kRewardInvertCondition;
+  p = eval(cfg, snap);
+  near(p.blue, 0.045f, 1e-6f, "pickup ball speed inverted pass blue");
+  near(p.orange, 0.015f, 1e-6f, "pickup ball speed inverted pass orange");
+  snap.ball.vel[2] = 5.f;
+  p = eval(cfg, snap);
+  near(p.blue, 0.f, 0.f, "pickup inverted speed strict boundary blue");
+  speed.flags = kRewardTargetBoth |
+                (kRewardConditionCarVel << kRewardConditionSourceShift);
+  speed.p[kPickupConditionThresholdParam] = 5.f;
+  snap.ball.vel[2] = 0.f;
+  snap.cars[0].vel[1] = 6.f;
+  snap.cars[1].vel[1] = -4.f;
+  p = eval(cfg, snap);
+  near(p.blue, 0.045f, 1e-6f, "pickup car speed magnitude blue");
+  near(p.orange, 0.f, 0.f, "pickup car speed magnitude orange below");
+  speed.flags = kRewardTargetBoth |
+                (kRewardConditionRelativeVel << kRewardConditionSourceShift);
+  snap.ball.vel[1] = 2.f;
+  snap.cars[0].vel[1] = 7.f;
+  snap.cars[1].vel[1] = -2.f;
+  p = eval(cfg, snap);
+  near(p.blue, 0.045f, 1e-6f, "pickup relative speed magnitude blue");
+  near(p.orange, 0.f, 0.f, "pickup relative speed magnitude orange below");
+  speed.flags = kRewardTargetBoth |
+                (kRewardConditionBallPos << kRewardConditionSourceShift);
+  check(!reward_term_valid(speed), "pickup position speed axis invalid");
+  RewardConfig flag_cfg{};
+  const uint32_t flip_flag =
+      kRewardConditionFlagCarFlipping << kRewardConditionFlagShift;
+  RewardTerm& flip =
+      add_term(flag_cfg, kRewardBoostPickup, kRewardTargetBoth | flip_flag,
+               0.15f);
+  flip.p[kPickupScaleParam] = 100.f;
+  check(reward_term_valid(flip), "pickup car flipping condition valid");
+  snap = RewardSnapshot{};
+  snap.cars[0].boost = 80.f;
+  snap.cars[1].boost = 60.f;
+  snap.history.prev_boost[0] = 50.f;
+  snap.history.prev_boost[1] = 50.f;
+  snap.cars[0].is_flipping = 1u;
+  snap.cars[1].is_flipping = 0u;
+  p = eval(flag_cfg, snap);
+  near(p.blue, 0.045f, 1e-6f, "pickup flipping blue pass");
+  near(p.orange, 0.f, 0.f, "pickup flipping orange fail");
+  flip.flags |= kRewardInvertCondition;
+  check(reward_term_valid(flip), "pickup inverted flipping condition valid");
+  p = eval(flag_cfg, snap);
+  near(p.blue, 0.f, 0.f, "pickup inverted flipping blue fail");
+  near(p.orange, 0.015f, 1e-6f, "pickup inverted flipping orange pass");
+  flip.flags = kRewardTargetBoth | (3u << kRewardConditionFlagShift);
+  check(!reward_term_valid(flip), "pickup unknown condition flag invalid");
+  flip.flags = kRewardTargetBoth | flip_flag |
+               (kRewardConditionBallPos << kRewardConditionSourceShift);
+  check(!reward_term_valid(flip), "pickup flag with source invalid");
+  flip.flags = kRewardTargetBoth |
+               (kRewardConditionFlagTouch << kRewardConditionFlagShift);
+  check(reward_term_valid(flip), "pickup touch condition valid");
+  snap = RewardSnapshot{};
+  snap.cars[0].boost = 80.f;
+  snap.cars[1].boost = 60.f;
+  snap.history.prev_boost[0] = 50.f;
+  snap.history.prev_boost[1] = 50.f;
+  snap.events.touch[0] = 0u;
+  snap.events.touch[1] = 2u;
+  p = eval(flag_cfg, snap);
+  near(p.blue, 0.f, 0.f, "pickup touched blue fail");
+  near(p.orange, 0.015f, 1e-6f, "pickup touched orange pass");
+  flip.flags |= kRewardInvertCondition;
+  check(reward_term_valid(flip), "pickup no touch condition valid");
+  p = eval(flag_cfg, snap);
+  near(p.blue, 0.045f, 1e-6f, "pickup no touch blue pass");
+  near(p.orange, 0.f, 0.f, "pickup no touch orange fail");
+  RewardConfig burn_cfg{};
+  RewardTerm& burn = add_term(burn_cfg, kRewardBoostBurnPenalty,
+                              kRewardTargetBoth, -0.015f);
+  burn.p[kBurnDistanceThresholdParam] = 100.f;
+  burn.p[kBurnAxisParam] = 2.f;
+  snap = RewardSnapshot{};
+  snap.ball.pos[2] = 500.f;
+  snap.cars[0].pos[2] = 100.f;
+  snap.cars[0].boost = 20.f;
+  snap.history.prev_boost[0] = 50.f;
+  p = eval(burn_cfg, snap);
+  near(p.blue, -0.015f, 1e-7f, "boost burn z axis blue");
+}
+
 }  // namespace
 
 int main() {
@@ -1643,6 +1758,7 @@ int main() {
   test_validation_whiff_event_delta();
   test_validation_distance_action();
   test_nexto_reference_parity();
+  test_pickup_extended_conditions();
   std::printf(
       "rl_reward tests: %d checks, %d failures, parity max abs error %.3e\n",
       g_checks, g_failures, g_max_parity_error);

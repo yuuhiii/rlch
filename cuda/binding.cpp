@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "env_kernel.h"
+#include "rl_binding.h"
 #include "rsc/arena_geom.h"
 #include "rsc/boost_pads.h"
 #include "rsc/broadphase.h"
@@ -476,4 +477,6 @@ PYBIND11_MODULE(rocketsim_cuda_ext, m) {
       .def("step", &Stepper1v1::step, py::arg("controls"), py::arg("ticks") = 8)
       .def("state", &Stepper1v1::state, py::arg("copy") = true)
       .def("pop_stats", &Stepper1v1::pop_stats);
+
+  rsc::rl::register_rl(m);
 }

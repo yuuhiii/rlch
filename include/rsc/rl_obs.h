@@ -19,6 +19,7 @@ inline constexpr int32_t kObsMaxEntityTokens = 64;
 inline constexpr int32_t kObsMaxTokenFeatures = 128;
 inline constexpr int32_t kObsMaxSections = 16;
 inline constexpr int32_t kObsMaxOutputs = 8;
+inline constexpr float kObsGoalCenterY = 5124.25f;
 
 enum ObsCarFlag : uint32_t {
   kCarFlagOnGround = 1u << 0,
@@ -40,6 +41,8 @@ enum ObsPadFlag : uint32_t {
 
 enum ObsFieldFlag : uint32_t {
   kFieldDisabled = 1u << 0,
+  kFieldMirror = 1u << 1,
+  kFieldMask = 1u << 2,
 };
 
 enum class ObsScope : uint8_t {
@@ -131,7 +134,8 @@ enum class ObsProperty : uint16_t {
   kIsBall = 60,
   kZero = 61,
   kOne = 62,
-  kCount = 63,
+  kStepsSinceTouch = 63,
+  kCount = 64,
 };
 
 enum class ObsFrame : uint8_t {
@@ -146,6 +150,10 @@ enum class ObsFrame : uint8_t {
 enum class ObsAnchorKind : uint8_t {
   kBall = 0,
   kWorldPoint = 1,
+  kBlueGoal = 2,
+  kOrangeGoal = 3,
+  kSelfCar = 4,
+  kOpponentCar = 5,
 };
 
 enum class ObsTokenSlot : uint8_t {
@@ -226,6 +234,7 @@ struct ObsSnapshot {
   float prev_actions[kObsCars][kObsMaxActionLags][kObsActionComponents]{};
   int32_t episode_steps = 0;
   int32_t total_steps = 0;
+  int32_t steps_since_touch = 0;
 };
 
 struct ObsAnchorSpec {
@@ -287,6 +296,7 @@ struct ActionHistorySection {
   ObsScope scope = ObsScope::kPerPlayer;
   int32_t lag_count = 0;
   uint8_t lag_order[kObsMaxActionLags]{};
+  bool reset_on_done = true;
 };
 
 struct ObsOutputView {
@@ -431,6 +441,27 @@ RSC_HD inline bool raw_property_vector(const ObsSnapshot& snapshot,
   return false;
 }
 
+RSC_HD inline Vec3 anchor_position(const ObsSnapshot& snapshot,
+                                   const ObsAnchorSpec& anchor,
+                                   int32_t player_index) {
+  const int32_t player = obs_player_index(player_index);
+  switch (anchor.kind) {
+    case ObsAnchorKind::kBall:
+      return snapshot.ball.pos;
+    case ObsAnchorKind::kWorldPoint:
+      return anchor.pos;
+    case ObsAnchorKind::kBlueGoal:
+      return {0.f, -kObsGoalCenterY, 0.f};
+    case ObsAnchorKind::kOrangeGoal:
+      return {0.f, kObsGoalCenterY, 0.f};
+    case ObsAnchorKind::kSelfCar:
+      return snapshot.cars[player].pos;
+    case ObsAnchorKind::kOpponentCar:
+      return snapshot.cars[1 - player].pos;
+  }
+  return anchor.pos;
+}
+
 RSC_HD inline Vec3 apply_transform(const ObsSnapshot& snapshot,
                                    ObsValueKind kind, Vec3 value,
                                    ObsFrame frame, int32_t player_index,
@@ -462,8 +493,7 @@ RSC_HD inline Vec3 apply_transform(const ObsSnapshot& snapshot,
     return value;
   }
   if (frame == ObsFrame::kAnchorRelative) {
-    const Vec3 anchor_pos =
-        anchor.kind == ObsAnchorKind::kBall ? snapshot.ball.pos : anchor.pos;
+    const Vec3 anchor_pos = anchor_position(snapshot, anchor, player);
     if (kind == ObsValueKind::kPoint) {
       return mirror_xy(value - anchor_pos, orange);
     }
@@ -526,9 +556,13 @@ RSC_HD inline ObsEntity resolve_entity(const ObsSnapshot& snapshot,
 }
 
 RSC_HD inline float history_value(const ObsSnapshot& snapshot, int32_t player,
-                                  int32_t lag, int32_t component) {
+                                  int32_t lag, int32_t component,
+                                  bool reset_on_done = true) {
   if (lag < 0 || lag >= kObsMaxActionLags || component < 0 ||
-      component >= kObsActionComponents || lag >= snapshot.episode_steps) {
+      component >= kObsActionComponents) {
+    return 0.f;
+  }
+  if (reset_on_done && lag >= snapshot.episode_steps) {
     return 0.f;
   }
   return snapshot.prev_actions[player][lag][component];
@@ -691,6 +725,9 @@ RSC_HD inline float eval_property_ctx(const ObsSnapshot& snapshot,
   if (property == ObsProperty::kTotalSteps) {
     return static_cast<float>(snapshot.total_steps);
   }
+  if (property == ObsProperty::kStepsSinceTouch) {
+    return static_cast<float>(snapshot.steps_since_touch);
+  }
   const ObsEntity entity = resolve_entity(snapshot, source, context);
   if (entity.kind == ObsEntityKind::kNone) return 0.f;
   if (source == ObsSource::kConstant) {
@@ -770,6 +807,13 @@ RSC_HD inline float eval_field_ctx(const ObsSnapshot& snapshot,
     const Vec3 transformed = apply_transform(
         snapshot, kind, raw, field.frame, context.player_index, field.anchor);
     value = component(transformed, axis);
+  }
+  if ((field.flags & kFieldMask) != 0u) {
+    value = value != 0.f ? 1.f : 0.f;
+  }
+  if ((field.flags & kFieldMirror) != 0u &&
+      obs_player_index(context.player_index) == 1) {
+    value = -value;
   }
   return value * field.scale + field.bias;
 }
@@ -902,7 +946,8 @@ RSC_HD inline void eval_action_history(const ActionHistorySection& section,
       const int32_t index =
           section.start + slot * kObsActionComponents + component;
       if (!row_index_ok(index, row_width)) continue;
-      out_row[index] = history_value(snapshot, player, lag, component);
+      out_row[index] = history_value(snapshot, player, lag, component,
+                                     section.reset_on_done);
     }
   }
 }

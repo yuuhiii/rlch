@@ -10,12 +10,18 @@ if "TORCH_CUDA_ARCH_LIST" not in os.environ and torch.cuda.is_available():
 
 sources = [
     "cuda/binding.cpp",
+    "cuda/rl_binding.cpp",
     "cuda/env_kernel.cu",
+    "cuda/rl_kernel.cu",
+    "cuda/rl_obs_kernel_opt.cu",
     "src/cmf.cpp",
     "src/bvh.cpp",
     "src/arena_geom.cpp",
     "src/bullet_order.cpp",
     "src/broadphase.cpp",
+    "src/rl_spec.cpp",
+    "src/rl_obs_lower.cpp",
+    "src/rl_reward_lower.cpp",
 ]
 
 setup(

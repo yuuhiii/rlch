@@ -117,7 +117,9 @@ bool same_snapshot_bits(const bo::ObsSnapshot& a, const bo::ObsSnapshot& b) {
       }
     }
   }
-  return a.episode_steps == b.episode_steps && a.total_steps == b.total_steps;
+  return a.episode_steps == b.episode_steps &&
+         a.total_steps == b.total_steps &&
+         a.steps_since_touch == b.steps_since_touch;
 }
 
 float urand(std::mt19937& rng, float lo, float hi) {
@@ -320,6 +322,7 @@ void set_random_prev_actions(std::mt19937& rng, rsc::env::RlStateSoa& soa,
       }
     }
   }
+  view.set_steps_since_touch(static_cast<int32_t>(rng() % 100000));
 }
 
 void test_snapshot_parity_randomized() {
@@ -338,7 +341,12 @@ void test_snapshot_parity_randomized() {
         static_cast<size_t>(rsc::env::soa::kRlStateWords) * cap, 0x5A5A5A5Au);
     rsc::env::RlStateSoa rl_soa{rl_words.data(), cap};
     const bool use_state = (trial % 7) != 0;
-    if (use_state) set_random_prev_actions(rng, rl_soa, arena);
+    int32_t want_steps_since_touch = 0;
+    if (use_state) {
+      set_random_prev_actions(rng, rl_soa, arena);
+      want_steps_since_touch =
+          rsc::env::rl_state_view(rl_soa, arena).steps_since_touch();
+    }
     const int32_t episode_steps =
         (trial % 5) == 0 ? 0 : static_cast<int32_t>(rng() % 19);
     const int32_t total_steps = static_cast<int32_t>(rng() % 100000);
@@ -351,6 +359,8 @@ void test_snapshot_parity_randomized() {
     expect_true(same_snapshot_bits(host, soa_out), "snapshot_host_soa_bitwise");
     expect_int(host.episode_steps, episode_steps, "snapshot_episode_steps");
     expect_int(host.total_steps, total_steps, "snapshot_total_steps");
+    expect_int(host.steps_since_touch, want_steps_since_touch,
+               "snapshot_steps_since_touch");
     verify_snapshot_ball_cars(a, host, "snapshot_direct_ball_cars");
     verify_snapshot_pads(a, host, "snapshot_direct_pads");
     verify_snapshot_history(host, use_state ? &rl_soa : nullptr, arena,
@@ -964,11 +974,15 @@ void test_validation_and_gaps() {
     expect_true(rl::validate_obs_spec(spec).has_value(),
                 "steps_since_touch_host_valid");
     auto lowered = rl::lower_obs_spec(spec);
-    expect_lower_error(lowered, rl::SpecErrorCode::kInvalidObsProperty,
-                       "steps_since_touch_lower_gap");
-    if (!lowered.has_value()) {
-      expect_true(lowered.error().path.find("property") != std::string::npos,
-                  "steps_since_touch_path");
+    expect_true(lowered.has_value(), "steps_since_touch_lower_ok");
+    if (lowered.has_value()) {
+      expect_true(lowered->scalar_blocks.size() == 1,
+                  "steps_since_touch_scalar_descriptor");
+      if (lowered->scalar_blocks.size() == 1) {
+        expect_true(lowered->scalar_blocks[0].fields[0].property ==
+                        bo::ObsProperty::kStepsSinceTouch,
+                    "steps_since_touch_property_mapping");
+      }
     }
   }
   {
@@ -978,12 +992,10 @@ void test_validation_and_gaps() {
     expect_true(rl::validate_obs_spec(spec).has_value(),
                 "reset_false_host_valid");
     auto lowered = rl::lower_obs_spec(spec);
-    expect_lower_error(lowered, rl::SpecErrorCode::kTransformIncompatible,
-                       "reset_false_lower_gap");
-    if (!lowered.has_value()) {
-      expect_true(
-          lowered.error().path.find("reset_on_done") != std::string::npos,
-          "reset_false_path");
+    expect_true(lowered.has_value(), "reset_false_lower_ok");
+    if (lowered.has_value() && lowered->action_histories.size() == 1) {
+      expect_true(!lowered->action_histories[0].reset_on_done,
+                  "reset_false_descriptor");
     }
   }
   {
@@ -993,8 +1005,12 @@ void test_validation_and_gaps() {
     expect_true(rl::validate_obs_spec(spec).has_value(),
                 "mirror_flag_host_valid");
     auto lowered = rl::lower_obs_spec(spec);
-    expect_lower_error(lowered, rl::SpecErrorCode::kTransformIncompatible,
-                       "mirror_flag_lower_gap");
+    expect_true(lowered.has_value(), "mirror_flag_lower_ok");
+    if (lowered.has_value() && lowered->scalar_blocks.size() == 1) {
+      expect_true((lowered->scalar_blocks[0].fields[0].flags &
+                   bo::kFieldMirror) != 0u,
+                  "mirror_flag_descriptor");
+    }
   }
   {
     rl::ObsSpec spec = rl::make_raw_flat_obs_spec();
@@ -1009,8 +1025,18 @@ void test_validation_and_gaps() {
     expect_true(rl::validate_obs_spec(spec).has_value(),
                 "mask_flag_host_valid");
     auto lowered = rl::lower_obs_spec(spec);
-    expect_lower_error(lowered, rl::SpecErrorCode::kTransformIncompatible,
-                       "mask_flag_lower_gap");
+    expect_true(lowered.has_value(), "mask_flag_lower_ok");
+    if (lowered.has_value() && lowered->scalar_blocks.size() == 1) {
+      bool found = false;
+      for (int32_t i = 0; i < lowered->scalar_blocks[0].field_count; ++i) {
+        const bo::ObsField& field = lowered->scalar_blocks[0].fields[i];
+        if (field.source == bo::ObsSource::kSelfCar &&
+            field.property == bo::ObsProperty::kOnGround) {
+          found = (field.flags & bo::kFieldMask) != 0u;
+        }
+      }
+      expect_true(found, "mask_flag_descriptor");
+    }
   }
   {
     rl::ObsSpec spec;
@@ -1028,16 +1054,24 @@ void test_validation_and_gaps() {
     expect_true(rl::validate_obs_spec(spec).has_value(),
                 "goal_anchor_host_valid");
     auto lowered = rl::lower_obs_spec(spec);
-    expect_lower_error(lowered, rl::SpecErrorCode::kTransformIncompatible,
-                       "goal_anchor_lower_gap");
+    expect_true(lowered.has_value(), "goal_anchor_lower_ok");
+    if (lowered.has_value() && lowered->scalar_blocks.size() == 1) {
+      expect_true(lowered->scalar_blocks[0].fields[0].anchor.kind ==
+                      bo::ObsAnchorKind::kBlueGoal,
+                  "goal_anchor_descriptor");
+    }
     auto sec2 = sec;
     sec2.anchor = rl::AnchorKind::kOpponentCar;
     spec.sections[0] = sec2;
     expect_true(rl::validate_obs_spec(spec).has_value(),
                 "car_anchor_host_valid");
     lowered = rl::lower_obs_spec(spec);
-    expect_lower_error(lowered, rl::SpecErrorCode::kTransformIncompatible,
-                       "car_anchor_lower_gap");
+    expect_true(lowered.has_value(), "car_anchor_lower_ok");
+    if (lowered.has_value() && lowered->scalar_blocks.size() == 1) {
+      expect_true(lowered->scalar_blocks[0].fields[0].anchor.kind ==
+                      bo::ObsAnchorKind::kOpponentCar,
+                  "car_anchor_descriptor");
+    }
     auto sec3 = sec;
     sec3.anchor = rl::AnchorKind::kBall;
     spec.sections[0] = sec3;
@@ -1050,8 +1084,7 @@ void test_validation_and_gaps() {
     expect_true(rl::validate_stepper_spec(stepper).has_value(),
                 "padded_table_host_valid");
     auto lowered = rl::lower_obs_spec(stepper.obs);
-    expect_lower_error(lowered, rl::SpecErrorCode::kInvalidObsProperty,
-                       "padded_table_steps_since_touch_gap");
+    expect_true(lowered.has_value(), "padded_table_lower_ok");
   }
   {
     rl::StepperSpec stepper = rl::make_player_token_example_spec();
@@ -1232,6 +1265,331 @@ void test_generic_mapping() {
   }
 }
 
+void test_snapshot_step_counters() {
+  std::mt19937 rng(314);
+  const rsc::env::Arena1v1 a = random_arena(rng, 314, false);
+  std::vector<uint32_t> rl_words(
+      static_cast<size_t>(rsc::env::soa::kRlStateWords) * 2, 0x12345678u);
+  rsc::env::RlStateSoa state{rl_words.data(), 2};
+  rsc::env::RlStateSoaView view = rsc::env::rl_state_view(state, 1);
+  view.set_steps_since_touch(37);
+  bo::ObsSnapshot snap_state{};
+  bo::ObsSnapshot snap_none{};
+  bo::ObsSnapshot snap_oob{};
+  bo::ObsSnapshot snap_soa{};
+  bo::ObsSnapshot snap_soa_none{};
+  rl::fill_obs_snapshot(a, &state, 1, 5, 99, snap_state);
+  rl::fill_obs_snapshot(a, nullptr, 1, 5, 99, snap_none);
+  rl::fill_obs_snapshot(a, &state, 2, 5, 99, snap_oob);
+  std::vector<uint32_t> arena_words(
+      static_cast<size_t>(rsc::env::kArena1v1Words) * 2, 0u);
+  rsc::env::Arena1v1Soa arena_soa{arena_words.data(), 2};
+  rsc::env::store_arena1v1(arena_soa, 1, a);
+  rl::fill_obs_snapshot_soa(arena_soa, &state, 1, 5, 99, snap_soa);
+  rl::fill_obs_snapshot_soa(arena_soa, nullptr, 1, 5, 99, snap_soa_none);
+  expect_int(snap_state.steps_since_touch, 37, "snapshot_state_steps_touch");
+  expect_int(snap_none.steps_since_touch, 0, "snapshot_null_steps_touch");
+  expect_int(snap_oob.steps_since_touch, 0, "snapshot_oob_steps_touch");
+  expect_int(snap_soa.steps_since_touch, 37, "snapshot_soa_steps_touch");
+  expect_int(snap_soa_none.steps_since_touch, 0,
+             "snapshot_soa_null_steps_touch");
+  expect_true(same_snapshot_bits(snap_state, snap_soa),
+              "snapshot_state_soa_steps_parity");
+  rl::ObsSpec spec;
+  spec.outputs.push_back(rl::make_output_spec(
+      "steps", rl::OutputLayout::kScalarFlat,
+      rl::make_output_dimension({2, 1})));
+  rl::ScalarBlockSection section;
+  section.output_id = 0;
+  section.scope = rl::PlayerScope::kPerPlayer;
+  section.fields.push_back(rl::make_obs_field(
+      ObsSource::kEventContext, ObsProperty::kStepsSinceTouch));
+  spec.sections.emplace_back(section);
+  expect_true(rl::validate_obs_spec(spec).has_value(),
+              "steps_context_spec_valid");
+  auto lowered = rl::lower_obs_spec(spec);
+  expect_true(lowered.has_value(), "steps_context_lower_ok");
+  if (!lowered.has_value()) return;
+  for (int32_t p = 0; p < 2; ++p) {
+    float row[1]{};
+    bo::eval_scalar_block(lowered->scalar_blocks[0], snap_state, p, row, 1);
+    expect_near(row[0], 37.f, 0.f, "steps_context_value");
+    bo::eval_scalar_block(lowered->scalar_blocks[0], snap_none, p, row, 1);
+    expect_near(row[0], 0.f, 0.f, "steps_context_null_value");
+  }
+}
+
+void test_lowered_field_flags() {
+  rl::ObsField mirror =
+      rl::make_obs_field(ObsSource::kOpponentCar, ObsProperty::kPosX, 0, 2.f,
+                         3.f);
+  mirror.flags = rl::kObsFieldMirror;
+  rl::ObsField mask =
+      rl::make_obs_field(ObsSource::kSelfCar, ObsProperty::kOnGround, 0, 2.f,
+                         5.f);
+  mask.flags = rl::kObsFieldMask;
+  rl::ObsField mirror_y =
+      rl::make_obs_field(ObsSource::kSelfCar, ObsProperty::kPosY, 0, 0.5f,
+                         -2.f);
+  mirror_y.flags = rl::kObsFieldMirror;
+  rl::ObsField mask_affine =
+      rl::make_obs_field(ObsSource::kSelfCar, ObsProperty::kOnGround, 0, -1.f,
+                         7.f);
+  mask_affine.flags = rl::kObsFieldMask;
+  rl::ObsSpec spec;
+  spec.outputs.push_back(rl::make_output_spec(
+      "flags", rl::OutputLayout::kScalarFlat,
+      rl::make_output_dimension({2, 4})));
+  rl::ScalarBlockSection section;
+  section.output_id = 0;
+  section.scope = rl::PlayerScope::kPerPlayer;
+  section.fields = {mirror, mask, mirror_y, mask_affine};
+  spec.sections.emplace_back(section);
+  expect_true(rl::validate_obs_spec(spec).has_value(), "flags_host_valid");
+  auto lowered = rl::lower_obs_spec(spec);
+  expect_true(lowered.has_value(), "flags_lower_ok");
+  if (!lowered.has_value()) return;
+  expect_int(lowered->scalar_blocks.size(), 1, "flags_scalar_count");
+  if (lowered->scalar_blocks.empty()) return;
+  const bo::ScalarBlockSection& block = lowered->scalar_blocks[0];
+  expect_true(block.fields[0].flags == bo::kFieldMirror,
+              "lower_field_mirror_flag");
+  expect_true(block.fields[1].flags == bo::kFieldMask,
+              "lower_field_mask_flag");
+  expect_true(block.fields[2].flags == bo::kFieldMirror,
+              "lower_field_mirror_flag_y");
+  expect_true(block.fields[3].flags == bo::kFieldMask,
+              "lower_field_mask_flag_affine");
+  std::mt19937 rng(2718);
+  const rsc::env::Arena1v1 a = random_arena(rng, 2718, false);
+  bo::ObsSnapshot snap{};
+  rl::fill_obs_snapshot(a, nullptr, 0, 1, 2, snap);
+  for (int32_t p = 0; p < 2; ++p) {
+    const float persp = p == 1 ? -1.f : 1.f;
+    const float on_ground =
+        (snap.cars[p].flags & bo::kCarFlagOnGround) != 0u ? 1.f : 0.f;
+    const float want0 = snap.cars[1 - p].pos.x * persp * 2.f + 3.f;
+    const float want1 = on_ground * 2.f + 5.f;
+    const float want2 = snap.cars[p].pos.y * persp * 0.5f - 2.f;
+    const float want3 = on_ground * -1.f + 7.f;
+    expect_near(bo::eval_obs_field(snap, block.fields[0], p), want0, 1e-4f,
+                "lower_mirror_opponent_x");
+    expect_near(bo::eval_obs_field(snap, block.fields[1], p), want1, 0.f,
+                "lower_mask_on_ground");
+    expect_near(bo::eval_obs_field(snap, block.fields[2], p), want2, 1e-4f,
+                "lower_mirror_self_y");
+    expect_near(bo::eval_obs_field(snap, block.fields[3], p), want3, 0.f,
+                "lower_mask_affine");
+  }
+  rl::ObsSpec shared;
+  shared.outputs.push_back(rl::make_output_spec(
+      "shared_mirror", rl::OutputLayout::kScalarFlat,
+      rl::make_output_dimension({1})));
+  rl::ScalarBlockSection shared_section;
+  shared_section.output_id = 0;
+  shared_section.scope = rl::PlayerScope::kShared;
+  rl::ObsField ball_mirror =
+      rl::make_obs_field(ObsSource::kBall, ObsProperty::kBallPosX, 0, 2.f, 1.f);
+  ball_mirror.flags = rl::kObsFieldMirror;
+  shared_section.fields.push_back(ball_mirror);
+  shared.sections.emplace_back(shared_section);
+  expect_true(rl::validate_obs_spec(shared).has_value(),
+              "shared_mirror_host_valid");
+  auto shared_lowered = rl::lower_obs_spec(shared);
+  expect_true(shared_lowered.has_value(), "shared_mirror_lower_ok");
+  if (!shared_lowered.has_value()) return;
+  float shared_out[1] = {-9.f};
+  bo::ObsOutputView shared_view{shared_out, 1, 0};
+  bo::evaluate_obs_spec(shared_lowered->view(), snap, &shared_view, 1);
+  expect_near(shared_out[0], snap.ball.pos.x * 2.f + 1.f, 1e-4f,
+              "shared_mirror_no_perspective");
+}
+
+rl::ObsSpec make_history_reset_spec(bool reset_on_done) {
+  rl::ObsSpec spec;
+  spec.outputs.push_back(rl::make_output_spec(
+      "history", rl::OutputLayout::kActionHistory,
+      rl::make_output_dimension({2, 4, 8})));
+  rl::ActionHistorySection history;
+  history.output_id = 0;
+  history.lags = 4;
+  history.scope = rl::PlayerScope::kPerPlayer;
+  history.reset_on_done = reset_on_done;
+  spec.sections.emplace_back(history);
+  return spec;
+}
+
+void test_lowered_history_reset_modes() {
+  rl::ObsSpec reset_spec = make_history_reset_spec(true);
+  rl::ObsSpec persist_spec = make_history_reset_spec(false);
+  expect_true(rl::validate_obs_spec(reset_spec).has_value(),
+              "history_reset_host_valid");
+  expect_true(rl::validate_obs_spec(persist_spec).has_value(),
+              "history_persist_host_valid");
+  auto reset_lowered = rl::lower_obs_spec(reset_spec);
+  auto persist_lowered = rl::lower_obs_spec(persist_spec);
+  expect_true(reset_lowered.has_value(), "history_reset_lower_ok");
+  expect_true(persist_lowered.has_value(), "history_persist_lower_ok");
+  if (!reset_lowered.has_value() || !persist_lowered.has_value()) return;
+  expect_true(reset_lowered->action_histories.size() == 1 &&
+                  reset_lowered->action_histories[0].reset_on_done,
+              "history_reset_descriptor");
+  expect_true(persist_lowered->action_histories.size() == 1 &&
+                  !persist_lowered->action_histories[0].reset_on_done,
+              "history_persist_descriptor");
+  std::mt19937 rng(1618);
+  const rsc::env::Arena1v1 a = random_arena(rng, 1618, true);
+  std::vector<uint32_t> rl_words(rsc::env::soa::kRlStateWords, 0xA5A5A5A5u);
+  rsc::env::RlStateSoa state{rl_words.data(), 1};
+  set_random_prev_actions(rng, state, 0);
+  for (int32_t episode_steps : {0, 2}) {
+    bo::ObsSnapshot snap{};
+    rl::fill_obs_snapshot(a, &state, 0, episode_steps, 55, snap);
+    float reset_out[2][32];
+    float persist_out[2][32];
+    for (int32_t p = 0; p < 2; ++p) {
+      for (int32_t i = 0; i < 32; ++i) {
+        reset_out[p][i] = -9.f;
+        persist_out[p][i] = -9.f;
+      }
+    }
+    bo::ObsOutputView reset_view{&reset_out[0][0], 32, 32};
+    bo::ObsOutputView persist_view{&persist_out[0][0], 32, 32};
+    bo::evaluate_obs_spec(reset_lowered->view(), snap, &reset_view, 1);
+    bo::evaluate_obs_spec(persist_lowered->view(), snap, &persist_view, 1);
+    for (int32_t p = 0; p < 2; ++p) {
+      for (int32_t lag = 0; lag < 4; ++lag) {
+        for (int32_t c = 0; c < 8; ++c) {
+          const float want_reset =
+              lag < episode_steps ? snap.prev_actions[p][lag][c] : 0.f;
+          const float want_persist = snap.prev_actions[p][lag][c];
+          expect_same_bits(reset_out[p][lag * 8 + c], want_reset,
+                           "history_reset_value");
+          expect_same_bits(persist_out[p][lag * 8 + c], want_persist,
+                           "history_persist_value");
+        }
+      }
+    }
+  }
+  bo::ObsSnapshot snap_none{};
+  rl::fill_obs_snapshot(a, nullptr, 0, 0, 55, snap_none);
+  float persist_none[2][32];
+  for (int32_t p = 0; p < 2; ++p) {
+    for (int32_t i = 0; i < 32; ++i) persist_none[p][i] = -9.f;
+  }
+  bo::ObsOutputView persist_none_view{&persist_none[0][0], 32, 32};
+  bo::evaluate_obs_spec(persist_lowered->view(), snap_none,
+                        &persist_none_view, 1);
+  for (int32_t p = 0; p < 2; ++p) {
+    for (int32_t i = 0; i < 32; ++i) {
+      expect_same_bits(persist_none[p][i], 0.f, "history_persist_no_state");
+    }
+  }
+}
+
+void test_lowered_anchor_kinds() {
+  const rl::AnchorKind host_kinds[] = {
+      rl::AnchorKind::kBall, rl::AnchorKind::kBlueGoal,
+      rl::AnchorKind::kOrangeGoal, rl::AnchorKind::kSelfCar,
+      rl::AnchorKind::kOpponentCar};
+  const bo::ObsAnchorKind dev_kinds[] = {
+      bo::ObsAnchorKind::kBall, bo::ObsAnchorKind::kBlueGoal,
+      bo::ObsAnchorKind::kOrangeGoal, bo::ObsAnchorKind::kSelfCar,
+      bo::ObsAnchorKind::kOpponentCar};
+  rl::ObsSpec spec;
+  spec.outputs.push_back(rl::make_output_spec(
+      "anchors", rl::OutputLayout::kScalarFlat,
+      rl::make_output_dimension({2, 10})));
+  for (int32_t k = 0; k < 5; ++k) {
+    rl::ScalarBlockSection section;
+    section.output_id = 0;
+    section.start_offset = k * 2;
+    section.scope = rl::PlayerScope::kPerPlayer;
+    section.frame = rl::ObsFrame::kAnchorRelative;
+    section.anchor = host_kinds[k];
+    section.fields.push_back(
+        rl::make_obs_field(ObsSource::kSelfCar, ObsProperty::kPosX));
+    section.fields.push_back(
+        rl::make_obs_field(ObsSource::kSelfCar, ObsProperty::kVelX));
+    spec.sections.emplace_back(section);
+  }
+  expect_true(rl::validate_obs_spec(spec).has_value(),
+              "anchor_kinds_host_valid");
+  auto lowered = rl::lower_obs_spec(spec);
+  expect_true(lowered.has_value(), "anchor_kinds_lower_ok");
+  if (!lowered.has_value()) return;
+  expect_int(lowered->scalar_blocks.size(), 5, "anchor_kinds_scalar_count");
+  if (lowered->scalar_blocks.size() != 5) return;
+  for (int32_t k = 0; k < 5; ++k) {
+    const bo::ScalarBlockSection& block = lowered->scalar_blocks[k];
+    expect_true(block.fields[0].anchor.kind == dev_kinds[k],
+                "anchor_kind_descriptor_x");
+    expect_true(block.fields[1].anchor.kind == dev_kinds[k],
+                "anchor_kind_descriptor_vel_x");
+  }
+  std::mt19937 rng(4242);
+  const rsc::env::Arena1v1 a = random_arena(rng, 4242, false);
+  bo::ObsSnapshot snap{};
+  rl::fill_obs_snapshot(a, nullptr, 0, 3, 71, snap);
+  for (int32_t p = 0; p < 2; ++p) {
+    const bool orange = p == 1;
+    const Vec3 anchors[5] = {
+        snap.ball.pos,
+        {0.f, -bo::kObsGoalCenterY, 0.f},
+        {0.f, bo::kObsGoalCenterY, 0.f},
+        snap.cars[p].pos,
+        snap.cars[1 - p].pos,
+    };
+    float row[10]{};
+    for (int32_t k = 0; k < 5; ++k) {
+      bo::eval_scalar_block(lowered->scalar_blocks[k], snap, p, row, 10);
+      const float want_x =
+          orange ? -(snap.cars[p].pos.x - anchors[k].x)
+                 : snap.cars[p].pos.x - anchors[k].x;
+      const float want_v =
+          orange ? -snap.cars[p].vel.x : snap.cars[p].vel.x;
+      expect_near(row[k * 2], want_x, 1e-4f, "lower_anchor_point_x");
+      expect_near(row[k * 2 + 1], want_v, 1e-4f, "lower_anchor_vector_x");
+    }
+  }
+  rl::ObsSpec token_spec;
+  token_spec.outputs.push_back(rl::make_output_spec(
+      "anchor_kv", rl::OutputLayout::kEntityToken,
+      rl::make_output_dimension({2, 1, 1})));
+  rl::EntityTokenSection section;
+  section.output_id = 0;
+  section.token_count = 1;
+  section.features_per_token = 1;
+  section.scope = rl::PlayerScope::kPerPlayer;
+  section.frame = rl::ObsFrame::kAnchorRelative;
+  section.anchor = rl::AnchorKind::kOpponentCar;
+  rl::EntityTokenRow row;
+  row.entity = rl::TokenEntity::kBall;
+  row.fields.push_back(
+      rl::make_obs_field(ObsSource::kBall, ObsProperty::kBallPosY));
+  section.tokens.push_back(row);
+  token_spec.sections.emplace_back(section);
+  expect_true(rl::validate_obs_spec(token_spec).has_value(),
+              "anchor_token_host_valid");
+  auto token_lowered = rl::lower_obs_spec(token_spec);
+  expect_true(token_lowered.has_value(), "anchor_token_lower_ok");
+  if (!token_lowered.has_value() || token_lowered->entity_tokens.empty()) {
+    return;
+  }
+  expect_true(token_lowered->entity_tokens[0].fields[0].anchor.kind ==
+                  bo::ObsAnchorKind::kOpponentCar,
+              "anchor_token_descriptor");
+  float token_out[2] = {-9.f, -9.f};
+  bo::ObsOutputView token_view{token_out, 1, 1};
+  bo::evaluate_obs_spec(token_lowered->view(), snap, &token_view, 1);
+  for (int32_t p = 0; p < 2; ++p) {
+    const Vec3 anchor = snap.cars[1 - p].pos;
+    const float rel = snap.ball.pos.y - anchor.y;
+    const float want = p == 1 ? -rel : rel;
+    expect_near(token_out[p], want, 1e-4f, "anchor_token_value");
+  }
+}
+
 }
 
 int main() {
@@ -1241,6 +1599,10 @@ int main() {
   test_nexto_profile();
   test_validation_and_gaps();
   test_generic_mapping();
+  test_snapshot_step_counters();
+  test_lowered_field_flags();
+  test_lowered_history_reset_modes();
+  test_lowered_anchor_kinds();
   std::printf("failures=%d\n", g_failures);
   return g_failures == 0 ? 0 : 1;
 }

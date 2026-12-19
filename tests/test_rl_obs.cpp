@@ -102,6 +102,7 @@ void fill_history(ObsSnapshot& snapshot) {
   }
   snapshot.episode_steps = 3;
   snapshot.total_steps = 4321;
+  snapshot.steps_since_touch = 17;
 }
 
 ObsSnapshot make_main_snapshot() {
@@ -310,6 +311,9 @@ float ref_property_at(const ObsSnapshot& s, ObsSource source, ObsProperty prop,
   }
   if (prop == ObsProperty::kTotalSteps) {
     return static_cast<float>(s.total_steps);
+  }
+  if (prop == ObsProperty::kStepsSinceTouch) {
+    return static_cast<float>(s.steps_since_touch);
   }
   const int p = player == 1 ? 1 : 0;
   const RefEnt e = ref_resolve(s, source, player, pad, lag, component);
@@ -614,6 +618,37 @@ void test_frame_anchor() {
                                ObsFrame::kAnchorRelative, p, world),
                mirror_ref(vec, orange), 1e-5f, "anchor_custom_vector");
   }
+  const ObsAnchorSpec anchors[] = {
+      {ObsAnchorKind::kBall, {}},
+      {ObsAnchorKind::kWorldPoint, custom},
+      {ObsAnchorKind::kBlueGoal, {}},
+      {ObsAnchorKind::kOrangeGoal, {}},
+      {ObsAnchorKind::kSelfCar, {}},
+      {ObsAnchorKind::kOpponentCar, {}},
+  };
+  for (int p = 0; p < 2; ++p) {
+    const bool orange = p == 1;
+    const Vec3 positions[] = {
+        s.ball.pos,
+        custom,
+        {0.f, -kObsGoalCenterY, 0.f},
+        {0.f, kObsGoalCenterY, 0.f},
+        s.cars[p].pos,
+        s.cars[1 - p].pos,
+    };
+    for (int i = 0; i < 6; ++i) {
+      expect_vec(anchor_position(s, anchors[i], p), positions[i], 0.f,
+                 "anchor_position_kind");
+      expect_vec(apply_transform(s, ObsValueKind::kPoint, point,
+                                 ObsFrame::kAnchorRelative, p, anchors[i]),
+                 mirror_ref(point - positions[i], orange), 1e-5f,
+                 "anchor_kind_point");
+      expect_vec(apply_transform(s, ObsValueKind::kVector, vec,
+                                 ObsFrame::kAnchorRelative, p, anchors[i]),
+                 mirror_ref(vec, orange), 1e-5f, "anchor_kind_vector");
+    }
+  }
+  expect_near(kObsGoalCenterY, 5124.25f, 0.f, "anchor_goal_center_y");
 }
 
 ObsField make_field(ObsSource source, ObsProperty property,
@@ -675,6 +710,43 @@ void test_scalar_field_affine_masks() {
   history_field.component = 3;
   expect_near(eval_obs_field(s, history_field, 1), s.prev_actions[1][1][3], 0.f,
               "field_history_context");
+  ObsField mirror_flag =
+      make_field(ObsSource::kOpponentCar, ObsProperty::kPosX,
+                 ObsFrame::kWorld, 2.f, 3.f);
+  mirror_flag.flags = kFieldMirror;
+  expect_near(eval_obs_field(s, mirror_flag, 0), s.cars[1].pos.x * 2.f + 3.f,
+              1e-5f, "field_mirror_flag_blue");
+  expect_near(eval_obs_field(s, mirror_flag, 1),
+              -s.cars[0].pos.x * 2.f + 3.f, 1e-5f,
+              "field_mirror_flag_orange");
+  ObsField double_mirror =
+      make_field(ObsSource::kSelfCar, ObsProperty::kPosX,
+                 ObsFrame::kTeamMirror, 1.f, 0.f);
+  double_mirror.flags = kFieldMirror;
+  expect_near(eval_obs_field(s, double_mirror, 0), s.cars[0].pos.x, 1e-5f,
+              "field_double_mirror_blue");
+  expect_near(eval_obs_field(s, double_mirror, 1), s.cars[1].pos.x, 1e-5f,
+              "field_double_mirror_orange");
+  ObsField mask_flag = make_field(ObsSource::kSelfCar, ObsProperty::kOnGround,
+                                  ObsFrame::kWorld, 2.f, 5.f);
+  mask_flag.flags = kFieldMask;
+  expect_near(eval_obs_field(s, mask_flag, 0), 5.f, 0.f,
+              "field_mask_flag_blue");
+  expect_near(eval_obs_field(s, mask_flag, 1), 7.f, 0.f,
+              "field_mask_flag_orange");
+  ObsField mask_nonbool = make_field(ObsSource::kSelfCar, ObsProperty::kBoost,
+                                     ObsFrame::kWorld, 2.f, 5.f);
+  mask_nonbool.flags = kFieldMask;
+  expect_near(eval_obs_field(s, mask_nonbool, 0), 7.f, 0.f,
+              "field_mask_canonical_blue");
+  expect_near(eval_obs_field(s, mask_nonbool, 1), 7.f, 0.f,
+              "field_mask_canonical_orange");
+  ObsField both_flags = mask_nonbool;
+  both_flags.flags = kFieldMask | kFieldMirror;
+  expect_near(eval_obs_field(s, both_flags, 0), 7.f, 0.f,
+              "field_mask_mirror_blue");
+  expect_near(eval_obs_field(s, both_flags, 1), 3.f, 0.f,
+              "field_mask_mirror_orange");
 }
 
 void test_scalar_block_rows() {
@@ -872,6 +944,54 @@ void test_pad_tokens() {
   expect_near(bad[1], 6.f, 0.f, "pad_valid_order_affine");
 }
 
+void test_field_flags_shared_and_tokens() {
+  const ObsSnapshot s = make_main_snapshot();
+  ScalarBlockSection shared{};
+  shared.output_id = 0;
+  shared.start = 0;
+  shared.scope = ObsScope::kShared;
+  shared.field_count = 1;
+  shared.fields[0] =
+      make_field(ObsSource::kBall, ObsProperty::kPosX,
+                 ObsFrame::kWorld, 2.f, 1.f);
+  shared.fields[0].flags = kFieldMirror;
+  float shared_row[1]{};
+  eval_scalar_section_output(shared, s, {shared_row, 1, 0});
+  expect_near(shared_row[0], s.ball.pos.x * 2.f + 1.f, 1e-5f,
+              "field_mirror_shared_no_sign_effect");
+  EntityTokenSection entity{};
+  entity.output_id = 0;
+  entity.start = 0;
+  entity.scope = ObsScope::kPerPlayer;
+  entity.token_count = 1;
+  entity.stride = 1;
+  entity.token_slots[0] = ObsTokenSlot::kCarSlot0;
+  entity.fields[0] =
+      make_field(ObsSource::kToken, ObsProperty::kPosX, ObsFrame::kWorld);
+  entity.fields[0].flags = kFieldMirror;
+  float token_row[1]{};
+  eval_entity_token(entity, s, 0, token_row, 1);
+  expect_near(token_row[0], s.cars[0].pos.x, 1e-5f,
+              "field_mirror_token_blue");
+  eval_entity_token(entity, s, 1, token_row, 1);
+  expect_near(token_row[0], -s.cars[0].pos.x, 1e-5f,
+              "field_mirror_token_orange");
+  PadTokenSection pad{};
+  pad.output_id = 0;
+  pad.start = 0;
+  pad.scope = ObsScope::kPerPlayer;
+  pad.stride = 1;
+  pad.fields[0] = make_field(ObsSource::kToken, ObsProperty::kPadActive);
+  pad.fields[0].flags = kFieldMask;
+  pad.fields[0].scale = 2.f;
+  pad.fields[0].bias = -1.f;
+  float pad_row[1]{};
+  eval_pad_token(pad, s, 0, pad_row, 1);
+  const float active = (s.pads[0].flags & kPadFlagActive) != 0u ? 1.f : 0.f;
+  expect_near(pad_row[0], active * 2.f - 1.f, 0.f,
+              "field_mask_pad_token");
+}
+
 constexpr float kNextoBoostLocs[34][3] = {
     {0.0f, -4240.0f, 70.0f},     {-1792.0f, -4184.0f, 70.0f},
     {1792.0f, -4184.0f, 70.0f},  {-3072.0f, -4096.0f, 73.0f},
@@ -1039,6 +1159,32 @@ void test_action_history_reset() {
   expect_near(eval_property_at(s, ObsSource::kPrevAction,
                                ObsProperty::kPrevAction, 0, 0, 1, 0),
               0.f, 0.f, "history_property_stale_lag1_zero");
+  section.reset_on_done = false;
+  s.episode_steps = 0;
+  float persistent[2 + 4 * 8];
+  for (float& v : persistent) v = -9.f;
+  eval_action_history(section, s, 1, persistent, 2 + 4 * 8);
+  for (int lag = 0; lag < 4; ++lag) {
+    for (int c = 0; c < 8; ++c) {
+      expect_near(persistent[2 + lag * 8 + c], s.prev_actions[1][lag][c], 0.f,
+                  "history_persistent_lag");
+    }
+  }
+  s.episode_steps = 2;
+  eval_action_history(section, s, 0, persistent, 2 + 4 * 8);
+  for (int lag = 0; lag < 4; ++lag) {
+    for (int c = 0; c < 8; ++c) {
+      expect_near(persistent[2 + lag * 8 + c], s.prev_actions[0][lag][c], 0.f,
+                  "history_persistent_across_reset");
+    }
+  }
+  s.episode_steps = 0;
+  ObsField prev_field =
+      make_field(ObsSource::kPrevAction, ObsProperty::kPrevAction);
+  prev_field.lag = 1;
+  prev_field.component = 4;
+  expect_near(eval_obs_field(s, prev_field, 0), 0.f, 0.f,
+              "history_field_resets_on_done");
 }
 
 void fill_nexto_q_fields(ObsField* f) {
@@ -1457,6 +1603,7 @@ int main() {
   test_host_scope_layout();
   test_entity_tokens();
   test_pad_tokens();
+  test_field_flags_shared_and_tokens();
   test_qm_pad_order();
   test_action_history();
   test_action_history_reset();
