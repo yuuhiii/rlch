@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 #include "env_kernel.h"
 #include "rsc/env_step.h"
 
@@ -7,11 +9,18 @@ namespace rsc::env {
 
 template <int32_t C> constexpr int32_t kColdWarpsPerBlock = 2;
 
+template <int32_t C>
+using CoupledSysT = solve::SystemT<1 + C, pair::MatchSysTraits<C>::kMaxRows,
+                                   pair::MatchSysTraits<C>::kMaxFrictions>;
+using BallOnlySys = solve::SystemT<1, 17, 1>;
+
+template <int32_t C>
+constexpr size_t kMaxSysBytes = sizeof(CoupledSysT<C>) > sizeof(BallOnlySys)
+                                    ? sizeof(CoupledSysT<C>)
+                                    : sizeof(BallOnlySys);
+
 template <int32_t C> struct ArenaScratch {
-  union {
-    ArenaMatch<C> a;
-    uint32_t a_words[kStructWords<ArenaMatch<C>>];
-  };
+  ArenaMatch<C> a;
   car::Controls ctrls[C];
   car::Forces f[C];
   car::WheelFrames fs[C];
@@ -28,12 +37,7 @@ template <int32_t C> struct ArenaScratch {
   Vec3 car_cache[C];
   float pre_boost[C];
   ball::ContactList ball_list;
-  union {
-    solve::SystemT<1 + C, pair::MatchSysTraits<C>::kMaxRows,
-                   pair::MatchSysTraits<C>::kMaxFrictions>
-        coupled;
-    solve::SystemT<1, 17, 1> ball_only;
-  } sys;
+  alignas(16) uint8_t sys_storage[kMaxSysBytes<C>];
   int32_t ball_hit;
   int32_t asleep;
   int32_t need_coupled;
@@ -41,6 +45,16 @@ template <int32_t C> struct ArenaScratch {
   uint32_t pad_lo_mask;
   uint32_t pad_hi_mask;
 };
+
+template <int32_t C>
+__device__ inline CoupledSysT<C> &coupled_sys(ArenaScratch<C> &ws) {
+  return *reinterpret_cast<CoupledSysT<C> *>(ws.sys_storage);
+}
+
+template <int32_t C>
+__device__ inline BallOnlySys &ball_only_sys(ArenaScratch<C> &ws) {
+  return *reinterpret_cast<BallOnlySys *>(ws.sys_storage);
+}
 
 template <int32_t C>
 __device__ inline void warp_pads_pre_tick(ArenaScratch<C> &ws, int32_t lane) {
@@ -175,10 +189,8 @@ __device__ inline void warp_solve_coupled(ArenaScratch<C> &ws,
                           ws.car_cache[cb], ws.ev.bump[ca], ws.ev.demo[ca]);
     }
   }
-  using CoupledSys = solve::SystemT<1 + C, pair::MatchSysTraits<C>::kMaxRows,
-                                    pair::MatchSysTraits<C>::kMaxFrictions>;
-  auto &sys = ws.sys.coupled;
-  sys = CoupledSys{};
+  auto &sys = coupled_sys(ws);
+  sys = CoupledSysT<C>{};
   if (ball_hit)
     ball::setup_body(sys.bodies[0], ws.a.ball, asleep);
   for (int32_t k = 0; k < num_cars; ++k) {
@@ -284,19 +296,19 @@ step_match_cold_warp_tick(ArenaScratch<C> &ws, const Shared &shared,
     __syncwarp();
     if (lane == 0)
       ball::step_into(ws.a.ball, shared.arena, shared.bp, ws.ball_list,
-                      ws.sys.ball_only);
+                      ball_only_sys(ws));
   } else {
     if (lane == 0)
       warp_solve_coupled(ws, shared, ws.a.tick, num_blue, num_cars);
     __syncwarp();
     if (lane < num_cars && !ws.a.cars[lane].is_demoed) {
-      pair::write_back_car(ws.a.cars[lane], ws.sys.coupled.bodies[1 + lane],
+      pair::write_back_car(ws.a.cars[lane], coupled_sys(ws).bodies[1 + lane],
                            ws.car_cache[lane]);
     }
     __syncwarp();
     if (lane == 0 && ws.ball_hit == 0)
       ball::step_into(ws.a.ball, shared.arena, shared.bp, ws.ball_list,
-                      ws.sys.ball_only);
+                      ball_only_sys(ws));
   }
   __syncwarp();
   warp_finish_tick(ws, shared, num_cars, lane);
@@ -312,18 +324,22 @@ __global__ void __launch_bounds__(kColdWarpsPerBlock<C> * 32, 4)
                                 int32_t num_blue, int32_t num_cars,
                                 int32_t ticks) {
   constexpr int32_t W = kColdWarpsPerBlock<C>;
-  static_assert(sizeof(ArenaScratch<C>) * W <= 49152);
-  __shared__ ArenaScratch<C> smem[W];
+  static_assert(alignof(ArenaScratch<C>) <= 16);
+  static_assert(offsetof(ArenaScratch<C>, a) == 0);
+  constexpr size_t kScratchVecs = (sizeof(ArenaScratch<C>) + 15) / 16;
+  __shared__ uint4 smem_raw[W][kScratchVecs];
+  static_assert(sizeof(smem_raw) <= 49152);
   const int32_t warp_in_block = threadIdx.x >> 5;
   const int32_t lane = threadIdx.x & 31;
   const int32_t slot = blockIdx.x * W + warp_in_block;
   if (slot >= *active_count)
     return;
-  ArenaScratch<C> &ws = smem[warp_in_block];
+  ArenaScratch<C> &ws =
+      *reinterpret_cast<ArenaScratch<C> *>(smem_raw[warp_in_block]);
+  uint32_t *a_words = reinterpret_cast<uint32_t *>(smem_raw[warp_in_block]);
   const int32_t idx = active[slot];
   for (int32_t off = lane; off < kStructWords<ArenaMatch<C>>; off += 32) {
-    ws.a_words[off] =
-        state.words[static_cast<size_t>(off) * state.capacity + idx];
+    a_words[off] = state.words[static_cast<size_t>(off) * state.capacity + idx];
   }
   if (lane < num_cars) {
     ws.ctrls[lane] = decode_controls(
@@ -344,8 +360,7 @@ __global__ void __launch_bounds__(kColdWarpsPerBlock<C> * 32, 4)
     step_match_cold_warp_tick<C>(ws, shared, num_blue, num_cars, lane);
   }
   for (int32_t off = lane; off < kStructWords<ArenaMatch<C>>; off += 32) {
-    state.words[static_cast<size_t>(off) * state.capacity + idx] =
-        ws.a_words[off];
+    state.words[static_cast<size_t>(off) * state.capacity + idx] = a_words[off];
   }
   if (lane == 0)
     accumulate_match_stats<C>(ws.a, num_blue, num_cars, stats);
