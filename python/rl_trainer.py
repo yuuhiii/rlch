@@ -286,6 +286,12 @@ def _materialize_action_table(value: Any) -> Any:
     return torch.as_tensor(value, dtype=torch.float32)
 
 
+def _place_action_table(value: Any, device: torch.device | None) -> Any:
+    if value is None or device is None:
+        return value
+    return torch.as_tensor(value).to(device=device, dtype=torch.float32).contiguous()
+
+
 def _normalize_env_profile_raw(raw: Mapping[str, Any]) -> dict[str, Any]:
     out = dict(raw)
     for alias, target in _ENV_ALIASES.items():
@@ -1171,7 +1177,11 @@ class RLTrainEnv:
         reward_profile = cfg["reward_profile"]
         reset_profile = cfg["reset_profile"]
         action_profile = cfg["action_profile"]
-        action_table = cfg["action_table"]
+        action_table = _place_action_table(
+            cfg["action_table"],
+            torch.device("cuda", int(device_index))
+            if torch.cuda.is_available() else None,
+        )
         ticks = cfg["ticks"]
         max_episode_steps = cfg["max_episode_steps"]
         max_steps_since_touch = cfg["max_steps_since_touch"]
