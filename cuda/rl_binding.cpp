@@ -26,6 +26,7 @@
 #include "rsc/broadphase.h"
 #include "rsc/cmf.h"
 #include "rsc/grid_bp.h"
+#include "rsc/interior_box.h"
 #include "rsc/rl_obs_lower.h"
 #include "rsc/rl_reward_lower.h"
 
@@ -944,6 +945,8 @@ struct GeometryBuffers {
     shared.bp.static_hi = device_ptr<rsc::Vec3>(static_hi);
     shared.bp.quicksort_perm = device_ptr<uint8_t>(perm);
     shared.layout = device_ptr<rsc::pads::PadLayout>(layout);
+    rsc::env::fill_interior_boxes(shared, geom.tris.data(),
+                                  static_cast<int32_t>(geom.tris.size()));
   }
 };
 

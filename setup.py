@@ -4,6 +4,9 @@ import torch
 from setuptools import setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
+ROOT = os.path.dirname(os.path.abspath(__file__))
+if "MAX_JOBS" not in os.environ:
+    os.environ["MAX_JOBS"] = str(os.cpu_count() or 4)
 if "TORCH_CUDA_ARCH_LIST" not in os.environ and torch.cuda.is_available():
     major, minor = torch.cuda.get_device_capability()
     os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
@@ -12,6 +15,9 @@ sources = [
     "cuda/binding.cpp",
     "cuda/rl_binding.cpp",
     "cuda/env_kernel.cu",
+    "cuda/env_kernel_2.cu",
+    "cuda/env_kernel_4.cu",
+    "cuda/env_kernel_6.cu",
     "cuda/rl_kernel.cu",
     "cuda/rl_obs_kernel_opt.cu",
     "src/cmf.cpp",
@@ -31,7 +37,7 @@ setup(
         CUDAExtension(
             "rocketsim_cuda_ext",
             sources,
-            include_dirs=["include", "cuda"],
+            include_dirs=[os.path.join(ROOT, "include"), os.path.join(ROOT, "cuda")],
             extra_compile_args={
                 "cxx": ["-O3", "-std=c++23"],
                 "nvcc": [
@@ -39,10 +45,11 @@ setup(
                     "-std=c++20",
                     "--expt-relaxed-constexpr",
                     "--ptxas-options=-v",
+                    "--threads=0",
                     "-lineinfo",
                 ],
             },
         )
     ],
-    cmdclass={"build_ext": BuildExtension},
+    cmdclass={"build_ext": BuildExtension.with_options(use_ninja=True)},
 )
