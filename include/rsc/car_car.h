@@ -294,9 +294,10 @@ RSC_HD inline void clip_face_face(const Sat &sat, const Box &ba, const Box &bb,
   const Vec3 ref_center = ref.center + ref_normal * half_at(ref.half, ref_axis);
   const Vec3 ax_u = box_axis(ref.basis, (ref_axis + 1) % 3);
   const Vec3 ax_v = box_axis(ref.basis, (ref_axis + 2) % 3);
-  Contact cand[8];
-  float px[8];
-  float py[8];
+  float depths[kMaxClipVertices];
+  uint8_t verts[kMaxClipVertices];
+  float px[kMaxClipVertices];
+  float py[kMaxClipVertices];
   int32_t n = 0;
   int32_t deepest_idx = 0;
   float deepest_val = -1.f;
@@ -304,10 +305,8 @@ RSC_HD inline void clip_face_face(const Sat &sat, const Box &ba, const Box &bb,
     const float depth = dot(ref_center - in_poly->v[i], ref_normal);
     if (depth < 0.f)
       continue;
-    const Vec3 on_ref = in_poly->v[i] + ref_normal * depth;
-    const Vec3 pa = ref_is_a ? on_ref : in_poly->v[i];
-    const Vec3 pb = ref_is_a ? in_poly->v[i] : on_ref;
-    cand[n] = {pa, pb, sat.min_axis, -depth};
+    depths[n] = depth;
+    verts[n] = static_cast<uint8_t>(i);
     const Vec3 rel = in_poly->v[i] - ref_center;
     px[n] = dot(rel, ax_u);
     py[n] = dot(rel, ax_v);
@@ -325,16 +324,22 @@ RSC_HD inline void clip_face_face(const Sat &sat, const Box &ba, const Box &bb,
     out.max_pen = sat.min_depth;
     return;
   }
+  auto make_pt = [&](int32_t k) -> Contact {
+    const Vec3 pt = in_poly->v[verts[k]];
+    const float d = depths[k];
+    const Vec3 on_ref = pt + ref_normal * d;
+    return {ref_is_a ? on_ref : pt, ref_is_a ? pt : on_ref, sat.min_axis, -d};
+  };
   if (n <= 4) {
     for (int32_t i = 0; i < n; ++i)
-      out.pts[i] = cand[i];
+      out.pts[i] = make_pt(i);
     out.count = n;
     return;
   }
   int32_t kept[4];
   cull_quad_points(px, py, n, deepest_idx, kept);
   for (int32_t i = 0; i < 4; ++i)
-    out.pts[i] = cand[kept[i]];
+    out.pts[i] = make_pt(kept[i]);
   out.count = 4;
 }
 
