@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "rsc/arena_view.h"
 #include "rsc/ball_car.h"
@@ -212,6 +214,8 @@ RSC_HD inline bool ball_world_contact_free(const ball::BallState &b,
     return false;
   }
   const ball::GatherBoxes g = ball::gather_boxes(b.pos);
+  if (interior_contains(sh.ball_free, g.qlo, g.qhi))
+    return true;
   const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
   bool hit = false;
   if (for_grid_aabb_any(
@@ -260,6 +264,8 @@ RSC_HD inline bool car_aabb_world_contact_free(Vec3 alo, Vec3 ahi,
   const float kz = 2048.f * kUuToBt;
   if (lo.z <= 0.f || hi.z >= kz || lo.x <= -kx || hi.x >= kx)
     return false;
+  if (interior_contains(sh.car_free, lo, hi))
+    return true;
   const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
   bool hit = false;
   if (for_grid_aabb_any(
@@ -381,9 +387,10 @@ RSC_HD inline int32_t step_1v0_hot_progress(Arena &a, const car::Controls &c,
   return ticks;
 }
 
-template <int32_t C>
-RSC_HD inline bool hot_tick_eligible_match(const ArenaMatch<C> &a,
-                                           const Shared &sh, int32_t num_cars) {
+template <int32_t C, class CarAt>
+RSC_HD inline bool hot_eligible_core(const ball::BallState &ball,
+                                     const CarAt &car_at, const Shared &sh,
+                                     int32_t num_cars) {
   const car::BoxDims dims = car::box_dims(sh.cfg);
   const float car_thresh = dims.margin + 0.04f;
   const float ball_reach = ball::kRadius + dims.margin + length(dims.core) +
@@ -394,8 +401,9 @@ RSC_HD inline bool hot_tick_eligible_match(const ArenaMatch<C> &a,
 #pragma unroll 1
 #endif
   for (int32_t k = 0; k < num_cars; ++k) {
-    if (!hot_car_eligible(a.cars[k], a.ball, ball_reach, car_thresh, sh.cfg, sh,
-                          clo[k], chi[k])) {
+    auto &&c = car_at(k);
+    if (!hot_car_eligible(c, ball, ball_reach, car_thresh, sh.cfg, sh, clo[k],
+                          chi[k])) {
       return false;
     }
   }
@@ -408,15 +416,65 @@ RSC_HD inline bool hot_tick_eligible_match(const ArenaMatch<C> &a,
       }
     }
   }
-  return hot_ball_free(a.ball, sh);
+  return hot_ball_free(ball, sh);
+}
+
+template <int32_t C>
+RSC_HD inline bool hot_tick_eligible_match(const ArenaMatch<C> &a,
+                                           const Shared &sh, int32_t num_cars) {
+  return hot_eligible_core<C>(
+      a.ball, [&a](int32_t k) -> const car::State & { return a.cars[k]; }, sh,
+      num_cars);
+}
+
+template <class Loader>
+RSC_HD inline float probe_f32(const Loader &ld, size_t byte_off) {
+  const uint32_t w = ld.word(byte_off);
+  float f;
+  std::memcpy(&f, &w, sizeof(f));
+  return f;
+}
+
+template <class Loader>
+RSC_HD inline Vec3 probe_vec3(const Loader &ld, size_t byte_off) {
+  return {probe_f32(ld, byte_off), probe_f32(ld, byte_off + 4),
+          probe_f32(ld, byte_off + 8)};
+}
+
+template <int32_t C, class Loader>
+RSC_HD inline car::State probe_car(const Loader &ld, int32_t k) {
+  const size_t off = offsetof(ArenaMatch<C>, cars) +
+                     static_cast<size_t>(k) * sizeof(car::State);
+  car::State s;
+  s.pos = probe_vec3(ld, off + offsetof(car::State, pos));
+  const size_t basis_off = off + offsetof(car::State, basis);
+  s.basis = {probe_vec3(ld, basis_off), probe_vec3(ld, basis_off + 12),
+             probe_vec3(ld, basis_off + 24)};
+  const size_t flag_off = off + offsetof(car::State, is_demoed);
+  const uint32_t w = ld.word(flag_off & ~size_t{3});
+  s.is_demoed = ((w >> ((flag_off & 3u) * 8u)) & 0xFFu) != 0u;
+  return s;
+}
+
+template <int32_t C, class Loader>
+RSC_HD inline bool hot_probe_eligible_match(const Loader &ld, const Shared &sh,
+                                            int32_t num_cars) {
+  ball::BallState ball;
+  const size_t ball_off = offsetof(ArenaMatch<C>, ball);
+  ball.pos = probe_vec3(ld, ball_off + offsetof(ball::BallState, pos));
+  ball.vel = probe_vec3(ld, ball_off + offsetof(ball::BallState, vel));
+  ball.ang_vel = probe_vec3(ld, ball_off + offsetof(ball::BallState, ang_vel));
+  return hot_eligible_core<C>(
+      ball, [&ld](int32_t k) { return probe_car<C>(ld, k); }, sh, num_cars);
 }
 
 template <int32_t C>
 RSC_HD inline bool step_match_tick_hot(ArenaMatch<C> &a,
                                        const car::Controls controls[C],
-                                       const Shared &sh, int32_t num_cars) {
+                                       const Shared &sh, int32_t num_cars,
+                                       bool eligibility_known = false) {
   constexpr float dt = 1.f / 120.f;
-  if (!hot_tick_eligible_match<C>(a, sh, num_cars))
+  if (!eligibility_known && !hot_tick_eligible_match<C>(a, sh, num_cars))
     return false;
   pads::PadLocksT<C> locks;
   pads::pre_tick(a.pads, locks, kDt);
@@ -456,12 +514,14 @@ RSC_HD inline bool step_match_tick_hot(ArenaMatch<C> &a,
 template <int32_t C>
 RSC_HD inline int32_t
 step_match_hot_progress(ArenaMatch<C> &a, const car::Controls controls[C],
-                        const Shared &sh, int32_t ticks, int32_t num_cars) {
+                        const Shared &sh, int32_t ticks, int32_t num_cars,
+                        bool first_tick_checked = false) {
   clear_match_events<C>(a, num_cars);
   if (ticks > 255)
     return 0;
   for (int32_t i = 0; i < ticks; ++i) {
-    if (!step_match_tick_hot<C>(a, controls, sh, num_cars))
+    if (!step_match_tick_hot<C>(a, controls, sh, num_cars,
+                                first_tick_checked && i == 0))
       return i;
   }
   return ticks;

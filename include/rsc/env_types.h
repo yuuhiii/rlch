@@ -153,11 +153,23 @@ RSC_HD inline void store_arena(const ArenaSoa &soa, int32_t i, const Arena &a) {
   store_soa(soa, i, a);
 }
 
+struct InteriorBox {
+  Vec3 lo = {1.f, 1.f, 1.f};
+  Vec3 hi = {-1.f, -1.f, -1.f};
+};
+
+RSC_HD inline bool interior_contains(const InteriorBox &b, Vec3 lo, Vec3 hi) {
+  return lo.x >= b.lo.x && lo.y >= b.lo.y && lo.z >= b.lo.z && hi.x <= b.hi.x &&
+         hi.y <= b.hi.y && hi.z <= b.hi.z;
+}
+
 struct Shared {
   ArenaView arena;
   BroadphaseView bp;
   const pads::PadLayout *layout = nullptr;
   car::Config cfg;
+  InteriorBox car_free;
+  InteriorBox ball_free;
 };
 
 } // namespace rsc::env

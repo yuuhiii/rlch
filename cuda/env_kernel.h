@@ -20,6 +20,13 @@ constexpr int32_t kStatPickupsBlue = 8;
 constexpr int32_t kStatPickupsOrange = 9;
 constexpr int32_t kNumDeviceStats = 10;
 
+constexpr int32_t kWarpColdMaxCount = 2048;
+
+inline int32_t &warp_cold_max_count() {
+  static int32_t value = kWarpColdMaxCount;
+  return value;
+}
+
 struct StepScratch {
   int32_t *active = nullptr;
   uint8_t *remaining = nullptr;

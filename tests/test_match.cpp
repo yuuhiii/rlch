@@ -10,6 +10,8 @@
 #include "rsc/broadphase.h"
 #include "rsc/cmf.h"
 #include "rsc/env_step.h"
+#include "rsc/grid_bp.h"
+#include "rsc/interior_box.h"
 
 namespace {
 
@@ -306,6 +308,208 @@ int run_hot_cold_identity(const rsc::env::Shared &sh) {
   return 0;
 }
 
+template <int32_t C> struct StructWordLoader {
+  const rsc::env::ArenaMatch<C> &arena;
+
+  uint32_t word(size_t byte_off) const {
+    uint32_t w = 0;
+    std::memcpy(&w, reinterpret_cast<const char *>(&arena) + byte_off,
+                sizeof(w));
+    return w;
+  }
+};
+
+struct SampleRng {
+  uint32_t state;
+
+  float uniform(float lo, float hi) {
+    state = state * 1664525u + 1013904223u;
+    const float t = static_cast<float>(state >> 8) * (1.f / 16777216.f);
+    return lo + (hi - lo) * t;
+  }
+};
+
+template <int32_t C>
+void randomize_arena(rsc::env::ArenaMatch<C> &a, SampleRng &r, int num_cars) {
+  a = rsc::env::ArenaMatch<C>{};
+  const rsc::Vec3 ball_uu = {r.uniform(-4300.f, 4300.f),
+                             r.uniform(-5400.f, 5400.f),
+                             r.uniform(0.f, 2100.f)};
+  const bool asleep = r.uniform(0.f, 1.f) < 0.5f;
+  const rsc::Vec3 vel_uu =
+      asleep ? rsc::Vec3{}
+             : rsc::Vec3{r.uniform(-2000.f, 2000.f), r.uniform(-2000.f, 2000.f),
+                         r.uniform(-2000.f, 2000.f)};
+  a.ball = rsc::ball::from_uu(ball_uu, vel_uu, {});
+  for (int k = 0; k < num_cars; ++k) {
+    const bool near_ball = r.uniform(0.f, 1.f) < 0.4f;
+    rsc::Vec3 pos_uu = {r.uniform(-4300.f, 4300.f), r.uniform(-5400.f, 5400.f),
+                        r.uniform(0.f, 2100.f)};
+    if (near_ball) {
+      pos_uu = ball_uu + rsc::Vec3{r.uniform(-400.f, 400.f),
+                                   r.uniform(-400.f, 400.f),
+                                   r.uniform(-300.f, 300.f)};
+    }
+    if (r.uniform(0.f, 1.f) < 0.5f)
+      pos_uu.z = 17.f;
+    const float yaw = r.uniform(-3.14159f, 3.14159f);
+    const float c = std::cos(yaw);
+    const float s = std::sin(yaw);
+    a.cars[k].pos = pos_uu * rsc::kUuToBt;
+    a.cars[k].basis = {{c, s, 0.f}, {-s, c, 0.f}, {0.f, 0.f, 1.f}};
+    a.cars[k].is_demoed = r.uniform(0.f, 1.f) < 0.05f;
+  }
+}
+
+template <int32_t C>
+int verify_probe_case(const rsc::env::Shared &sh, int num_cars, int samples,
+                      uint32_t seed) {
+  SampleRng rng{seed};
+  int eligible = 0;
+  int ineligible = 0;
+  for (int i = 0; i < samples; ++i) {
+    rsc::env::ArenaMatch<C> a;
+    randomize_arena<C>(a, rng, num_cars);
+    const bool full = rsc::env::hot_tick_eligible_match<C>(a, sh, num_cars);
+    const StructWordLoader<C> ld{a};
+    const bool probe = rsc::env::hot_probe_eligible_match<C>(ld, sh, num_cars);
+    if (full != probe) {
+      std::fprintf(stderr, "probe mismatch C=%d sample %d full=%d probe=%d\n",
+                   C, i, full, probe);
+      return -1;
+    }
+    (full ? eligible : ineligible)++;
+  }
+  if (eligible == 0 || ineligible == 0) {
+    std::fprintf(stderr, "probe case C=%d one-sided (%d/%d)\n", C, eligible,
+                 ineligible);
+    return -1;
+  }
+  std::printf("  C=%d cars=%d eligible=%d ineligible=%d\n", C, num_cars,
+              eligible, ineligible);
+  return samples;
+}
+
+int run_probe_identity(const rsc::env::Shared &sh) {
+  std::printf("probe_identity\n");
+  int total = 0;
+  const int n2 = verify_probe_case<2>(sh, 2, 4000, 11u);
+  const int n4 = verify_probe_case<4>(sh, 4, 4000, 23u);
+  const int n6 = verify_probe_case<6>(sh, 6, 4000, 37u);
+  const int n3 = verify_probe_case<4>(sh, 3, 2000, 41u);
+  if (n2 < 0 || n4 < 0 || n6 < 0 || n3 < 0)
+    return 1;
+  total = n2 + n4 + n6 + n3;
+  std::printf("probe_identity PASSED (%d samples match)\n", total);
+  return 0;
+}
+
+rsc::car::Mat3 random_rotation(SampleRng &r) {
+  const float yaw = r.uniform(-3.14159f, 3.14159f);
+  const float pitch = r.uniform(-1.5f, 1.5f);
+  const float roll = r.uniform(-3.14159f, 3.14159f);
+  const float cy = std::cos(yaw), sy = std::sin(yaw);
+  const float cp = std::cos(pitch), sp = std::sin(pitch);
+  const float cr = std::cos(roll), sr = std::sin(roll);
+  const rsc::Vec3 fwd = {cy * cp, sy * cp, sp};
+  const rsc::Vec3 right = {cy * sp * sr - sy * cr, sy * sp * sr + cy * cr,
+                           -cp * sr};
+  const rsc::Vec3 up = {cy * sp * cr + sy * sr, sy * sp * cr - cy * sr,
+                        cp * cr};
+  return {fwd, right, up};
+}
+
+struct InteriorTally {
+  int fast_hits = 0;
+  int free_count = 0;
+  int blocked_count = 0;
+};
+
+bool interior_case(const char *name, const rsc::env::Shared &plain,
+                   const rsc::env::Shared &fast, int samples, uint32_t seed,
+                   InteriorTally &tally) {
+  SampleRng rng{seed};
+  const rsc::car::BoxDims dims = rsc::car::box_dims(plain.cfg);
+  const float car_thresh = dims.margin + 0.04f;
+  for (int i = 0; i < samples; ++i) {
+    const rsc::Vec3 pos =
+        rsc::Vec3{rng.uniform(-4300.f, 4300.f), rng.uniform(-5400.f, 5400.f),
+                  rng.uniform(0.f, 2100.f)} *
+        rsc::kUuToBt;
+    rsc::car::State s;
+    s.pos = pos;
+    s.basis = random_rotation(rng);
+    rsc::Vec3 lo;
+    rsc::Vec3 hi;
+    rsc::car::aabb(s, plain.cfg, lo, hi);
+    const bool want =
+        rsc::env::car_aabb_world_contact_free(lo, hi, car_thresh, plain);
+    const bool got =
+        rsc::env::car_aabb_world_contact_free(lo, hi, car_thresh, fast);
+    if (want != got) {
+      std::fprintf(stderr, "interior car mismatch (%s) sample %d\n", name, i);
+      return false;
+    }
+    const rsc::Vec3 pad = {car_thresh, car_thresh, car_thresh};
+    tally.fast_hits +=
+        rsc::env::interior_contains(fast.car_free, lo - pad, hi + pad) ? 1 : 0;
+    (want ? tally.free_count : tally.blocked_count)++;
+    const rsc::ball::BallState b = rsc::ball::from_uu(
+        {rng.uniform(-4300.f, 4300.f), rng.uniform(-5400.f, 5400.f),
+         rng.uniform(0.f, 2100.f)},
+        {}, {});
+    const bool want_ball = rsc::env::ball_world_contact_free(b, plain);
+    const bool got_ball = rsc::env::ball_world_contact_free(b, fast);
+    if (want_ball != got_ball) {
+      std::fprintf(stderr, "interior ball mismatch (%s) sample %d\n", name, i);
+      return false;
+    }
+    const rsc::ball::GatherBoxes g = rsc::ball::gather_boxes(b.pos);
+    tally.fast_hits +=
+        rsc::env::interior_contains(fast.ball_free, g.qlo, g.qhi) ? 1 : 0;
+    (want_ball ? tally.free_count : tally.blocked_count)++;
+  }
+  return true;
+}
+
+int run_interior_identity(const rsc::env::Shared &base,
+                          const rsc::ArenaGeom &geom) {
+  const rsc::ArenaGrid grid = rsc::build_arena_grid(geom);
+  rsc::env::Shared with_grid = base;
+  with_grid.arena.grid = grid.view();
+  rsc::env::Shared fast_grid = with_grid;
+  rsc::env::Shared fast_mesh = base;
+  const int32_t n = static_cast<int32_t>(geom.tris.size());
+  rsc::env::fill_interior_boxes(fast_grid, geom.tris.data(), n);
+  rsc::env::fill_interior_boxes(fast_mesh, geom.tris.data(), n);
+  const rsc::env::InteriorBox &cb = fast_grid.car_free;
+  const rsc::env::InteriorBox &bb = fast_grid.ball_free;
+  std::printf("car box uu: x[%.0f,%.0f] y[%.0f,%.0f] z[%.0f,%.0f]\n",
+              cb.lo.x * rsc::kBtToUu, cb.hi.x * rsc::kBtToUu,
+              cb.lo.y * rsc::kBtToUu, cb.hi.y * rsc::kBtToUu,
+              cb.lo.z * rsc::kBtToUu, cb.hi.z * rsc::kBtToUu);
+  std::printf("ball box uu: x[%.0f,%.0f] y[%.0f,%.0f] z[%.0f,%.0f]\n",
+              bb.lo.x * rsc::kBtToUu, bb.hi.x * rsc::kBtToUu,
+              bb.lo.y * rsc::kBtToUu, bb.hi.y * rsc::kBtToUu,
+              bb.lo.z * rsc::kBtToUu, bb.hi.z * rsc::kBtToUu);
+  InteriorTally grid_tally;
+  InteriorTally mesh_tally;
+  if (!interior_case("grid", with_grid, fast_grid, 40000, 5u, grid_tally))
+    return 1;
+  if (!interior_case("mesh", base, fast_mesh, 20000, 9u, mesh_tally))
+    return 1;
+  if (grid_tally.fast_hits == 0 || grid_tally.blocked_count == 0 ||
+      grid_tally.free_count == 0) {
+    std::fprintf(stderr, "interior test did not exercise both paths\n");
+    return 1;
+  }
+  std::printf("interior_identity PASSED (grid fast=%d free=%d blocked=%d, mesh "
+              "fast=%d)\n",
+              grid_tally.fast_hits, grid_tally.free_count,
+              grid_tally.blocked_count, mesh_tally.fast_hits);
+  return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -327,6 +531,12 @@ int main(int argc, char **argv) {
   sh.layout = &layout;
   if (std::strcmp(argv[2], "--hot-cold") == 0) {
     return run_hot_cold_identity(sh);
+  }
+  if (std::strcmp(argv[2], "--probe") == 0) {
+    return run_probe_identity(sh);
+  }
+  if (std::strcmp(argv[2], "--interior") == 0) {
+    return run_interior_identity(sh, geom);
   }
 
   std::FILE *in = std::fopen(argv[2], "rb");
