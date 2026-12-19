@@ -1,10 +1,8 @@
 # Trainer performance patches (overlay `unlabeled`)
 
-Authoring base snapshot: overlay `E:\rl-bot\unlabeled` at `HEAD = 10a09125505f509dbb6ba0b08d66fc19925b3e73`,
-dirty working tree including the in-progress `action_smoothness` edits and the new
-`python/action_smoothness.py`; while authoring, that work was committed as `e91c4c6` with no
-content change to any of the five files we patch (verified by SHA-256). The patches are unified
-diffs rooted at the overlay repository root
+Current validation base: clean overlay `E:\rl-bot\unlabeled` at
+`HEAD = 813adab4a8e0f9d46f1476c63de4cd53742a1f41`. The patches are LF-ending unified diffs
+rooted at the overlay repository root
 (the `rlch` checkout root after copying the overlay tree over it).
 
 | patch | files | summary |
@@ -15,7 +13,9 @@ diffs rooted at the overlay repository root
 
 Apply order for this series is **A -> B -> C** (A and B both edit `tools/train_d3_1v1.py` and
 `python/rl_arch.py`; C only touches `stack.py` and `tests/test_rewards.py` and can also be
-applied independently). From the overlay root:
+applied independently). B is rebased onto the clean live files and applies directly to the
+base overlay as a standalone diff as well as after A; A and B also apply in the reverse order
+(B -> A -> C was checked). From the overlay root:
 
 ```bash
 git apply --check docs/patches/trainer_terminal_bootstrap.patch
@@ -27,7 +27,8 @@ git apply         docs/patches/trainer_reward_prune.patch
 ```
 
 `patch -p1` is equivalent where GNU patch is available (it is not installed on the Windows
-authoring host; validation used `git apply --check`, then `git apply`, on a fresh temp copy).
+authoring host; validation used `git apply --check`, then `git apply`, on fresh temp copies
+with the overlay's `core.autocrlf=true`, and LF patch files).
 
 ## A. Terminal bootstrap / per-step sync fix (largest win)
 
@@ -182,9 +183,15 @@ an eager-vs-graphed loss parity unit test and an L4 `--cudagraphs` A/B before en
 ## Validation done locally (CPU only) and what remains for Colab
 
 Local host: Windows, Python 3.11.9, `torch 2.15.0+cpu`, no CUDA. Validation was performed by
-copying the pristine overlay snapshot to a temp directory inside the worktree, initializing
-it as a throwaway git repo, then running `git apply --check` and `git apply` for the three
-patches in order A -> B -> C (all checks passed), then:
+copying the current pristine overlay (`813adab`) to temp directories inside the worktree,
+initializing each as a throwaway git repo (with `core.autocrlf=true`, matching the overlay),
+then running `git apply --check` and `git apply` for:
+
+- standalone B on the clean overlay (passed);
+- the full series in order A -> B -> C (all three passed);
+- reverse A/B order B -> A -> C (all three passed).
+
+On the patched copies:
 
 - `python -m py_compile tools/train_d3_1v1.py python/rl_arch.py python/rewards/stack.py
   tests/test_train_d3.py tests/test_rewards.py` -> exit 0.
@@ -193,6 +200,8 @@ patches in order A -> B -> C (all checks passed), then:
   false/missing-terminal shifted fallback, actor-only vs act_and_value same-RNG and
   deterministic parity, packed actor-only path avoids full forward, fallback when
   `act_only` absent, `forward_value` vs `value` for shared and split critic).
+- Standalone B copy: `python tests/test_train_d3.py` -> **8 tests OK** (5 existing tests plus
+  the 3 snapshot-actor tests).
 - `python tests/test_rewards.py -k StackTest -k LibraryTest` -> **20 tests OK** (existing
   reward library/stack tests plus: pruned vs old full evaluation parity across stage
   settings and breakdown labels, zero-weight term not evaluated / live `weights` tensor and
