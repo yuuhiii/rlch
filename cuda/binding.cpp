@@ -71,6 +71,8 @@ struct GeometryBuffers {
     v.meshes = device_ptr<rsc::MeshQuant>(meshes);
     v.num_meshes = static_cast<int32_t>(geom.meshes.size());
     v.flat = geom.flat;
+    for (int32_t i = 0; i < rsc::kNumFlatBoxes; ++i)
+      v.flat_boxes[i] = geom.flat_boxes[i];
     v.grid = grid.view();
     v.grid.cell_offsets = device_ptr<uint32_t>(grid_offsets);
     v.grid.cell_tris = device_ptr<uint16_t>(grid_tris);

@@ -760,7 +760,7 @@ cudaError_t launch_match_step_t(SoaBuffer state, const float *controls,
   err = cudaGetLastError();
   if (err != cudaSuccess)
     return err;
-  if (count <= warp_cold_max_count()) {
+  if (count <= effective_warp_cold_max_count<C>()) {
     constexpr int32_t W = kColdWarpsPerBlock<C>;
     const int32_t cold_blocks =
         capped_blocks((count + W - 1) / W, kColdWarpBlocksPerSm<C>, sms);

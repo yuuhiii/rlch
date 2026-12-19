@@ -62,6 +62,20 @@ RSC_HD inline bool flat_floor_contains(const FlatFloor &f, Vec3 lo, Vec3 hi) {
          hi.x <= f.hi.x && hi.y <= f.hi.y && hi.z <= f.hi.z;
 }
 
+RSC_HD inline int32_t flat_plane_for_ray(const ArenaView &arena, Vec3 lo,
+                                         Vec3 hi) {
+  if (flat_floor_contains(arena.flat, lo, hi))
+    return arena.flat.plane;
+#if defined(__CUDACC__)
+#pragma unroll
+#endif
+  for (int32_t i = 0; i < kNumFlatBoxes; ++i) {
+    if (flat_floor_contains(arena.flat_boxes[i], lo, hi))
+      return arena.flat_boxes[i].plane;
+  }
+  return -1;
+}
+
 RSC_HD inline bool ray_sphere(Vec3 from, Vec3 to, Vec3 center, float radius,
                               float limit, float &fraction, Vec3 &normal) {
   const Vec3 d = to - from;
@@ -148,11 +162,11 @@ RSC_HD inline bool ray_arena_multi(const ArenaView &arena, Vec3 from, Vec3 to,
                                    const Config *other_cfg = nullptr) {
   const Vec3 lo = vmin(from, to);
   const Vec3 hi = vmax(from, to);
-  if (flat_floor_contains(arena.flat, lo, hi) && ball_pos == nullptr &&
-      cars == nullptr) {
+  const int32_t fast_plane = flat_plane_for_ray(arena, lo, hi);
+  if (fast_plane >= 0 && ball_pos == nullptr && cars == nullptr) {
     float f;
     Vec3 n;
-    if (!ray_plane(0, from, to, 1.f, f, n))
+    if (!ray_plane(fast_plane, from, to, 1.f, f, n))
       return false;
     hit.fraction = f;
     hit.normal = n;
@@ -161,10 +175,10 @@ RSC_HD inline bool ray_arena_multi(const ArenaView &arena, Vec3 from, Vec3 to,
   }
   bool found = false;
   hit.fraction = 1.f;
-  if (flat_floor_contains(arena.flat, lo, hi)) {
+  if (fast_plane >= 0) {
     float f;
     Vec3 n;
-    if (ray_plane(0, from, to, hit.fraction, f, n)) {
+    if (ray_plane(fast_plane, from, to, hit.fraction, f, n)) {
       hit.fraction = f;
       hit.normal = n;
       found = true;
