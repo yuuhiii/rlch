@@ -139,8 +139,9 @@ Example: custom obs and reward from generic builders
     # env = TrainStepper(..., action_table=table, action_spec=action_spec)
 
 The built-in profiles are also available as fresh dictionaries through
-``make_obs_profile("raw_flat" | "nexto")``, ``make_reward_profile("nexto" |
-"zero")`` and ``make_reset_profile("default" | "none")``.
+``make_obs_profile("raw_flat" | "nexto" | "nexto_packed")``,
+``make_reward_profile("nexto" | "zero")`` and
+``make_reset_profile("default" | "none")``.
 """
 
 from __future__ import annotations
@@ -1555,6 +1556,80 @@ def _nexto_obs_spec() -> ObsSpec:
     )
 
 
+def _nexto_packed_pad_fields() -> list[ObsField]:
+    fields: list[ObsField] = []
+    for physical in _nexto_pad_order():
+        pad_fields = _nexto_pad_fields(physical)
+        for index in (5, 6, 7, 20, 21):
+            fields.append(pad_fields[index])
+    return fields
+
+
+def _nexto_packed_scalar_kvp_section(
+    start_offset: int, fields: list[ObsField]
+) -> ScalarBlockSection:
+    return ScalarBlockSection(
+        output_id=1,
+        start_offset=start_offset,
+        scope="per_player",
+        team_mirror=False,
+        frame="yaw_local2d",
+        anchor="ball",
+        fields=fields,
+    )
+
+
+def _nexto_packed_obs_spec() -> ObsSpec:
+    outputs = [
+        OutputSpec(
+            name="q",
+            layout="scalar_flat",
+            shape=OutputDimension(rank=2, sizes=[2, 32]),
+        ),
+        OutputSpec(
+            name="kvp",
+            layout="scalar_flat",
+            shape=OutputDimension(rank=2, sizes=[2, 242]),
+        ),
+    ]
+    sections: list[ObsSection] = [
+        ScalarBlockSection(
+            output_id=0,
+            start_offset=0,
+            scope="per_player",
+            team_mirror=True,
+            frame="team_mirror",
+            anchor="ball",
+            fields=_nexto_q_fields(),
+        ),
+        ActionHistorySection(
+            output_id=0,
+            start_offset=24,
+            lags=1,
+            action_width=8,
+            scope="per_player",
+            reset_on_done=True,
+        ),
+    ]
+    entity_fields = (
+        _nexto_car_fields(0, True, False)
+        + _nexto_car_fields(1, False, True)
+        + _nexto_ball_fields()
+    )
+    kvp_fields = entity_fields + _nexto_packed_pad_fields()
+    for start in range(0, len(kvp_fields), 128):
+        sections.append(
+            _nexto_packed_scalar_kvp_section(
+                start, kvp_fields[start : start + 128]
+            )
+        )
+    return ObsSpec(
+        outputs=outputs,
+        sections=sections,
+        general_history_words=0,
+    )
+
+
 def _nexto_reward_spec() -> RewardSpec:
     def params(prefix: list[float]) -> list[float]:
         return prefix + [0.0] * (8 - len(prefix))
@@ -1636,14 +1711,23 @@ def _default_reset_spec() -> ResetSpec:
 
 
 def make_obs_profile(name: str) -> dict[str, Any]:
-    """Return a fresh dict for the built-in ``raw_flat`` or ``nexto`` profile."""
+    """Return a fresh dict for a built-in obs profile.
+
+    ``raw_flat`` is the scalar 81-feature profile, ``nexto`` is the
+    ``q``/``kv`` profile, and ``nexto_packed`` is the ``q``/``kvp`` profile
+    where ``kvp`` flattens the first three full tokens and the five packed
+    pad features in Nexto pad order.
+    """
 
     if name == "raw_flat":
         return _raw_flat_obs_spec().to_dict()
     if name == "nexto":
         return _nexto_obs_spec().to_dict()
+    if name == "nexto_packed":
+        return _nexto_packed_obs_spec().to_dict()
     raise ValueError(
-        f"unknown obs profile {name!r} (expected raw_flat or nexto)"
+        f"unknown obs profile {name!r} "
+        "(expected raw_flat, nexto or nexto_packed)"
     )
 
 

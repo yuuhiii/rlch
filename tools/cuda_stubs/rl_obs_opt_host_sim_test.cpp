@@ -110,11 +110,16 @@ struct Fixture {
   }
 };
 
-StepperSpec make_spec(bool nexto_obs) {
+StepperSpec make_spec(const char* profile) {
   StepperSpec spec;
   spec.action = rsc::rl::make_continuous_action_spec();
-  spec.obs = nexto_obs ? rsc::rl::make_nexto_obs_spec()
-                       : rsc::rl::make_raw_flat_obs_spec();
+  if (std::strcmp(profile, "raw_flat") == 0) {
+    spec.obs = rsc::rl::make_raw_flat_obs_spec();
+  } else if (std::strcmp(profile, "nexto") == 0) {
+    spec.obs = rsc::rl::make_nexto_obs_spec();
+  } else {
+    spec.obs = rsc::rl::make_nexto_packed_obs_spec();
+  }
   spec.reward = rsc::rl::make_nexto_reward_spec();
   spec.reset = rsc::rl::make_default_reset_spec();
   spec.ticks_per_step = 8;
@@ -720,9 +725,9 @@ void check_empty_launches(ObsOptHarness& h,
         "empty launches leave storage untouched");
 }
 
-void run_profile(const char* name, bool nexto, const Fixture& fx,
+void run_profile(const char* name, const char* profile, const Fixture& fx,
                  int32_t n) {
-  const StepperSpec spec = make_spec(nexto);
+  const StepperSpec spec = make_spec(profile);
   auto env = take(HostRlEnv::create(spec, fx.geom, fx.bp, fx.layout, fx.cfg,
                                     {}, true),
                   "HostRlEnv::create");
@@ -751,6 +756,97 @@ void run_profile(const char* name, bool nexto, const Fixture& fx,
       static_cast<long long>(h.total_floats));
 }
 
+bool same_float_bits(float a, float b) {
+  uint32_t x = 0;
+  uint32_t y = 0;
+  std::memcpy(&x, &a, sizeof(x));
+  std::memcpy(&y, &b, sizeof(y));
+  return x == y;
+}
+
+void copy_harness_state(ObsOptHarness& dst, const ObsOptHarness& src) {
+  dst.arena_words = src.arena_words;
+  dst.rl_words = src.rl_words;
+  dst.state = Arena1v1Soa{dst.arena_words.data(), dst.n};
+  dst.rl_state = RlStateSoa{dst.rl_words.data(), dst.n};
+}
+
+void run_packed_parity(const Fixture& fx, int32_t n) {
+  const StepperSpec nexto_spec = make_spec("nexto");
+  const StepperSpec packed_spec = make_spec("nexto_packed");
+  auto env = take(HostRlEnv::create(nexto_spec, fx.geom, fx.bp, fx.layout,
+                                    fx.cfg, {}, true),
+                  "HostRlEnv::create packed parity");
+  ObsOptHarness nexto(nexto_spec, n);
+  ObsOptHarness packed(packed_spec, n);
+  check(nexto.descs.size() == 2 && packed.descs.size() == 2,
+        "packed parity output counts");
+  check(packed.lowered.output_names.size() == 2 &&
+            packed.lowered.output_names[0] == "q" &&
+            packed.lowered.output_names[1] == "kvp",
+        "packed parity output names");
+  if (nexto.descs.size() != 2 || packed.descs.size() != 2) return;
+  check(nexto.descs[0].env_elements == 64 &&
+            nexto.descs[1].env_elements == 2 * 37 * 24 &&
+            packed.descs[0].env_elements == 64 &&
+            packed.descs[1].env_elements == 2 * 242,
+        "packed parity output sizes");
+  std::vector<HostRlObsMap> refs(static_cast<size_t>(n));
+  std::vector<uint32_t> ticks(static_cast<size_t>(n), 0u);
+  build_normal_samples(nexto, *env, fx, "packed parity", refs, ticks);
+  copy_harness_state(packed, nexto);
+  std::vector<float> nexto_storage(
+      static_cast<size_t>(nexto.total_floats), kSentinel);
+  std::vector<float> packed_storage(
+      static_cast<size_t>(packed.total_floats), kSentinel);
+  check(nexto.run(nexto_storage, nexto.offsets.data()) == cudaSuccess,
+        "packed parity nexto launch");
+  check(packed.run(packed_storage, packed.offsets.data()) == cudaSuccess,
+        "packed parity packed launch");
+  constexpr int32_t kPadFields[5] = {5, 6, 7, 20, 21};
+  int64_t q_mismatches = 0;
+  int64_t kvp_mismatches = 0;
+  for (int32_t i = 0; i < n; ++i) {
+    for (int32_t p = 0; p < 2; ++p) {
+      const float* nq = nexto_storage.data() + nexto.offsets[0] +
+                        static_cast<int64_t>(i) * nexto.descs[0].env_elements +
+                        static_cast<int64_t>(p) * 32;
+      const float* pq = packed_storage.data() + packed.offsets[0] +
+                        static_cast<int64_t>(i) * packed.descs[0].env_elements +
+                        static_cast<int64_t>(p) * 32;
+      for (int32_t j = 0; j < 32; ++j) {
+        if (!same_float_bits(nq[j], pq[j])) ++q_mismatches;
+      }
+      const float* nkv =
+          nexto_storage.data() + nexto.offsets[1] +
+          static_cast<int64_t>(i) * nexto.descs[1].env_elements +
+          static_cast<int64_t>(p) * 37 * 24;
+      const float* pkv =
+          packed_storage.data() + packed.offsets[1] +
+          static_cast<int64_t>(i) * packed.descs[1].env_elements +
+          static_cast<int64_t>(p) * 242;
+      for (int32_t j = 0; j < 3 * 24; ++j) {
+        if (!same_float_bits(nkv[j], pkv[j])) ++kvp_mismatches;
+      }
+      for (int32_t k = 0; k < 34; ++k) {
+        for (int32_t f = 0; f < 5; ++f) {
+          if (!same_float_bits(nkv[(3 + k) * 24 + kPadFields[f]],
+                               pkv[72 + k * 5 + f])) {
+            ++kvp_mismatches;
+          }
+        }
+      }
+    }
+  }
+  check(q_mismatches == 0, "packed parity q bit-exact");
+  check(kvp_mismatches == 0, "packed parity kvp bit-exact");
+  std::printf(
+      "nexto_packed parity: %d arenas, q_mismatches=%lld, "
+      "kvp_mismatches=%lld\n",
+      n, static_cast<long long>(q_mismatches),
+      static_cast<long long>(kvp_mismatches));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -762,8 +858,10 @@ int main(int argc, char** argv) {
     return 2;
   }
   Fixture fx(*meshes);
-  run_profile("raw_flat", false, fx, 70);
-  run_profile("nexto", true, fx, 67);
+  run_profile("raw_flat", "raw_flat", fx, 70);
+  run_profile("nexto", "nexto", fx, 67);
+  run_profile("nexto_packed", "nexto_packed", fx, 67);
+  run_packed_parity(fx, 23);
   std::printf(
       "rl obs opt host simulation: %d checks, %d failures, %d profiles, "
       "%d terminal rows, %d goal terminals\n",

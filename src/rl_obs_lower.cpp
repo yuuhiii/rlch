@@ -948,6 +948,38 @@ EntityTokenSection nexto_kv_section() {
   return section;
 }
 
+std::vector<ObsField> nexto_packed_pad_fields() {
+  constexpr int32_t kPadFeatureIndices[5] = {5, 6, 7, 20, 21};
+  std::vector<ObsField> fields;
+  fields.reserve(static_cast<size_t>(kNumBoostPads) *
+                 (sizeof(kPadFeatureIndices) / sizeof(kPadFeatureIndices[0])));
+  for (int32_t physical : nexto_pad_order()) {
+    const std::vector<ObsField> pad = nexto_pad_fields(physical);
+    for (int32_t index : kPadFeatureIndices) {
+      fields.push_back(pad[static_cast<size_t>(index)]);
+    }
+  }
+  return fields;
+}
+
+ScalarBlockSection nexto_packed_scalar_section(int32_t start_offset,
+                                               std::vector<ObsField> fields) {
+  ScalarBlockSection section;
+  section.output_id = 1;
+  section.start_offset = start_offset;
+  section.scope = PlayerScope::kPerPlayer;
+  section.team_mirror = false;
+  section.frame = ObsFrame::kYawLocal2D;
+  section.anchor = AnchorKind::kBall;
+  section.fields = std::move(fields);
+  return section;
+}
+
+void append_fields(std::vector<ObsField>& dst,
+                   const std::vector<ObsField>& src) {
+  dst.insert(dst.end(), src.begin(), src.end());
+}
+
 }
 
 rsc::obs::ObsSectionList LoweredObs::view() const {
@@ -1147,6 +1179,52 @@ ObsSpec make_nexto_obs_spec() {
   history.reset_on_done = true;
   spec.sections.emplace_back(std::move(history));
   spec.sections.emplace_back(nexto_kv_section());
+  return spec;
+}
+
+ObsSpec make_nexto_packed_obs_spec() {
+  ObsSpec spec;
+  spec.outputs.push_back(make_output_spec("q", OutputLayout::kScalarFlat,
+                                          make_output_dimension({2, 32})));
+  spec.outputs.push_back(make_output_spec("kvp", OutputLayout::kScalarFlat,
+                                          make_output_dimension({2, 242})));
+  ScalarBlockSection q_section;
+  q_section.output_id = 0;
+  q_section.start_offset = 0;
+  q_section.scope = PlayerScope::kPerPlayer;
+  q_section.team_mirror = true;
+  q_section.frame = ObsFrame::kTeamMirror;
+  q_section.anchor = AnchorKind::kBall;
+  q_section.fields = nexto_q_fields();
+  spec.sections.emplace_back(std::move(q_section));
+  ActionHistorySection history;
+  history.output_id = 0;
+  history.start_offset = 24;
+  history.lags = 1;
+  history.action_width = kActionWidth;
+  history.scope = PlayerScope::kPerPlayer;
+  history.reset_on_done = true;
+  spec.sections.emplace_back(std::move(history));
+  std::vector<ObsField> entity_fields;
+  entity_fields.reserve(72);
+  append_fields(entity_fields, nexto_car_fields(0, true, false));
+  append_fields(entity_fields, nexto_car_fields(1, false, true));
+  append_fields(entity_fields, nexto_ball_fields());
+  const std::vector<ObsField> pad_fields = nexto_packed_pad_fields();
+  std::vector<ObsField> kvp_fields;
+  kvp_fields.reserve(entity_fields.size() + pad_fields.size());
+  append_fields(kvp_fields, entity_fields);
+  append_fields(kvp_fields, pad_fields);
+  constexpr size_t kFieldsPerSection = kMaxScalarFeatures;
+  for (size_t begin = 0; begin < kvp_fields.size();
+       begin += kFieldsPerSection) {
+    const size_t end =
+        std::min(begin + kFieldsPerSection, kvp_fields.size());
+    std::vector<ObsField> chunk(kvp_fields.begin() + begin,
+                                kvp_fields.begin() + end);
+    spec.sections.emplace_back(nexto_packed_scalar_section(
+        static_cast<int32_t>(begin), std::move(chunk)));
+  }
   return spec;
 }
 

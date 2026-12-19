@@ -806,6 +806,140 @@ void test_nexto_profile() {
   expect_true(max_diff <= 1e-5f, "nexto_qkv_tolerance_1e-5");
 }
 
+void pack_nexto_kv(const float* kv, float* kvp) {
+  std::memcpy(kvp, kv, 3 * 24 * sizeof(float));
+  constexpr int32_t kPadFields[5] = {5, 6, 7, 20, 21};
+  for (int32_t k = 0; k < 34; ++k) {
+    for (int32_t f = 0; f < 5; ++f) {
+      kvp[72 + k * 5 + f] = kv[(3 + k) * 24 + kPadFields[f]];
+    }
+  }
+}
+
+void test_nexto_packed_profile() {
+  const rl::ObsSpec spec = rl::make_nexto_packed_obs_spec();
+  expect_true(rl::validate_obs_spec(spec).has_value(),
+              "nexto_packed_spec_valid");
+  auto lowered = rl::lower_obs_spec(spec);
+  expect_true(lowered.has_value(), "nexto_packed_lower_ok");
+  if (!lowered.has_value()) return;
+  expect_int(lowered->outputs.size(), 2, "nexto_packed_output_count");
+  expect_int(lowered->output_names.size(), 2, "nexto_packed_name_count");
+  if (lowered->output_names.size() == 2) {
+    expect_true(lowered->output_names[0] == "q", "nexto_packed_name_q");
+    expect_true(lowered->output_names[1] == "kvp", "nexto_packed_name_kvp");
+  }
+  expect_int(lowered->scalar_blocks.size(), 3, "nexto_packed_scalar_count");
+  expect_int(lowered->action_histories.size(), 1,
+             "nexto_packed_history_count");
+  expect_int(lowered->entity_tokens.size(), 0, "nexto_packed_entity_count");
+  expect_int(lowered->pad_tokens.size(), 0, "nexto_packed_pad_count");
+  if (lowered->outputs.size() == 2) {
+    const rl::LoweredObsOutput& qout = lowered->outputs[0];
+    expect_true(qout.layout == rl::OutputLayout::kScalarFlat,
+                "nexto_packed_q_layout");
+    expect_int(qout.rank, 2, "nexto_packed_q_rank");
+    expect_int(qout.sizes[0], 2, "nexto_packed_q_shape0");
+    expect_int(qout.sizes[1], 32, "nexto_packed_q_shape1");
+    expect_int(qout.per_player_elements, 32, "nexto_packed_q_per_player");
+    expect_int(qout.env_elements, 64, "nexto_packed_q_env");
+    const rl::LoweredObsOutput& kvpout = lowered->outputs[1];
+    expect_true(kvpout.layout == rl::OutputLayout::kScalarFlat,
+                "nexto_packed_kvp_layout");
+    expect_int(kvpout.rank, 2, "nexto_packed_kvp_rank");
+    expect_int(kvpout.sizes[0], 2, "nexto_packed_kvp_shape0");
+    expect_int(kvpout.sizes[1], 242, "nexto_packed_kvp_shape1");
+    expect_int(kvpout.per_player_elements, 242,
+               "nexto_packed_kvp_per_player");
+    expect_int(kvpout.env_elements, 484, "nexto_packed_kvp_env");
+  }
+  expect_int(lowered->env_numel, 64 + 2 * 242, "nexto_packed_env_numel");
+  bool seen[242] = {};
+  int32_t kvp_sections = 0;
+  for (const bo::ScalarBlockSection& section : lowered->scalar_blocks) {
+    expect_true(section.field_count >= 1 &&
+                    section.field_count <= bo::kObsMaxScalarFields,
+                "nexto_packed_scalar_fields_limit");
+    if (section.output_id != 1) continue;
+    expect_int(section.start, kvp_sections == 0 ? 0 : 128,
+               "nexto_packed_kvp_section_start");
+    expect_int(section.field_count, kvp_sections == 0 ? 128 : 114,
+               "nexto_packed_kvp_section_fields");
+    for (int32_t i = 0; i < section.field_count; ++i) {
+      const int32_t index = section.start + i;
+      if (index >= 0 && index < 242) {
+        expect_true(!seen[index], "nexto_packed_kvp_overlap");
+        seen[index] = true;
+      }
+    }
+    ++kvp_sections;
+  }
+  expect_int(kvp_sections, 2, "nexto_packed_kvp_section_count");
+  bool all_covered = true;
+  for (bool bit : seen) {
+    if (!bit) all_covered = false;
+  }
+  expect_true(all_covered, "nexto_packed_scalar_coverage");
+  const int64_t arena_count = 3;
+  expect_int(lowered->total_arena_floats(arena_count),
+             arena_count * (64 + 2 * 242),
+             "nexto_packed_total_floats");
+  std::vector<float> buffer(
+      static_cast<size_t>(lowered->total_arena_floats(arena_count)), -555.f);
+  std::vector<bo::ObsOutputView> views(
+      static_cast<size_t>(arena_count * lowered->outputs.size()));
+  std::array<int64_t, 2> offsets{};
+  rl::make_obs_output_views(*lowered, buffer.data(), arena_count, views.data(),
+                            offsets.data());
+  expect_int(offsets[0], 0, "nexto_packed_offset_q");
+  expect_int(offsets[1], arena_count * 64, "nexto_packed_offset_kvp");
+  auto nexto_lowered = rl::lower_obs_spec(rl::make_nexto_obs_spec());
+  expect_true(nexto_lowered.has_value(), "nexto_packed_base_nexto_lower");
+  if (!nexto_lowered.has_value()) return;
+  std::vector<float> nexto_buffer(
+      static_cast<size_t>(nexto_lowered->total_arena_floats(arena_count)),
+      -555.f);
+  std::vector<bo::ObsOutputView> nexto_views(
+      static_cast<size_t>(arena_count * nexto_lowered->outputs.size()));
+  rl::make_obs_output_views(*nexto_lowered, nexto_buffer.data(), arena_count,
+                            nexto_views.data(), nullptr);
+  std::mt19937 rng(2026);
+  for (int64_t arena = 0; arena < arena_count; ++arena) {
+    rsc::env::Arena1v1 raw =
+        random_arena(rng, static_cast<uint32_t>(170 + arena), arena == 1);
+    std::vector<uint32_t> rl_words(
+        static_cast<size_t>(rsc::env::soa::kRlStateWords), 0xCDu);
+    rsc::env::RlStateSoa rl_soa{rl_words.data(), 1};
+    set_random_prev_actions(rng, rl_soa, 0);
+    bo::ObsSnapshot snapshot{};
+    rl::fill_obs_snapshot(raw, &rl_soa, 0, arena + 3, 200 + arena, snapshot);
+    bo::evaluate_obs_spec(nexto_lowered->view(), snapshot,
+                          &nexto_views[static_cast<size_t>(arena * 2)], 2);
+    bo::evaluate_obs_spec(lowered->view(), snapshot,
+                          &views[static_cast<size_t>(arena * 2)], 2);
+    const float* q_ref =
+        nexto_views[static_cast<size_t>(arena * 2)].data;
+    const float* kv_ref =
+        nexto_views[static_cast<size_t>(arena * 2 + 1)].data;
+    const float* q_got = views[static_cast<size_t>(arena * 2)].data;
+    const float* kvp_got =
+        views[static_cast<size_t>(arena * 2 + 1)].data;
+    for (int32_t p = 0; p < 2; ++p) {
+      for (int32_t i = 0; i < 32; ++i) {
+        expect_true(same_float_bits(q_got[p * 32 + i], q_ref[p * 32 + i]),
+                    "nexto_packed_q_bit_exact");
+      }
+      float packed_ref[242];
+      pack_nexto_kv(kv_ref + p * 37 * 24, packed_ref);
+      for (int32_t i = 0; i < 242; ++i) {
+        expect_true(same_float_bits(kvp_got[p * 242 + i], packed_ref[i]),
+                    "nexto_packed_kvp_bit_exact");
+      }
+    }
+  }
+  std::printf("nexto_packed_qkvp=bit_exact\n");
+}
+
 rl::ObsSpec make_pad_small_spec() {
   rl::ObsSpec spec;
   spec.outputs.push_back(rl::make_output_spec(
@@ -1596,6 +1730,7 @@ int main() {
   verify_episode_ellipsis();
   test_raw_flat_profile();
   test_nexto_profile();
+  test_nexto_packed_profile();
   test_validation_and_gaps();
   test_generic_mapping();
   test_snapshot_step_counters();
