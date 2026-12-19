@@ -263,7 +263,7 @@ class TrainingProfileTests(unittest.TestCase):
              "action.table_rows"),
             ({"action": {"profile": "discrete", "table_rows": 0}},
              "action.table_rows"),
-            ({"action": {"profile": "discrete", "table_rows": 513}},
+            ({"action": {"profile": "discrete", "table_rows": 1025}},
              "action.table_rows"),
             ({"action": {"profile": "discrete", "table": [[0.0] * 7]}},
              "action.table[0]"),
