@@ -8,16 +8,20 @@ namespace rsc::env {
 
 constexpr int32_t kColdCountSlot = 0;
 constexpr int32_t kColdRetiredSlot = 1;
+constexpr int32_t kWallCountSlot = 2;
+constexpr int32_t kWallRetiredSlot = 3;
 
-__device__ inline void retire_cold_warp(int32_t *counters,
-                                        int32_t total_warps) {
+__device__ inline void
+retire_cold_warp(int32_t *counters, int32_t total_warps,
+                 int32_t count_slot = kColdCountSlot,
+                 int32_t retired_slot = kColdRetiredSlot) {
   __syncwarp();
   if ((threadIdx.x & 31) != 0)
     return;
   __threadfence();
-  if (atomicAdd(&counters[kColdRetiredSlot], 1) == total_warps - 1) {
-    counters[kColdCountSlot] = 0;
-    counters[kColdRetiredSlot] = 0;
+  if (atomicAdd(&counters[retired_slot], 1) == total_warps - 1) {
+    counters[count_slot] = 0;
+    counters[retired_slot] = 0;
   }
 }
 

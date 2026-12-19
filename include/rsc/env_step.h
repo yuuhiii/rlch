@@ -397,19 +397,57 @@ RSC_HD inline bool car_world_contact_free(const car::State &s,
                                     sh);
 }
 
-RSC_HD inline bool hot_car_eligible(const car::State &c,
-                                    const ball::BallState &b, float ball_reach,
-                                    float car_thresh, const car::Config &cfg,
-                                    const Shared &sh, Vec3 &lo, Vec3 &hi) {
+RSC_HD inline bool hot_car_decoupled(const car::State &c,
+                                     const ball::BallState &b, float ball_reach,
+                                     const car::Config &cfg, Vec3 &lo,
+                                     Vec3 &hi) {
   if (c.is_demoed)
     return false;
   const Vec3 center = c.pos + car::apply(c.basis, cfg.hitbox_offset * kUuToBt);
   if (length2(b.pos - center) <= ball_reach * ball_reach)
     return false;
+  car::aabb(c, cfg, lo, hi);
+  return true;
+}
+
+RSC_HD inline bool car_world_free_with_aabb(const car::State &c, Vec3 lo,
+                                            Vec3 hi, const Shared &sh) {
+  const car::BoxDims dims = car::box_dims(sh.cfg);
+  const Vec3 half = dims.core + Vec3{dims.margin, dims.margin, dims.margin};
+  const Vec3 center =
+      c.pos + car::apply(c.basis, sh.cfg.hitbox_offset * kUuToBt);
+  const float car_thresh = dims.margin + 0.04f;
+  const float plane_thresh = world::car_breaking_threshold(sh.cfg) + 1e-4f;
+  return car_obb_world_contact_free(c, center, half, lo, hi, plane_thresh,
+                                    car_thresh, sh);
+}
+
+#if defined(__CUDACC__)
+__host__ __device__ __noinline__ inline void
+step_car_world_slow(car::State &c, car::Forces &f, const Shared &sh, float dt) {
+#else
+inline void step_car_world_slow(car::State &c, car::Forces &f, const Shared &sh,
+                                float dt) {
+#endif
+  world::CarContacts wl;
+  world::gather_car_world(c, sh.cfg, sh.arena, sh.bp, wl);
+  if (wl.count > 0) {
+    pair::step_car_world(c, f, sh.cfg, wl);
+  } else {
+    car::integrate_free(c, sh.cfg, f, dt);
+  }
+}
+
+RSC_HD inline bool hot_car_eligible(const car::State &c,
+                                    const ball::BallState &b, float ball_reach,
+                                    float car_thresh, const car::Config &cfg,
+                                    const Shared &sh, Vec3 &lo, Vec3 &hi) {
+  if (!hot_car_decoupled(c, b, ball_reach, cfg, lo, hi))
+    return false;
   const car::BoxDims dims = car::box_dims(cfg);
   const Vec3 half = dims.core + Vec3{dims.margin, dims.margin, dims.margin};
+  const Vec3 center = c.pos + car::apply(c.basis, cfg.hitbox_offset * kUuToBt);
   const float plane_thresh = world::car_breaking_threshold(cfg) + 1e-4f;
-  car::aabb(c, cfg, lo, hi);
   return car_obb_world_contact_free(c, center, half, lo, hi, plane_thresh,
                                     car_thresh, sh);
 }

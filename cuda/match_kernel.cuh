@@ -219,12 +219,19 @@ subwarp_run_hot_ticks(const SoaBuffer &state, int32_t idx, const Shared &shared,
                       car::State &my_car, const car::Controls &my_ctrl,
                       ball::BallState &ball, HotArenaScalars &h,
                       int32_t &my_pickup, int32_t num_cars, int32_t ticks,
-                      int32_t sub_lane, int32_t sub_base, unsigned sub_mask) {
+                      int32_t sub_lane, int32_t sub_base, unsigned sub_mask,
+                      HotProbe &bail_reason) {
   int32_t done = 0;
+  bail_reason = kHotFree;
   for (; done < ticks; ++done) {
-    if (done > 0 && !subwarp_hot_eligible<C>(my_car, ball, shared, num_cars,
-                                             sub_lane, sub_base, sub_mask)) {
-      break;
+    if (done > 0) {
+      bool wf = true;
+      const HotProbe p = subwarp_hot_classify<C>(
+          my_car, ball, shared, num_cars, sub_lane, sub_base, sub_mask, wf);
+      if (p != kHotFree) {
+        bail_reason = p;
+        break;
+      }
     }
     if (sub_lane == 0) {
       soa_pads_pre_tick<C>(state, idx, h.active_bits);
@@ -258,8 +265,9 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
     step_match_hot_kernel(SoaBuffer state, const float *controls,
                           const __grid_constant__ Shared shared,
                           unsigned long long *stats, int32_t *active_count,
-                          int32_t *active, uint8_t *remaining, int32_t stride,
-                          int32_t count, int32_t ticks, float *obs_out,
+                          int32_t *active, int32_t *wall_active,
+                          uint8_t *remaining, int32_t stride, int32_t count,
+                          int32_t ticks, float *obs_out,
                           uint16_t *obs_out_f16) {
   static_assert(alignof(car::State) <= 4);
   static_assert((kHotSubwarpBlockSize & 31) == 0);
@@ -272,6 +280,7 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
   const int32_t sub_base = lane & ~(L - 1);
   const unsigned sub_mask = ((1u << L) - 1u) << sub_base;
   const bool valid = env_idx < count;
+  bool need_wall = false;
   bool need_cold = false;
   if (valid) {
     uint32_t mode0 = sub_lane == 0 ? load_arena_mode<C>(state, env_idx) : 0u;
@@ -280,13 +289,16 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
     const int32_t num_cars = mode_num_cars(mode);
     ball::BallState ball{};
     car::State &my_car = *reinterpret_cast<car::State *>(smem_cars[lane]);
-    const bool eligible =
-        ticks <= 255 &&
-        subwarp_probe_eligible<C>(state, env_idx, shared, num_cars, sub_lane,
-                                  sub_base, sub_mask, ball, my_car);
-    if (!eligible) {
+    bool wf = true;
+    const HotProbe probe =
+        ticks <= 255 ? subwarp_probe_classify<C>(state, env_idx, shared,
+                                                 num_cars, sub_lane, sub_base,
+                                                 sub_mask, ball, my_car, wf)
+                     : kHotCold;
+    if (probe != kHotFree) {
       if (sub_lane == 0) {
-        need_cold = true;
+        need_wall = (probe == kHotWall);
+        need_cold = (probe == kHotCold);
         remaining[env_idx] = encode_remaining(ticks);
       }
     } else {
@@ -300,9 +312,10 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
       if (sub_lane == 0)
         h = load_hot_arena<C>(state, env_idx);
       int32_t my_pickup = 0;
+      HotProbe bail = kHotFree;
       const int32_t done = subwarp_run_hot_ticks<C>(
           state, env_idx, shared, my_car, my_ctrl, ball, h, my_pickup, num_cars,
-          ticks, sub_lane, sub_base, sub_mask);
+          ticks, sub_lane, sub_base, sub_mask, bail);
       if (done > 0) {
         const uint32_t store_conds =
             sub_lane < num_cars ? (load_conds | hot_cond_bits(my_car)) : 0u;
@@ -318,12 +331,155 @@ __global__ void __launch_bounds__(kHotSubwarpBlockSize, HotBlocks)
                                obs_out, obs_out_f16);
         }
       } else if (sub_lane == 0) {
-        need_cold = true;
+        need_wall = (bail == kHotWall);
+        need_cold = (bail == kHotCold);
         remaining[env_idx] = encode_remaining(ticks - done);
       }
     }
   }
-  compact_push(need_cold, env_idx, active_count, active);
+  compact_push(need_wall, env_idx, active_count + kWallCountSlot, wall_active);
+  compact_push(need_cold, env_idx, active_count + kColdCountSlot, active);
+}
+
+constexpr int32_t kWallBlocksPerSm = 8;
+
+template <int32_t C>
+__device__ inline int32_t subwarp_run_wall_ticks(
+    const SoaBuffer &state, int32_t idx, const Shared &shared,
+    car::State &my_car, const car::Controls &my_ctrl, ball::BallState &ball,
+    HotArenaScalars &h, int32_t &my_pickup, int32_t num_cars, int32_t rem,
+    int32_t sub_lane, int32_t sub_base, unsigned sub_mask) {
+  int32_t done = 0;
+  for (; done < rem; ++done) {
+    bool car_world_free = true;
+    const HotProbe p =
+        subwarp_hot_classify<C>(my_car, ball, shared, num_cars, sub_lane,
+                                sub_base, sub_mask, car_world_free);
+    if (p == kHotCold)
+      break;
+    if (sub_lane == 0) {
+      soa_pads_pre_tick<C>(state, idx, h.active_bits);
+      h.rng_state = xorshift32(h.rng_state);
+    }
+    const float pre_boost = my_car.boost;
+    if (sub_lane < num_cars) {
+      car::Forces f;
+      car::pre_tick(my_car, my_ctrl, shared.cfg, shared.arena, kDt, f, nullptr,
+                    nullptr, -1, 0);
+      if (car_world_free)
+        car::integrate_free(my_car, shared.cfg, f, kDt);
+      else
+        step_car_world_slow(my_car, f, shared, kDt);
+    }
+    if (sub_lane == 0)
+      hot_ball_tick(ball, h.goal, shared);
+    const uint64_t llo =
+        __shfl_sync(sub_mask, static_cast<uint32_t>(h.locked_bits), sub_base);
+    const uint64_t lhi = __shfl_sync(
+        sub_mask, static_cast<uint32_t>(h.locked_bits >> 32), sub_base);
+    const uint64_t my_mask =
+        sub_lane < num_cars ? soa_pads_check_car<C>(state, idx, my_car, shared,
+                                                    sub_lane, llo | (lhi << 32))
+                            : 0u;
+    subwarp_pads_post_tick<C>(state, idx, my_car, my_mask, h, num_cars,
+                              sub_lane, sub_base, sub_mask);
+    if (sub_lane < num_cars && my_car.boost > pre_boost)
+      ++my_pickup;
+    if (sub_lane == 0)
+      ++h.tick;
+  }
+  return done;
+}
+
+template <int32_t C>
+__global__ void __launch_bounds__(kHotSubwarpBlockSize, kWallBlocksPerSm)
+    step_match_wall_kernel(SoaBuffer state, const float *controls,
+                           const __grid_constant__ Shared shared,
+                           unsigned long long *stats, int32_t *active_count,
+                           const int32_t *wall_active, int32_t *active,
+                           uint8_t *remaining, int32_t stride, int32_t ticks,
+                           float *obs_out, uint16_t *obs_out_f16) {
+  static_assert(alignof(car::State) <= 4);
+  static_assert((kHotSubwarpBlockSize & 31) == 0);
+  __shared__ uint32_t smem_cars[kHotSubwarpBlockSize][kHotCarStrideWords];
+  constexpr int32_t L = kHotLanes<C>;
+  constexpr int32_t kEnvsPerWarp = 32 / L;
+  const int32_t wall_count = active_count[kWallCountSlot];
+  const int32_t total_warps = gridDim.x;
+  const int32_t total_batches = (wall_count + kEnvsPerWarp - 1) / kEnvsPerWarp;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t sub_lane = lane & (L - 1);
+  const int32_t sub_base = lane & ~(L - 1);
+  const unsigned sub_mask = ((1u << L) - 1u) << sub_base;
+  const int32_t env_in_warp = lane / L;
+  car::State &my_car = *reinterpret_cast<car::State *>(smem_cars[lane]);
+  for (int32_t batch = blockIdx.x; batch < total_batches;
+       batch += total_warps) {
+    const int32_t slot = batch * kEnvsPerWarp + env_in_warp;
+    const bool valid = slot < wall_count;
+    const int32_t env_idx = valid ? wall_active[slot] : 0;
+    bool need_cold = false;
+    if (valid) {
+      uint32_t mode0 = sub_lane == 0 ? load_arena_mode<C>(state, env_idx) : 0u;
+      const uint32_t mode = __shfl_sync(sub_mask, mode0, sub_base);
+      const int32_t num_blue = mode_num_blue(mode);
+      const int32_t num_cars = mode_num_cars(mode);
+      int32_t rem0 = 0;
+      if (sub_lane == 0) {
+        const uint8_t saved = remaining[env_idx];
+        rem0 = saved == 0 ? ticks : static_cast<int32_t>(saved);
+      }
+      const int32_t rem = __shfl_sync(sub_mask, rem0, sub_base);
+      ball::BallState ball{};
+      if (sub_lane == 0)
+        ball = load_soa_ball<C>(state, env_idx);
+      car::Controls my_ctrl{};
+      uint32_t load_conds = 0u;
+      int32_t my_pickup = 0;
+      if (sub_lane < num_cars) {
+        load_soa_car_probe<C>(state, env_idx, sub_lane, my_car);
+        load_conds = load_soa_car_hot<C>(state, env_idx, sub_lane, my_car);
+        my_ctrl = load_car_control<C>(controls, env_idx, stride, sub_lane);
+        if (rem < ticks) {
+          my_pickup = static_cast<int32_t>(
+              load_soa_u32_at(state, env_idx,
+                              offsetof(ArenaMatch<C>, pickup) +
+                                  static_cast<size_t>(sub_lane) * 4));
+        }
+      }
+      HotArenaScalars h;
+      if (sub_lane == 0) {
+        h = load_hot_arena<C>(state, env_idx);
+        if (rem < ticks) {
+          h.goal = static_cast<int32_t>(
+              load_soa_u32_at(state, env_idx, offsetof(ArenaMatch<C>, goal)));
+        }
+      }
+      const int32_t done = subwarp_run_wall_ticks<C>(
+          state, env_idx, shared, my_car, my_ctrl, ball, h, my_pickup, num_cars,
+          rem, sub_lane, sub_base, sub_mask);
+      if (done > 0) {
+        const uint32_t store_conds =
+            sub_lane < num_cars ? (load_conds | hot_cond_bits(my_car)) : 0u;
+        subwarp_commit_state<C>(state, env_idx, num_cars, ball, my_car,
+                                store_conds, h, my_pickup, sub_lane);
+      }
+      if (done == rem) {
+        subwarp_accumulate_stats<C>(h.goal, my_pickup, num_blue, num_cars,
+                                    sub_lane, stats);
+        if (obs_out != nullptr || obs_out_f16 != nullptr) {
+          subwarp_write_obs<C>(state, env_idx, stride, num_cars, ball, my_car,
+                               h.active_bits, sub_lane, sub_base, sub_mask,
+                               obs_out, obs_out_f16);
+        }
+      } else if (sub_lane == 0) {
+        need_cold = true;
+        remaining[env_idx] = encode_remaining(rem - done);
+      }
+    }
+    compact_push(need_cold, env_idx, active_count + kColdCountSlot, active);
+  }
+  retire_cold_warp(active_count, total_warps, kWallCountSlot, kWallRetiredSlot);
 }
 
 template <int32_t C>
@@ -582,6 +738,8 @@ cudaError_t launch_match_step_t(SoaBuffer state, const float *controls,
   if (!carveout_set) {
     cudaFuncSetAttribute(step_match_hot_kernel<C, kHotBlocks>,
                          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(step_match_wall_kernel<C>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(step_match_cold_warp_kernel<C>,
                          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     carveout_set = true;
@@ -589,11 +747,19 @@ cudaError_t launch_match_step_t(SoaBuffer state, const float *controls,
   step_match_hot_kernel<C, kHotBlocks>
       <<<hot_blocks, kHotSubwarpBlockSize, 0, stream>>>(
           state, controls, shared, stats, scratch.active_count, scratch.active,
-          scratch.remaining, num_cars, count, ticks, obs_out, obs_out_f16);
-  const cudaError_t err = cudaGetLastError();
+          scratch.wall_active, scratch.remaining, num_cars, count, ticks,
+          obs_out, obs_out_f16);
+  cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess)
     return err;
   const int32_t sms = sm_count();
+  const int32_t wall_blocks = capped_blocks(hot_blocks, kWallBlocksPerSm, sms);
+  step_match_wall_kernel<C><<<wall_blocks, kHotSubwarpBlockSize, 0, stream>>>(
+      state, controls, shared, stats, scratch.active_count, scratch.wall_active,
+      scratch.active, scratch.remaining, num_cars, ticks, obs_out, obs_out_f16);
+  err = cudaGetLastError();
+  if (err != cudaSuccess)
+    return err;
   if (count <= warp_cold_max_count()) {
     constexpr int32_t W = kColdWarpsPerBlock<C>;
     const int32_t cold_blocks =

@@ -443,7 +443,7 @@ RSC_HD inline void step_match(ball::BallState &b, car::State cars[MaxC],
       hc[k] = sphere_vs_car(b.pos, cars[k], cfg);
       ev.touch[k] = hc[k].valid;
       world::gather_car_world(cars[k], cfg, arena, bp, wl[k], &clo[k], &chi[k]);
-      if (hc[k].valid || wl[k].count > 0)
+      if (hc[k].valid)
         need_coupled = true;
     }
     MatchPairSet<MaxC> pairs;
@@ -475,7 +475,11 @@ RSC_HD inline void step_match(ball::BallState &b, car::State cars[MaxC],
       return;
     }
     for (int32_t k = 0; k < num_cars; ++k) {
-      if (!cars[k].is_demoed)
+      if (cars[k].is_demoed)
+        continue;
+      if (wl[k].count > 0)
+        step_car_world(cars[k], f[k], cfg, wl[k]);
+      else
         car::integrate_free(cars[k], cfg, f[k], dt);
     }
   }

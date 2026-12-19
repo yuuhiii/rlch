@@ -77,14 +77,20 @@ __device__ inline void zero_obs_car_any(float *f32_out, uint16_t *f16_out,
     write_obs_scalar(f32_out, f16_out, base + j, 0.f);
 }
 
+enum HotProbe : int32_t {
+  kHotFree = 0,
+  kHotWall = 1,
+  kHotCold = 2,
+};
+
 template <int32_t C>
-__device__ inline bool
-subwarp_hot_eligible(const car::State &my_car, const ball::BallState &ball,
+__device__ inline HotProbe
+subwarp_hot_classify(const car::State &my_car, const ball::BallState &ball,
                      const Shared &sh, int32_t num_cars, int32_t sub_lane,
-                     int32_t sub_base, unsigned sub_mask) {
+                     int32_t sub_base, unsigned sub_mask,
+                     bool &car_world_free) {
   const Vec3 ball_pos = shfl_vec3(sub_mask, ball.pos, sub_base);
   const car::BoxDims dims = car::box_dims(sh.cfg);
-  const float car_thresh = dims.margin + 0.04f;
   const float ball_reach = ball::kRadius + dims.margin + length(dims.core) +
                            ball::breaking_threshold() + 0.4f;
   Vec3 lo{};
@@ -93,13 +99,12 @@ subwarp_hot_eligible(const car::State &my_car, const ball::BallState &ball,
   if (sub_lane < num_cars) {
     ball::BallState bpos;
     bpos.pos = ball_pos;
-    ok = hot_car_eligible(my_car, bpos, ball_reach, car_thresh, sh.cfg, sh, lo,
-                          hi);
+    ok = hot_car_decoupled(my_car, bpos, ball_reach, sh.cfg, lo, hi);
   }
   if (sub_lane == 0 && ok)
     ok = hot_ball_free(ball, sh);
   if (!__all_sync(sub_mask, ok))
-    return false;
+    return kHotCold;
   const Vec3 pad = {0.4f, 0.4f, 0.4f};
   bool pair_ok = true;
   for (int32_t j = 0; j < num_cars; ++j) {
@@ -110,21 +115,25 @@ subwarp_hot_eligible(const car::State &my_car, const ball::BallState &ball,
         pair_ok = false;
     }
   }
-  return __all_sync(sub_mask, pair_ok);
+  if (!__all_sync(sub_mask, pair_ok))
+    return kHotCold;
+  car_world_free =
+      sub_lane < num_cars ? car_world_free_with_aabb(my_car, lo, hi, sh) : true;
+  return __all_sync(sub_mask, car_world_free) ? kHotFree : kHotWall;
 }
 
 template <int32_t C>
-__device__ inline bool
-subwarp_probe_eligible(const SoaBuffer &state, int32_t idx, const Shared &sh,
+__device__ inline HotProbe
+subwarp_probe_classify(const SoaBuffer &state, int32_t idx, const Shared &sh,
                        int32_t num_cars, int32_t sub_lane, int32_t sub_base,
                        unsigned sub_mask, ball::BallState &ball_out,
-                       car::State &car_out) {
+                       car::State &car_out, bool &car_world_free) {
   if (sub_lane == 0)
     ball_out = load_soa_ball<C>(state, idx);
   if (sub_lane < num_cars)
     load_soa_car_probe<C>(state, idx, sub_lane, car_out);
-  return subwarp_hot_eligible<C>(car_out, ball_out, sh, num_cars, sub_lane,
-                                 sub_base, sub_mask);
+  return subwarp_hot_classify<C>(car_out, ball_out, sh, num_cars, sub_lane,
+                                 sub_base, sub_mask, car_world_free);
 }
 
 template <int32_t C>

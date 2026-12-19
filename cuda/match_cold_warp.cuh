@@ -149,10 +149,10 @@ __device__ inline void warp_build_pairs_and_check(ArenaScratch<C> &ws,
   bool need = false;
   bool any_ball = false;
   for (int32_t k = 0; k < num_cars; ++k) {
-    if (ws.hc[k].valid)
+    if (ws.hc[k].valid) {
       any_ball = true;
-    if (ws.hc[k].valid || ws.wl[k].count > 0)
       need = true;
+    }
   }
   ws.pairs.count = 0;
   const float car_thresh = world::car_breaking_threshold(shared.cfg);
@@ -334,8 +334,13 @@ step_match_cold_warp_tick(ArenaScratch<C> &ws, const Shared &shared,
     warp_build_pairs_and_check(ws, shared, num_cars);
   __syncwarp();
   if (ws.need_coupled == 0) {
-    if (lane < num_cars && !ws.a.cars[lane].is_demoed)
-      car::integrate_free(ws.a.cars[lane], shared.cfg, ws.f[lane], kDt);
+    if (lane < num_cars && !ws.a.cars[lane].is_demoed) {
+      if (ws.wl[lane].count > 0)
+        pair::step_car_world(ws.a.cars[lane], ws.f[lane], shared.cfg,
+                             ws.wl[lane]);
+      else
+        car::integrate_free(ws.a.cars[lane], shared.cfg, ws.f[lane], kDt);
+    }
     __syncwarp();
     if (lane == 0)
       ball::step_into(ws.a.ball, shared.arena, shared.bp, ws.ball_list,

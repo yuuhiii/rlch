@@ -88,6 +88,7 @@ struct GeometryBuffers {
 
 struct CompactionBuffers {
   torch::Tensor active;
+  torch::Tensor wall_active;
   torch::Tensor remaining;
   torch::Tensor active_count;
 
@@ -95,6 +96,7 @@ struct CompactionBuffers {
     const auto i32 = torch::TensorOptions().dtype(torch::kInt32).device(device);
     const auto u8 = torch::TensorOptions().dtype(torch::kUInt8).device(device);
     active = torch::empty({count}, i32);
+    wall_active = torch::empty({count}, i32);
     remaining = torch::empty({count}, u8);
     active_count =
         torch::zeros({count > 0 ? rsc::env::kColdCounterWords : 0}, i32);
@@ -104,7 +106,7 @@ struct CompactionBuffers {
     if (active.numel() == 0)
       return {};
     return {active.data_ptr<int32_t>(), remaining.data_ptr<uint8_t>(),
-            active_count.data_ptr<int32_t>()};
+            active_count.data_ptr<int32_t>(), wall_active.data_ptr<int32_t>()};
   }
 };
 
