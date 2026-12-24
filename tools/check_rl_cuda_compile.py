@@ -11,6 +11,7 @@ helpers, CUB call signatures, and included RSC_* headers are type-checked.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import pathlib
 import shlex
 import shutil
@@ -96,6 +97,21 @@ def _kernel_name_before(text: str, pos: int) -> tuple[int, str]:
     return start, name
 
 
+FIBER_KERNELS = (
+    "step_match_hot_kernel",
+    "step_match_wall_kernel",
+    "rl_step_cold_kernel",
+)
+
+
+def _launcher_for(kernel_name: str) -> str:
+    if any(name in kernel_name for name in FIBER_KERNELS):
+        return "kernel_launch_fibers"
+    if "_opt_kernel" in kernel_name:
+        return "kernel_launch_warps"
+    return "kernel_launch"
+
+
 def lower_kernel_launches(text: str) -> tuple[str, int]:
     out: list[str] = []
     i = 0
@@ -128,11 +144,7 @@ def lower_kernel_launches(text: str) -> tuple[str, int]:
             raise ValueError(f"expected '(' after >>> at offset {close}")
         end = _find_matching_paren(text, j)
         args = text[j + 1 : end].strip()
-        launcher = (
-            "kernel_launch_warps"
-            if "_opt_kernel" in kernel_name
-            else "kernel_launch"
-        )
+        launcher = _launcher_for(kernel_name)
         replacement = f"::rsc_cuda_stub::{launcher}({config}, {kernel_name}"
         if args:
             replacement += f", {args}"
@@ -153,6 +165,16 @@ def _run(command: list[str], cwd: pathlib.Path) -> tuple[int, str]:
         errors="replace",
     )
     return proc.returncode, proc.stdout
+
+
+COMPILE_JOBS = 4
+
+
+def _compile_units(
+    commands: list[list[str]],
+) -> list[tuple[int, str]]:
+    with concurrent.futures.ThreadPoolExecutor(COMPILE_JOBS) as pool:
+        return list(pool.map(lambda command: _run(command, ROOT), commands))
 
 
 def main() -> int:
@@ -325,6 +347,7 @@ def main() -> int:
                     ROOT / source for source in cpu_sources
                 ]
                 objects: list[pathlib.Path] = []
+                commands: list[list[str]] = []
                 code = 0
                 output = ""
                 for index, unit in enumerate(units):
@@ -356,17 +379,21 @@ def main() -> int:
                     ]
                     if unit == sim_source:
                         command = command[:1] + ["-x", "c++"] + command[1:]
-                    code, unit_output = _run(command, ROOT)
-                    output += unit_output
+                    commands.append(command)
                     objects.append(obj)
-                    if code != 0:
+                results = _compile_units(commands)
+                for unit, command, (unit_code, unit_output) in zip(
+                    units, commands, results
+                ):
+                    output += unit_output
+                    if unit_code != 0:
+                        code = unit_code
                         print(
                             f"[FAIL] {sim_label} host simulation compile "
                             f"{unit.name}"
                         )
                         print("  " + " ".join(shlex.quote(part)
                                              for part in command))
-                        break
                 if code == 0:
                     link_command = [cxx, *[str(obj) for obj in objects], "-o",
                                     str(sim_exe)]

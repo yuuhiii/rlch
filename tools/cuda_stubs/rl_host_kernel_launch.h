@@ -105,4 +105,45 @@ inline void kernel_launch_warps(dim3 grid, dim3 block, size_t shared_bytes,
 #endif
 }
 
+template <class F, class... Args>
+inline void kernel_launch_fibers(dim3 grid, dim3 block, size_t shared_bytes,
+                                 cudaStream_t stream, F&& fn, Args&&... args) {
+  static_assert(std::is_function_v<std::remove_reference_t<F>>,
+                "kernel launch target must be a function");
+  (void)shared_bytes;
+  (void)stream;
+#if defined(RSC_CUDA_STUB_EXECUTE)
+  if (block.x % 32u != 0u || block.x > 256u || block.y != 1u || block.z != 1u) {
+    fiber_fail("block shape must be whole warps in x");
+  }
+  gridDim = grid;
+  blockDim = block;
+  auto body = [&]() { fn(args...); };
+  FiberBlock state;
+  state.scheduler = ConvertThreadToFiber(nullptr);
+  if (state.scheduler == nullptr) fiber_fail("ConvertThreadToFiber failed");
+  state.body = [](void* arg) { (*static_cast<decltype(body)*>(arg))(); };
+  state.body_arg = &body;
+  fiber_block = &state;
+  for (unsigned int tid = 0; tid < block.x; ++tid) {
+    void* fiber =
+        CreateFiberEx(size_t{1} << 16, size_t{1} << 20, 0, fiber_main, nullptr);
+    if (fiber == nullptr) fiber_fail("CreateFiberEx failed");
+    state.fibers.push_back(fiber);
+  }
+  for (unsigned int bx = 0; bx < grid.x; ++bx) {
+    blockIdx = dim3{bx, 0, 0};
+    run_fiber_block(state,
+                    [](unsigned int tid) { threadIdx = dim3{tid, 0, 0}; });
+  }
+  fiber_block = nullptr;
+  for (void* fiber : state.fibers) DeleteFiber(fiber);
+  ConvertFiberToThread();
+#else
+  (void)grid;
+  (void)block;
+  std::forward<F>(fn)(std::forward<Args>(args)...);
+#endif
+}
+
 }  // namespace rsc_cuda_stub

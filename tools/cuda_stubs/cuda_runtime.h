@@ -7,6 +7,8 @@
 #if defined(RSC_CUDA_STUB_HOST) && defined(RSC_CUDA_STUB_EXECUTE)
 #include <atomic>
 #include <thread>
+
+#include "warp_fibers.h"
 #endif
 
 #if defined(__CUDA__) && defined(__clang__) && !defined(RSC_CUDA_STUB_HOST)
@@ -80,6 +82,13 @@ struct uint3 {
   unsigned int z = 0;
 };
 
+struct alignas(16) float4 {
+  float x;
+  float y;
+  float z;
+  float w;
+};
+
 struct dim3 {
   unsigned int x;
   unsigned int y;
@@ -146,6 +155,31 @@ enum cudaStreamCaptureStatus {
 };
 
 constexpr unsigned int cudaStreamNonBlocking = 0x1u;
+
+enum cudaDeviceAttr {
+  cudaDevAttrMultiProcessorCount = 16,
+};
+
+RSC_CUDA_STUB_FN cudaError_t cudaGetDevice(int* device) {
+  *device = 0;
+  return cudaSuccess;
+}
+
+RSC_CUDA_STUB_FN cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr,
+                                                    int) {
+  *value = 1;
+  return cudaSuccess;
+}
+
+enum cudaFuncAttribute {
+  cudaFuncAttributeMaxDynamicSharedMemorySize = 1,
+  cudaFuncAttributePreferredSharedMemoryCarveout = 2,
+};
+
+template <class F>
+RSC_CUDA_STUB_FN cudaError_t cudaFuncSetAttribute(F*, cudaFuncAttribute, int) {
+  return cudaSuccess;
+}
 
 RSC_CUDA_STUB_FN const char* cudaGetErrorString(cudaError_t error) {
   return error == cudaSuccess ? "no error" : "stub cuda error";
@@ -338,6 +372,7 @@ RSC_CUDA_STUB_FN float __expf(float a) { return std::exp(a); }
 RSC_CUDA_STUB_FN float __logf(float a) { return std::log(a); }
 RSC_CUDA_STUB_FN float __powf(float a, float b) { return std::pow(a, b); }
 RSC_CUDA_STUB_FN float __fabsf(float a) { return std::fabs(a); }
+RSC_CUDA_STUB_FN int __ffs(int x) { return __builtin_ffs(x); }
 RSC_CUDA_STUB_FN int __ffsll(long long x) { return __builtin_ffsll(x); }
 RSC_CUDA_STUB_FN int __popc(unsigned int x) { return __builtin_popcount(x); }
 RSC_CUDA_STUB_FN int __clz(int x) { return x == 0 ? 32 : __builtin_clz((unsigned)x); }
@@ -368,6 +403,12 @@ RSC_CUDA_STUB_FN int __syncthreads_and(int pred) { return pred; }
 RSC_CUDA_STUB_FN int __syncthreads_or(int pred) { return pred; }
 RSC_CUDA_STUB_FN void __syncwarp(unsigned int = 0xffffffffu) {
 #if defined(RSC_CUDA_STUB_HOST)
+#if defined(RSC_CUDA_STUB_EXECUTE)
+  if (rsc_cuda_stub::fiber_block != nullptr) {
+    rsc_cuda_stub::warp_exchange(0xffffffffu, 3, 0u);
+    return;
+  }
+#endif
   rsc_cuda_stub::launch_syncwarp();
 #endif
 }
@@ -377,14 +418,49 @@ RSC_CUDA_STUB_FN void __threadfence_system() {}
 RSC_CUDA_STUB_FN void __trap() {}
 RSC_CUDA_STUB_FN void __brkpt() {}
 RSC_CUDA_STUB_FN unsigned int __activemask() { return 0xffffffffu; }
-RSC_CUDA_STUB_FN unsigned int __ballot_sync(unsigned int, int pred) {
+#if defined(RSC_CUDA_STUB_HOST) && defined(RSC_CUDA_STUB_EXECUTE)
+#define RSC_CUDA_STUB_FIBERS 1
+#endif
+
+RSC_CUDA_STUB_FN unsigned int __ballot_sync(unsigned int mask, int pred) {
+#if defined(RSC_CUDA_STUB_FIBERS)
+  if (rsc_cuda_stub::fiber_block != nullptr) {
+    const uint64_t* lanes =
+        rsc_cuda_stub::warp_exchange(mask, 1, pred != 0 ? 1u : 0u);
+    unsigned int votes = 0;
+    for (unsigned int lane = 0; lane < 32u; ++lane) {
+      if ((mask >> lane & 1u) != 0u && lanes[lane] != 0u) votes |= 1u << lane;
+    }
+    return votes;
+  }
+#endif
+  (void)mask;
   return pred != 0 ? 1u : 0u;
 }
-RSC_CUDA_STUB_FN int __any_sync(unsigned int, int pred) { return pred != 0; }
-RSC_CUDA_STUB_FN int __all_sync(unsigned int, int pred) { return pred != 0; }
+RSC_CUDA_STUB_FN int __any_sync(unsigned int mask, int pred) {
+  return __ballot_sync(mask, pred) != 0u;
+}
+RSC_CUDA_STUB_FN int __all_sync(unsigned int mask, int pred) {
+  return __ballot_sync(mask, pred == 0) == 0u;
+}
 
 template <class T>
-RSC_CUDA_STUB_FN T __shfl_sync(unsigned int, T value, int, int = 32) {
+RSC_CUDA_STUB_FN T __shfl_sync(unsigned int mask, T value, int src, int = 32) {
+#if defined(RSC_CUDA_STUB_FIBERS)
+  if (rsc_cuda_stub::fiber_block != nullptr) {
+    static_assert(sizeof(T) <= sizeof(uint64_t));
+    if ((mask >> (src & 31) & 1u) == 0u) {
+      rsc_cuda_stub::fiber_fail("shuffle source outside the mask");
+    }
+    uint64_t word = 0;
+    __builtin_memcpy(&word, &value, sizeof(T));
+    word = rsc_cuda_stub::warp_exchange(mask, 2, word)[src & 31];
+    __builtin_memcpy(&value, &word, sizeof(T));
+    return value;
+  }
+#endif
+  (void)mask;
+  (void)src;
   return value;
 }
 template <class T>
