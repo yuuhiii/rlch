@@ -136,12 +136,17 @@ cudaError_t launch_reset_match(SoaBuffer state, const uint8_t *mask,
   case 2:
     return launch_match_reset_t<2>(state, mask, modes, seed, num_blue, num_cars,
                                    count, stream);
+#ifndef RSC_RL_ONLY
   case 4:
     return launch_match_reset_t<4>(state, mask, modes, seed, num_blue, num_cars,
                                    count, stream);
   default:
     return launch_match_reset_t<6>(state, mask, modes, seed, num_blue, num_cars,
                                    count, stream);
+#else
+  default:
+    return cudaErrorNotSupported;
+#endif
   }
 }
 
@@ -155,12 +160,17 @@ cudaError_t launch_set_state_match(SoaBuffer state, const float *ball_in,
   case 2:
     return launch_match_set_state_t<2>(state, ball_in, cars_in, flags_in,
                                        pads_in, mask, num_cars, count, stream);
+#ifndef RSC_RL_ONLY
   case 4:
     return launch_match_set_state_t<4>(state, ball_in, cars_in, flags_in,
                                        pads_in, mask, num_cars, count, stream);
   default:
     return launch_match_set_state_t<6>(state, ball_in, cars_in, flags_in,
                                        pads_in, mask, num_cars, count, stream);
+#else
+  default:
+    return cudaErrorNotSupported;
+#endif
   }
 }
 
@@ -170,6 +180,7 @@ cudaError_t launch_step_match(SoaBuffer state, const float *controls,
                               int32_t count, int32_t ticks, cudaStream_t stream,
                               float *obs_out, uint16_t *obs_out_f16) {
   switch (match_bucket_cap(num_cars)) {
+#ifndef RSC_RL_ONLY
   case 2:
     return launch_match_step_t<2>(state, controls, shared, stats, scratch,
                                   num_cars, count, ticks, stream, obs_out,
@@ -182,6 +193,10 @@ cudaError_t launch_step_match(SoaBuffer state, const float *controls,
     return launch_match_step_t<6>(state, controls, shared, stats, scratch,
                                   num_cars, count, ticks, stream, obs_out,
                                   obs_out_f16);
+#else
+  default:
+    return cudaErrorNotSupported;
+#endif
   }
 }
 
@@ -195,6 +210,7 @@ cudaError_t launch_export_match(const SoaBuffer state, int32_t num_cars,
     return launch_match_export_t<2>(state, num_cars, ball_out, cars_out,
                                     flags_out, pads_out, events_out, count,
                                     stream);
+#ifndef RSC_RL_ONLY
   case 4:
     return launch_match_export_t<4>(state, num_cars, ball_out, cars_out,
                                     flags_out, pads_out, events_out, count,
@@ -203,6 +219,10 @@ cudaError_t launch_export_match(const SoaBuffer state, int32_t num_cars,
     return launch_match_export_t<6>(state, num_cars, ball_out, cars_out,
                                     flags_out, pads_out, events_out, count,
                                     stream);
+#else
+  default:
+    return cudaErrorNotSupported;
+#endif
   }
 }
 
@@ -212,10 +232,15 @@ cudaError_t launch_export_obs(const SoaBuffer state, int32_t num_cars,
   switch (match_bucket_cap(num_cars)) {
   case 2:
     return launch_match_obs_t<2>(state, num_cars, obs_out, count, stream);
+#ifndef RSC_RL_ONLY
   case 4:
     return launch_match_obs_t<4>(state, num_cars, obs_out, count, stream);
   default:
     return launch_match_obs_t<6>(state, num_cars, obs_out, count, stream);
+#else
+  default:
+    return cudaErrorNotSupported;
+#endif
   }
 }
 
@@ -238,8 +263,12 @@ cudaError_t launch_step_1v1(Arena1v1Soa state, const float *controls,
                             const Shared &shared, unsigned long long *stats,
                             const StepScratch &scratch, int32_t count,
                             int32_t ticks, cudaStream_t stream) {
+#ifndef RSC_RL_ONLY
   return launch_match_step_t<2>(state, controls, shared, stats, scratch, 2,
                                 count, ticks, stream);
+#else
+  return cudaErrorNotSupported;
+#endif
 }
 
 cudaError_t launch_export_1v1(const Arena1v1Soa state, float *ball_out,
