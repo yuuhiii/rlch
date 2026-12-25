@@ -850,6 +850,168 @@ void run_decode_actions_i64() {
 
 }  // namespace
 
+struct Rng {
+  uint32_t state;
+
+  float uniform(float lo, float hi) {
+    state = state * 1664525u + 1013904223u;
+    return lo + (hi - lo) * static_cast<float>(state >> 8) * (1.f / 16777216.f);
+  }
+  bool coin(float p) { return uniform(0.f, 1.f) < p; }
+  rsc::Vec3 box_uu(rsc::Vec3 lo, rsc::Vec3 hi) {
+    const float x = uniform(lo.x, hi.x);
+    const float y = uniform(lo.y, hi.y);
+    return rsc::Vec3{x, y, uniform(lo.z, hi.z)} * rsc::kUuToBt;
+  }
+};
+
+enum MixedKind : int32_t {
+  kOpenAir,
+  kFloorBall,
+  kSideBall,
+  kCornerBall,
+  kCarIntoWall,
+  kCarAtBall,
+  kCarAtCar,
+  kGoalBound,
+  kDemoed,
+  kMixedKinds,
+};
+
+Arena1v1 make_mixed_arena(Rng& r, int32_t kind) {
+  Arena1v1 a{};
+  rsc::env::reset_1v1_kickoff(a, r.state | 1u);
+  a.cars[0].pos = r.box_uu({-2500.f, -3800.f, 17.f}, {2500.f, -1500.f, 900.f});
+  a.cars[1].pos = r.box_uu({-2500.f, 1500.f, 17.f}, {2500.f, 3800.f, 900.f});
+  for (rsc::car::State& c : a.cars) {
+    c.vel = r.box_uu({-1200.f, -1200.f, -300.f}, {1200.f, 1200.f, 300.f});
+    c.boost = r.uniform(0.f, 60.f);
+  }
+  a.ball.pos = r.box_uu({-2500.f, -900.f, 400.f}, {2500.f, 900.f, 1500.f});
+  a.ball.vel = r.box_uu({-1500.f, -1500.f, -500.f}, {1500.f, 1500.f, 500.f});
+  const float side = r.coin(0.5f) ? 1.f : -1.f;
+  if (kind == kFloorBall) {
+    a.ball.pos = r.box_uu({-3300.f, -900.f, 92.f}, {3300.f, 900.f, 96.f});
+    a.ball.vel.z = 0.f;
+  } else if (kind == kSideBall) {
+    a.ball.pos = r.box_uu({3700.f, -900.f, 100.f}, {3950.f, 900.f, 500.f});
+    a.ball.pos.x *= side;
+  } else if (kind == kCornerBall) {
+    a.ball.pos = r.box_uu({2900.f, 3900.f, 120.f}, {3200.f, 4200.f, 1700.f});
+    a.ball.pos.x *= side;
+  } else if (kind == kCarIntoWall) {
+    a.cars[0].pos = r.box_uu({3700.f, -3000.f, 60.f}, {3950.f, 0.f, 900.f});
+    a.cars[0].pos.x *= side;
+    a.cars[0].vel.x = side * 1800.f * rsc::kUuToBt;
+  } else if (kind == kCarAtBall) {
+    a.ball.pos = a.cars[0].pos + rsc::Vec3{260.f * rsc::kUuToBt, 0.f, 0.f};
+    a.ball.vel = a.cars[0].vel * -1.f;
+  } else if (kind == kCarAtCar) {
+    a.cars[1].pos = a.cars[0].pos + rsc::Vec3{300.f * rsc::kUuToBt, 0.f, 0.f};
+    a.cars[1].vel = a.cars[0].vel * -1.f;
+  } else if (kind == kGoalBound) {
+    a.ball.pos = r.box_uu({-500.f, 4800.f, 150.f}, {500.f, 5000.f, 400.f});
+    a.ball.vel = r.box_uu({-100.f, 2500.f, 0.f}, {100.f, 5000.f, 100.f});
+  } else if (kind == kDemoed) {
+    a.cars[0].is_demoed = true;
+    a.cars[0].demo_respawn_timer = r.uniform(0.01f, 0.2f);
+  }
+  return a;
+}
+
+struct MixedCoverage {
+  int32_t steps = 0;
+  int32_t cold = 0;
+  int32_t goals = 0;
+  int32_t touches = 0;
+  int32_t pickups = 0;
+};
+
+void random_controls(Rng& r, std::vector<float>& out) {
+  for (size_t i = 0; i < out.size(); ++i) {
+    const size_t field = i % rsc::env::kControlWidth;
+    out[i] = field < 5 ? r.uniform(-1.f, 1.f) : (r.coin(0.3f) ? 1.f : 0.f);
+  }
+}
+
+void check_mixed_step(KernelRunner& k, std::vector<Arena1v1>& refs,
+                      int32_t step, int32_t ticks, MixedCoverage& seen) {
+  const char* name = "mixed_routing";
+  check(rsc::rl::launch_rl_step(k.state, k.controls.data(), *k.shared,
+                                k.accum.data(), k.scratch, k.n, ticks,
+                                nullptr) == cudaSuccess,
+        "mixed step launch");
+  for (int32_t i = 0; i < k.n; ++i) {
+    const float* v = k.controls.data() + static_cast<size_t>(i) * 16;
+    const rsc::car::Controls controls[2] = {rsc::env::decode_controls(v),
+                                            rsc::env::decode_controls(v + 8)};
+    StepAccum acc;
+    rsc::rl::clear_step_accum(acc);
+    rsc::env::clear_1v1_events(refs[i]);
+    (void)rsc::rl::step_cold_progress(refs[i], controls, *k.shared, ticks, acc);
+    Arena1v1 got{};
+    rsc::env::load_arena1v1(k.state, i, got);
+    check(same_arena(refs[i], got),
+          context(name, step, i, "arena matches reference").c_str());
+    check(same_accum(k.accum[i], acc),
+          context(name, step, i, "accum matches reference").c_str());
+    ++seen.steps;
+    seen.cold += k.flags[i] != 0;
+    seen.goals += acc.goal != 0;
+    seen.touches += acc.touch_count[0] + acc.touch_count[1] > 0;
+    seen.pickups += acc.pickup_amount[0] + acc.pickup_amount[1] > 0.f;
+  }
+}
+
+void run_mixed_routing(const Fixture& fx) {
+  const int32_t n = 97;
+  KernelRunner k(make_spec(false, 900, 225), n);
+  k.shared = &fx.shared;
+  Rng rng{20251u};
+  std::vector<Arena1v1> refs(n);
+  for (int32_t i = 0; i < n; ++i) {
+    refs[i] = make_mixed_arena(rng, i % kMixedKinds);
+    rsc::env::store_arena1v1(k.state, i, refs[i]);
+  }
+  MixedCoverage seen;
+  for (int32_t step = 0; step < 60; ++step) {
+    random_controls(rng, k.controls);
+    check_mixed_step(k, refs, step, step % 10 == 9 ? 255 : 8, seen);
+    for (int32_t i = 0; i < n; ++i) {
+      if (refs[i].goal == 0 && !rng.coin(0.25f)) continue;
+      refs[i] = make_mixed_arena(rng, (i + step) % kMixedKinds);
+      rsc::env::store_arena1v1(k.state, i, refs[i]);
+    }
+  }
+  std::printf(
+      "mixed routing: %d arena steps, %d cold, %d goals, %d touches, %d pickups\n",
+      seen.steps, seen.cold, seen.goals, seen.touches, seen.pickups);
+  check(seen.cold > 200, "cold phase exercised");
+  check(seen.cold < seen.steps / 2, "fast path handles most steps");
+  check(seen.goals > 20 && seen.touches > 20 && seen.pickups > 20,
+        "goals, touches and pickups exercised");
+}
+
+void run_crowded_queue(const Fixture& fx) {
+  constexpr int32_t kColdCapacity = 512;
+  for (const int32_t n : {40, 300, 1500}) {
+    KernelRunner k(make_spec(false, 900, 225), n);
+    k.shared = &fx.shared;
+    Rng rng{777u + static_cast<uint32_t>(n)};
+    std::vector<Arena1v1> refs(n);
+    for (int32_t i = 0; i < n; ++i) {
+      refs[i] = make_mixed_arena(rng, kCarAtBall);
+      rsc::env::store_arena1v1(k.state, i, refs[i]);
+    }
+    random_controls(rng, k.controls);
+    MixedCoverage seen;
+    check_mixed_step(k, refs, n, 64, seen);
+    std::printf("crowded queue: %d arenas, %d cold\n", n, seen.cold);
+    check(n <= kColdCapacity || seen.cold > kColdCapacity,
+          "cold queue needs a second round");
+  }
+}
+
 int main(int argc, char** argv) {
   const char* mesh_dir =
       argc > 1 ? argv[1] : "E:/rl-bot/collision_meshes/soccar";
@@ -874,6 +1036,8 @@ int main(int argc, char** argv) {
   run_early_goal(fx);
   run_cold_touch(fx);
   run_large_ticks(fx);
+  run_mixed_routing(fx);
+  run_crowded_queue(fx);
   std::printf("rl kernel host simulation: %d checks, %d failures\n", g_checks,
               g_failures);
   return g_failures == 0 ? 0 : 1;
