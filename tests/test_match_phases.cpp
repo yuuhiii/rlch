@@ -25,11 +25,13 @@ constexpr int32_t kControls = 16;
 struct Batch {
   std::vector<uint32_t> state;
   std::vector<float> controls;
+  std::vector<float> held;
   std::vector<rl::StepAccum> accum;
 
   Batch()
       : state(static_cast<size_t>(env::kArena1v1Words) * kArenas),
         controls(static_cast<size_t>(kControls) * kArenas),
+        held(controls.size()),
         accum(kArenas) {}
 
   void load(int32_t i, env::Arena1v1Raw& raw) const {
@@ -92,17 +94,25 @@ void randomize_controls(Batch& b, std::mt19937& rng) {
     b.controls[k] = k % 8 < 5 ? u(rng) : (u(rng) > 0.f ? 1.f : 0.f);
 }
 
-void step_reference(Batch& b, const env::Shared& shared, int32_t ticks) {
+void run_controls(env::Arena1v1& a, const float* c, const env::Shared& shared,
+                  int32_t ticks, rl::StepAccum& accum) {
+  if (a.goal != 0) return;
+  const car::Controls controls[2] = {env::decode_controls(c),
+                                     env::decode_controls(c + 8)};
+  (void)rl::step_cold_progress(a, controls, shared, ticks, accum);
+}
+
+void step_reference(Batch& b, const env::Shared& shared, int32_t ticks,
+                    int32_t delay) {
   for (int32_t i = 0; i < kArenas; ++i) {
     env::Arena1v1Raw raw;
     b.load(i, raw);
     env::Arena1v1& a = env::raw_arena(raw);
     env::clear_1v1_events(a);
     rl::clear_step_accum(b.accum[i]);
-    const float* c = &b.controls[static_cast<size_t>(i) * kControls];
-    const car::Controls controls[2] = {env::decode_controls(c),
-                                       env::decode_controls(c + 8)};
-    (void)rl::step_cold_progress(a, controls, shared, ticks, b.accum[i]);
+    const size_t at = static_cast<size_t>(i) * kControls;
+    if (delay > 0) run_controls(a, &b.held[at], shared, delay, b.accum[i]);
+    run_controls(a, &b.controls[at], shared, ticks - delay, b.accum[i]);
     b.store(i, raw);
   }
 }
@@ -127,7 +137,8 @@ struct Outcome {
   uint32_t queued[rl::kNumQueues] = {};
 };
 
-Outcome compare_steps(const ArenaGeom& geom, const env::Shared& shared) {
+Outcome compare_steps(const ArenaGeom& geom, const env::Shared& shared,
+                      int32_t delay) {
   std::mt19937 rng(19);
   Batch want;
   for (int32_t i = 0; i < kArenas; ++i) {
@@ -142,11 +153,13 @@ Outcome compare_steps(const ArenaGeom& geom, const env::Shared& shared) {
   Outcome out;
   for (int32_t round = 0; round < kRounds; ++round) {
     const int32_t ticks = round == 0 ? 1 : 8;
+    const int32_t held_ticks = std::min(delay, ticks - 1);
+    want.held = want.controls;
     randomize_controls(want, rng);
     got.controls = want.controls;
-    step_reference(want, shared, ticks);
+    step_reference(want, shared, ticks, held_ticks);
     driver.step({got.state.data(), kArenas}, got.controls.data(), shared,
-                got.accum.data(), ticks);
+                got.accum.data(), ticks, want.held.data(), held_ticks);
     out.mismatches += count_mismatches(want, got);
     for (int32_t t = 0; t < ticks; ++t)
       for (int32_t q = 0; q < rl::kNumQueues; ++q)
@@ -184,7 +197,9 @@ int main(int argc, char** argv) {
   shared.layout = &layout;
   env::fill_interior_boxes(shared, geom.tris.data(),
                            static_cast<int32_t>(geom.tris.size()));
-  const Outcome out = compare_steps(geom, shared);
+  const int32_t delayed = compare_steps(geom, shared, 7).mismatches;
+  std::printf("delayed mismatches %d of %d\n", delayed, kArenas * kRounds);
+  const Outcome out = compare_steps(geom, shared, 0);
   std::printf("mismatches %d of %d, queued:", out.mismatches,
               kArenas * kRounds);
   bool covered = true;
@@ -193,5 +208,5 @@ int main(int argc, char** argv) {
     if (q < rl::kQueueSolveCar) covered = covered && out.queued[q] > 0u;
   }
   std::printf("\n%s\n", covered ? "all work queues used" : "FAIL: idle queue");
-  return out.mismatches == 0 && covered ? 0 : 1;
+  return out.mismatches == 0 && delayed == 0 && covered ? 0 : 1;
 }

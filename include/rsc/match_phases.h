@@ -228,12 +228,12 @@ RSC_HD inline void drive_wheels(const StepArgs &p, int32_t i, int32_t k,
   }
 }
 
-RSC_HD inline void drive_arena(const StepArgs &p, int32_t i) {
+RSC_HD inline void drive_arena(const StepArgs &p, int32_t tick, int32_t i) {
   const uint32_t flags = load_as<uint32_t>(p.work, i, kWorkFlags);
   if ((flags & kTickAlive) == 0u)
     return;
-  const float *controls =
-      p.controls + static_cast<size_t>(i) * 2 * env::kControlWidth;
+  const float *controls = (tick < p.delay ? p.held : p.controls) +
+                          static_cast<size_t>(i) * 2 * env::kControlWidth;
   RSC_NO_UNROLL
   for (int32_t k = 0; k < 2; ++k) {
     if ((flags & (kTickDemoed << k)) != 0u)

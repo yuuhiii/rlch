@@ -68,7 +68,12 @@ cudaError_t launch_rl_init_history(env::Arena1v1Soa state,
 cudaError_t launch_rl_step(env::Arena1v1Soa state, const float* controls,
                            const env::Shared& shared, StepAccum* accum,
                            const RlStepScratch& scratch, int32_t count,
-                           int32_t ticks, cudaStream_t stream);
+                           int32_t ticks, const float* held, int32_t delay,
+                           cudaStream_t stream);
+
+cudaError_t launch_rl_hold_controls(env::RlStateSoa rl_state,
+                                    const float* controls, float* held,
+                                    int32_t count, cudaStream_t stream);
 
 cudaError_t launch_move_phases(const StepArgs& p, int32_t tick,
                                cudaStream_t stream);

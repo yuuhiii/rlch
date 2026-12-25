@@ -1402,6 +1402,15 @@ class RLTrainEnv:
             done=raw["done"],
         )
 
+    def set_action_delay(self, delay: int) -> None:
+        """Hold the previous action for the first ``delay`` ticks of a step.
+
+        ``delay`` must be in ``[0, ticks)``; 0 (the default) applies every
+        action at once. The first action after a reset always applies at once.
+        Changing the delay recaptures the CUDA graph on the next step.
+        """
+        self._stepper.set_action_delay(int(delay))
+
     def pop_stats(self) -> dict[str, int]:
         """Copy and zero the device stats buffer (this synchronizes the host).
 
