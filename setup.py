@@ -43,7 +43,7 @@ setup(
             sources,
             include_dirs=[os.path.join(ROOT, "include"), os.path.join(ROOT, "cuda")],
             extra_compile_args={
-                "cxx": ["-O3", "-std=c++23", *rl_flags],
+                "cxx": ["-O1", "-g0", "-std=c++23", *rl_flags],
                 "nvcc": [
                     "-O3",
                     "-std=c++20",
