@@ -36,6 +36,7 @@ inline int32_t match_blocks_for(int32_t count) {
   return (count + kMatchBlockSize - 1) / kMatchBlockSize;
 }
 
+#ifndef RSC_RL_ONLY
 __global__ void __launch_bounds__(kMatchBlockSize, 18)
     step_1v0_hot_kernel(ArenaSoa state, const float *controls,
                         const __grid_constant__ Shared shared,
@@ -85,6 +86,7 @@ __global__ void __launch_bounds__(kMatchBlockSize, k1v0ColdBlocksPerSm)
   }
   retire_cold_warp(active_count, stride / 32);
 }
+#endif
 
 __global__ void export_1v0_kernel(const ArenaSoa state, float *out,
                                   int32_t count) {
@@ -102,6 +104,7 @@ __global__ void export_1v0_kernel(const ArenaSoa state, float *out,
 cudaError_t launch_step_1v0(ArenaSoa state, const float *controls,
                             const Shared &shared, const StepScratch &scratch,
                             int32_t count, int32_t ticks, cudaStream_t stream) {
+#ifndef RSC_RL_ONLY
   if (count <= 0)
     return cudaSuccess;
   const int32_t blocks = match_blocks_for(count);
@@ -117,6 +120,9 @@ cudaError_t launch_step_1v0(ArenaSoa state, const float *controls,
       state, controls, shared, scratch.active_count, scratch.active,
       scratch.remaining, ticks);
   return cudaGetLastError();
+#else
+  return cudaErrorNotSupported;
+#endif
 }
 
 cudaError_t launch_export_1v0(const ArenaSoa state, float *out, int32_t count,
