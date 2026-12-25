@@ -8,6 +8,7 @@
 #include "rsc/broadphase.h"
 #include "rsc/car_gather.h"
 #include "rsc/car_mesh.h"
+#include "rsc/car_wheels.h"
 #include "rsc/cmf.h"
 #include "rsc/grid_bp.h"
 
@@ -88,6 +89,48 @@ JointGatherStats check_joint_gather(const rsc::ArenaView &arena,
   return stats;
 }
 
+struct WheelRayStats {
+  int mismatches = 0;
+  int hits = 0;
+  int scanned = 0;
+};
+
+WheelRayStats check_wheel_rays(const rsc::ArenaView &arena, int32_t num_tris) {
+  WheelRayStats stats;
+  std::mt19937 rng(11);
+  const rsc::car::Config cfg;
+  for (int i = 0; i < 40000; ++i) {
+    rsc::car::State cars[2] = {random_car_near_surface(arena, num_tris, rng),
+                               random_car_near_surface(arena, num_tris, rng)};
+    cars[0].is_demoed = i % 16 == 0;
+    rsc::car::StaticRay rays[8];
+    rsc::car::cast_wheel_rays<2>(cars, 2, cfg, arena, rays);
+    for (int r = cars[0].is_demoed ? 4 : 0; r < 8; ++r) {
+      const rsc::car::State &s = cars[r / 4];
+      rsc::car::Wheel wheels[2];
+      rsc::car::WheelFrame frames[2];
+      for (int joint = 0; joint < 2; ++joint) {
+        rsc::car::wheel_frame(s, cfg.wheels.w[r % 4], r % 4, frames[joint]);
+        rsc::car::raycast_wheel(s, cfg, r % 4, arena, wheels[joint],
+                                frames[joint], nullptr, nullptr, -1, 0, nullptr,
+                                joint ? rays + r / 4 * 4 : nullptr);
+      }
+      const rsc::car::WheelFrame &a = frames[0];
+      const rsc::car::WheelFrame &b = frames[1];
+      const bool same =
+          a.contact == b.contact &&
+          std::memcmp(&a.contact_point, &b.contact_point, 12) == 0 &&
+          std::memcmp(&a.contact_normal, &b.contact_normal, 12) == 0 &&
+          a.suspension_length == b.suspension_length &&
+          wheels[0].extra_pushback == wheels[1].extra_pushback;
+      stats.mismatches += same ? 0 : 1;
+      stats.hits += a.contact ? 1 : 0;
+      stats.scanned += rays[r].scan ? 1 : 0;
+    }
+  }
+  return stats;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -107,7 +150,12 @@ int main(int argc, char **argv) {
       arena, static_cast<int32_t>(geom.tris.size()), bp.view());
   std::printf("mismatches=%d touching=%d refilled=%d max_tris=%d\n",
               stats.mismatches, stats.touching, stats.refilled, stats.max_tris);
-  const bool ok =
-      stats.mismatches == 0 && stats.touching > 0 && stats.refilled > 0;
+  const WheelRayStats rays =
+      check_wheel_rays(arena, static_cast<int32_t>(geom.tris.size()));
+  std::printf("wheel rays: mismatches=%d hits=%d scanned=%d\n", rays.mismatches,
+              rays.hits, rays.scanned);
+  const bool ok = stats.mismatches == 0 && stats.touching > 0 &&
+                  stats.refilled > 0 && rays.mismatches == 0 && rays.hits > 0 &&
+                  rays.scanned > 0;
   return ok ? 0 : 1;
 }

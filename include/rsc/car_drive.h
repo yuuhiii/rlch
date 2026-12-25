@@ -211,8 +211,7 @@ RSC_HD inline void update_auto_flip_ext(Car &s, Vec3 world_normal,
     auto_flip_timer = 0.f;
     return;
   }
-  s.ang_vel +=
-      forward(s) * kAutoFlipTorque * s.auto_flip_torque_scale() * dt;
+  s.ang_vel += forward(s) * kAutoFlipTorque * s.auto_flip_torque_scale() * dt;
   auto_flip_timer -= dt;
 }
 
@@ -271,13 +270,12 @@ RSC_HD inline void pre_tick_after_wheels(State &s, Controls in,
 }
 
 template <class Car>
-RSC_HD inline void pre_tick_body(Car &s, Controls in, const Config &cfg,
-                                 const ArenaView &arena, float dt, Forces &f,
-                                 Vec3 world_normal, float &auto_flip_timer,
-                                 const Vec3 *ball_pos = nullptr,
-                                 const State *cars = nullptr,
-                                 int32_t self_idx = -1,
-                                 int32_t num_cars = 0) {
+RSC_HD inline void
+pre_tick_body(Car &s, Controls in, const Config &cfg, const ArenaView &arena,
+              float dt, Forces &f, Vec3 world_normal, float &auto_flip_timer,
+              const Vec3 *ball_pos = nullptr, const State *cars = nullptr,
+              int32_t self_idx = -1, int32_t num_cars = 0,
+              const StaticRay *rays = nullptr) {
   const Controls c = clamp_controls(in);
   const Vec3 inertia = local_inertia(cfg);
   const float front_c = std::cos(s.steer_angle);
@@ -301,7 +299,7 @@ RSC_HD inline void pre_tick_body(Car &s, Controls in, const Config &cfg,
     wheel_frame(s, cfg.wheels.w[i], i < 2 ? front_c : 1.f,
                 i < 2 ? front_s : 0.f, fr);
     raycast_wheel(s, cfg, i, arena, s.wheels[i], fr, ball_pos, cars, self_idx,
-                  num_cars, &hit_car);
+                  num_cars, &hit_car, rays);
     const State *dyn =
         (cars != nullptr && hit_car >= 0) ? &cars[hit_car] : nullptr;
     calc_friction_impulse(s, inertia, s.wheels[i], fr, dyn);
@@ -364,9 +362,10 @@ RSC_HD inline void pre_tick(State &s, Controls in, const Config &cfg,
                             const ArenaView &arena, float dt, Forces &f,
                             const Vec3 *ball_pos = nullptr,
                             const State *cars = nullptr, int32_t self_idx = -1,
-                            int32_t num_cars = 0) {
+                            int32_t num_cars = 0,
+                            const StaticRay *rays = nullptr) {
   pre_tick_body(s, in, cfg, arena, dt, f, s.world_normal, s.auto_flip_timer,
-                ball_pos, cars, self_idx, num_cars);
+                ball_pos, cars, self_idx, num_cars, rays);
   if (s.car_contact_cooldown > 0.f) {
     s.car_contact_cooldown =
         s.car_contact_cooldown > dt ? s.car_contact_cooldown - dt : 0.f;

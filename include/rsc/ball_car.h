@@ -427,10 +427,12 @@ RSC_HD inline void step_match(ball::BallState &b, car::State cars[MaxC],
   }
   {
     car::Forces f[MaxC];
+    car::StaticRay rays[MaxC * 4];
+    car::cast_wheel_rays<MaxC>(cars, num_cars, cfg, arena, rays);
     for (int32_t k = 0; k < num_cars; ++k) {
       if (!cars[k].is_demoed) {
         car::pre_tick(cars[k], controls[k], cfg, arena, dt, f[k], &b.pos, cars,
-                      k, num_cars);
+                      k, num_cars, rays + k * 4);
       }
     }
     HitContact hc[MaxC];

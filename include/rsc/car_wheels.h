@@ -15,8 +15,7 @@ constexpr float kBilateralDamping = 0.2f;
 constexpr float kRollingFrictionScale = 113.73963f;
 constexpr float kFrictionScale = kMass / 3.f;
 
-template <class Car>
-RSC_HD inline Vec3 velocity_at(const Car &s, Vec3 rel) {
+template <class Car> RSC_HD inline Vec3 velocity_at(const Car &s, Vec3 rel) {
   return s.vel + cross(s.ang_vel, rel);
 }
 
@@ -66,21 +65,44 @@ RSC_HD inline void wheel_frame(const Car &s, const WheelSpec &spec, int i,
 }
 
 template <class Car>
-RSC_HD inline void raycast_wheel(const Car &s, const Config &cfg, int i,
-                                 const ArenaView &arena, Wheel &w,
-                                 WheelFrame &fr, const Vec3 *ball_pos = nullptr,
-                                 const State *cars = nullptr,
-                                 int32_t self_idx = -1, int32_t num_cars = 0,
-                                 int8_t *hit_car = nullptr) {
+RSC_HD inline Vec3 wheel_ray_target(const Car &s, const WheelSpec &spec,
+                                    Vec3 hard_point) {
+  const float length = spec.rest_length + kMaxSuspensionTravel + spec.radius -
+                       kSuspensionSubtraction;
+  return hard_point + -up(s) * length;
+}
+
+template <int32_t MaxC>
+RSC_HD inline void cast_wheel_rays(const State *cars, int32_t num_cars,
+                                   const Config &cfg, const ArenaView &arena,
+                                   StaticRay rays[MaxC * 4]) {
+  for (int32_t r = 0; r < num_cars * 4; ++r) {
+    const State &s = cars[r / 4];
+    if (s.is_demoed)
+      continue;
+    const WheelSpec &spec = cfg.wheels.w[r % 4];
+    const Vec3 hard_point = s.pos + apply(s.basis, spec.connection);
+    begin_static_ray(arena, hard_point, wheel_ray_target(s, spec, hard_point),
+                     rays[r]);
+  }
+  scan_static_rays(arena, rays, num_cars * 4);
+}
+
+template <class Car>
+RSC_HD inline void
+raycast_wheel(const Car &s, const Config &cfg, int i, const ArenaView &arena,
+              Wheel &w, WheelFrame &fr, const Vec3 *ball_pos = nullptr,
+              const State *cars = nullptr, int32_t self_idx = -1,
+              int32_t num_cars = 0, int8_t *hit_car = nullptr,
+              const StaticRay *rays = nullptr) {
   const WheelSpec &spec = cfg.wheels.w[i];
   const Vec3 dir = -up(s);
   const float travel = kMaxSuspensionTravel;
-  const float length =
-      spec.rest_length + travel + spec.radius - kSuspensionSubtraction;
-  const Vec3 target = fr.hard_point + dir * length;
+  const Vec3 target = wheel_ray_target(s, spec, fr.hard_point);
   RayHit hit;
   fr.contact = ray_arena_multi(arena, fr.hard_point, target, hit, ball_pos,
-                               cars, self_idx, num_cars, &cfg);
+                               cars, self_idx, num_cars, &cfg,
+                               rays != nullptr ? rays + i : nullptr);
   fr.hit_other = fr.contact && hit.hit_other;
   if (hit_car != nullptr)
     *hit_car = fr.hit_other ? hit.hit_car : -1;
