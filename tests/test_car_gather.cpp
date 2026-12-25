@@ -117,7 +117,7 @@ WheelRayStats check_wheel_rays(const rsc::ArenaView &reference,
         rsc::car::wheel_frame(s, cfg.wheels.w[r % 4], r % 4, frames[joint]);
         rsc::car::raycast_wheel(s, cfg, r % 4, reference, wheels[joint],
                                 frames[joint], nullptr, nullptr, -1, 0, nullptr,
-                                joint ? rays + r / 4 * 4 : nullptr);
+                                joint ? rays + r : nullptr);
       }
       const rsc::car::WheelFrame &a = frames[0];
       const rsc::car::WheelFrame &b = frames[1];

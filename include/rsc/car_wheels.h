@@ -98,15 +98,14 @@ raycast_wheel(const Car &s, const Config &cfg, int i, const ArenaView &arena,
               Wheel &w, WheelFrame &fr, const Vec3 *ball_pos = nullptr,
               const State *cars = nullptr, int32_t self_idx = -1,
               int32_t num_cars = 0, int8_t *hit_car = nullptr,
-              const StaticRay *rays = nullptr) {
+              const StaticRay *ray = nullptr) {
   const WheelSpec &spec = cfg.wheels.w[i];
   const Vec3 dir = -up(s);
   const float travel = kMaxSuspensionTravel;
   const Vec3 target = wheel_ray_target(s, spec, fr.hard_point);
   RayHit hit;
   fr.contact = ray_arena_multi(arena, fr.hard_point, target, hit, ball_pos,
-                               cars, self_idx, num_cars, &cfg,
-                               rays != nullptr ? rays + i : nullptr);
+                               cars, self_idx, num_cars, &cfg, ray);
   fr.hit_other = fr.contact && hit.hit_other;
   if (hit_car != nullptr)
     *hit_car = fr.hit_other ? hit.hit_car : -1;
