@@ -914,6 +914,7 @@ class WrapperTests(unittest.TestCase):
                 "reward_spec": None,
                 "reset_spec": None,
                 "action_spec": None,
+                "physics": "rocketsim",
             },
         )
         # Wrapper config properties reflect constructor arguments.
@@ -947,8 +948,15 @@ class WrapperTests(unittest.TestCase):
                 "reward_spec": None,
                 "reset_spec": None,
                 "action_spec": None,
+                "physics": "rocketsim",
             },
         )
+
+    def test_physics_choice_reaches_the_extension(self):
+        RLTrainEnv("d", 2, physics="real_game")
+        self.assertEqual(_FakeStepper.init_calls[-1][2]["physics"], "real_game")
+        RLTrainEnv.from_profile({"soccar_dir": "d", "count": 2}, physics="real_game")
+        self.assertEqual(_FakeStepper.init_calls[-1][2]["physics"], "real_game")
 
     def test_constructor_forwards_custom_specs_positionally_and_by_keyword(self):
         class _Schema:
