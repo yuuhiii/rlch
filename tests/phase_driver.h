@@ -18,13 +18,15 @@ class PhaseDriver {
         queues_(static_cast<size_t>(count) * kQueueWords) {}
 
   void step(env::Arena1v1Soa state, const float* controls,
-            const env::Shared& shared, StepAccum* accum, int32_t ticks) {
+            const env::Shared& shared, StepAccum* accum, int32_t ticks,
+            const float* held = nullptr, int32_t delay = 0) {
     counters_.assign(static_cast<size_t>(ticks + 1) * kNumQueues, 0u);
     const StepArgs p = {state,          {work_.data(), count_},
                         queues_.data(), counters_.data(),
                         controls,       accum,
                         count_,         ticks,
-                        shared};
+                        shared,         held,
+                        delay};
     for (int32_t tick = 0; tick <= ticks; ++tick) {
       for (int32_t i = 0; i < count_; ++i) advance_arena(p, tick, i);
       if (tick < ticks) run_tick(p, tick);
@@ -39,7 +41,7 @@ class PhaseDriver {
   void run_tick(const StepArgs& p, int32_t tick) {
     const int32_t both = 2 * count_;
     for (int32_t t = 0; t < both; ++t) scan_rays(p, tick, t, both);
-    for (int32_t i = 0; i < count_; ++i) drive_arena(p, i);
+    for (int32_t i = 0; i < count_; ++i) drive_arena(p, tick, i);
     for (int32_t i = 0; i < count_; ++i) touch_arena(p, tick, i);
     for (int32_t t = 0; t < both; ++t) filter_tris(p, tick, t, both);
     for (int32_t t = 0; t < both; ++t) collide_tris(p, tick, t);

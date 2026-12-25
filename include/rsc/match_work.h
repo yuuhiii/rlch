@@ -114,6 +114,8 @@ struct StepArgs {
   int32_t count = 0;
   int32_t ticks = 0;
   env::Shared shared;
+  const float *held = nullptr;
+  int32_t delay = 0;
 };
 
 RSC_HD inline uint32_t claim_slot(uint32_t *counter) {

@@ -200,6 +200,17 @@ __global__ void rl_reset_kernel(env::Arena1v1Soa state,
   view.set_episode_count(0u);
 }
 
+__global__ void rl_hold_controls_kernel(env::RlStateSoa rl_state,
+                                        const float* controls, float* held,
+                                        int32_t count) {
+  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  if (env::rl_state_view(rl_state, i).episode_steps() != 0) return;
+  constexpr int32_t kWidth = 2 * env::kControlWidth;
+  const size_t base = static_cast<size_t>(i) * kWidth;
+  for (int32_t k = 0; k < kWidth; ++k) held[base + k] = controls[base + k];
+}
+
 __global__ void rl_init_history_kernel(env::Arena1v1Soa state,
                                        env::RlStateSoa rl_state,
                                        int32_t count) {
@@ -349,18 +360,30 @@ cudaError_t launch_rl_init_history(env::Arena1v1Soa state,
   return cudaGetLastError();
 }
 
+cudaError_t launch_rl_hold_controls(env::RlStateSoa rl_state,
+                                    const float* controls, float* held,
+                                    int32_t count, cudaStream_t stream) {
+  if (count <= 0) return cudaSuccess;
+  rl_hold_controls_kernel<<<blocks_for(count), kBlockSize, 0, stream>>>(
+      rl_state, controls, held, count);
+  return cudaGetLastError();
+}
+
 cudaError_t launch_rl_step(env::Arena1v1Soa state, const float* controls,
                            const env::Shared& shared, StepAccum* accum,
                            const RlStepScratch& scratch, int32_t count,
-                           int32_t ticks, cudaStream_t stream) {
+                           int32_t ticks, const float* held, int32_t delay,
+                           cudaStream_t stream) {
   if (count <= 0) return cudaSuccess;
-  if (ticks < 1 || ticks > scratch.max_ticks ||
+  if (ticks < 1 || ticks > scratch.max_ticks || delay < 0 || delay >= ticks ||
+      (delay > 0 && held == nullptr) ||
       !has_zones(shared.arena.zones)) {
     return cudaErrorInvalidValue;
   }
   const StepArgs p = {state,    {scratch.work, count}, scratch.queues,
                       scratch.counters, controls,      accum,
-                      count,    ticks,                 shared};
+                      count,    ticks,                 shared,
+                      held,     delay};
   cudaError_t err =
       cudaMemsetAsync(scratch.counters, 0, rl_counter_words(ticks) * 4, stream);
   for (int32_t tick = 0; tick < ticks && err == cudaSuccess; ++tick) {

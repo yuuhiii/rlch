@@ -1146,11 +1146,25 @@ class TrainStepper {
     refresh_state_observations("set_state", stream);
   }
 
+  void set_action_delay(int64_t delay) {
+    TORCH_CHECK(delay >= 0 && delay < ticks_,
+                "action delay must be in [0, ticks)");
+    const cudaError_t err = cudaDeviceSynchronize();
+    TORCH_CHECK(err == cudaSuccess, "action delay sync failed: ",
+                cudaGetErrorString(err));
+    release_graphs();
+    held_controls_ = controls_.clone();
+    action_delay_ = static_cast<int32_t>(delay);
+  }
+
+  int64_t action_delay() const { return action_delay_; }
+
   py::dict step(const torch::Tensor& actions, py::object ticks_obj) {
     int64_t ticks = ticks_;
     if (!ticks_obj.is_none()) ticks = ticks_obj.cast<int64_t>();
     TORCH_CHECK(ticks >= 1 && ticks <= rsc::rl::kMaxTicksPerStep,
                 "ticks must be in [1,255]");
+    TORCH_CHECK(action_delay_ < ticks, "action delay must be below ticks");
     validate_actions(actions);
     const int32_t tick_arg = static_cast<int32_t>(ticks);
     const torch::ScalarType actions_dtype = actions.scalar_type();
@@ -1796,10 +1810,23 @@ class TrainStepper {
             controls_.data_ptr<float>(), action_rows_, count32_, stream);
       }
     }
+    if (err == cudaSuccess && action_delay_ > 0) {
+      err = rsc::rl::launch_rl_hold_controls(
+          rl_state_view(), controls_.data_ptr<float>(),
+          held_controls_.data_ptr<float>(), count32_, stream);
+    }
     if (err == cudaSuccess) {
-      err = rsc::rl::launch_rl_step(state_view(), controls_.data_ptr<float>(),
-                                    geom_.shared, accum_ptr(), scratch_view(),
-                                    count32_, ticks, stream);
+      err = rsc::rl::launch_rl_step(
+          state_view(), controls_.data_ptr<float>(), geom_.shared, accum_ptr(),
+          scratch_view(), count32_, ticks,
+          action_delay_ > 0 ? held_controls_.data_ptr<float>() : nullptr,
+          action_delay_, stream);
+    }
+    if (err == cudaSuccess && action_delay_ > 0) {
+      err = cudaMemcpyAsync(
+          held_controls_.data_ptr<float>(), controls_.data_ptr<float>(),
+          static_cast<size_t>(controls_.numel()) * sizeof(float),
+          cudaMemcpyDeviceToDevice, stream);
     }
     if (err == cudaSuccess) {
       err = rsc::rl::launch_rl_finalize(
@@ -1903,6 +1930,7 @@ class TrainStepper {
   GeometryBuffers geom_;
   bool discrete_ = false;
   int32_t action_rows_ = 0;
+  int32_t action_delay_ = 0;
   int64_t ticks_ = 8;
   bool collect_final_obs_ = false;
   bool graph_disabled_ = false;
@@ -1917,7 +1945,8 @@ class TrainStepper {
   torch::Tensor obs_outputs_dev_, obs_offsets_dev_;
   torch::Tensor state_, rl_state_, rl_state_terminal_;
   torch::Tensor accum_, work_, queues_, counters_;
-  torch::Tensor controls_, indices_, indices_i64_, action_table_, rewards_;
+  torch::Tensor controls_, held_controls_;
+  torch::Tensor indices_, indices_i64_, action_table_, rewards_;
   torch::Tensor terminated_, truncated_, done_;
   torch::Tensor reset_mask_, stats_, terminal_state_;
   torch::Tensor obs_storage_, terminal_obs_storage_;
@@ -1958,6 +1987,9 @@ void register_rl(pybind11::module_& m) {
            py::arg("pads") = py::none(), py::arg("mask") = py::none())
       .def("step", &TrainStepper::step, py::arg("actions"),
            py::arg("ticks") = py::none())
+      .def("set_action_delay", &TrainStepper::set_action_delay,
+           py::arg("delay"))
+      .def_property_readonly("action_delay", &TrainStepper::action_delay)
       .def("pop_stats", &TrainStepper::pop_stats)
       .def("set_reset_weights", &TrainStepper::set_reset_weights,
            py::arg("kickoff_weight") = py::none(),

@@ -287,7 +287,7 @@ struct KernelRunner {
   cudaError_t step(int32_t ticks, bool collect_terminal = true) {
     cudaError_t err = rsc::rl::launch_rl_step(
         state, controls.data(), *shared, accum.data(), scratch, n, ticks,
-        nullptr);
+        nullptr, 0, nullptr);
     if (err != cudaSuccess) return err;
     err = rsc::rl::launch_rl_finalize(
         state, rl_state, rl_terminal_state, accum.data(), controls.data(),
@@ -722,7 +722,7 @@ void run_large_ticks(const Fixture& fx) {
   compare_reset(k, refs, 0x5eed1234u, -1, name);
   check(rsc::rl::launch_rl_step(k.state, k.controls.data(), fx.shared,
                                 k.accum.data(), k.scratch, n, kSimMaxTicks + 1,
-                                nullptr) == cudaErrorInvalidValue,
+                                nullptr, 0, nullptr) == cudaErrorInvalidValue,
         "step beyond the counter buffer is rejected");
   const std::vector<int32_t> tick_values = {256, 257, 300};
   for (size_t t = 0; t < tick_values.size(); ++t) {
@@ -734,7 +734,7 @@ void run_large_ticks(const Fixture& fx) {
     compare_reset(k, refs, 0x12340000u + static_cast<uint32_t>(t), -1, name);
     cudaError_t err = rsc::rl::launch_rl_step(
         k.state, k.controls.data(), fx.shared, k.accum.data(), k.scratch, n,
-        ticks, nullptr);
+        ticks, nullptr, 0, nullptr);
     check(err == cudaSuccess, "kernel large tick launch");
     for (int32_t i = 0; i < n; ++i) {
       const float* a = actions.data() + static_cast<size_t>(i) * 16;
@@ -754,6 +754,33 @@ void run_large_ticks(const Fixture& fx) {
             context(name, ticks, i, "accum matches cold reference").c_str());
     }
   }
+}
+
+void run_hold_controls(const Fixture& fx) {
+  const StepperSpec spec = make_spec(false, 900, 225);
+  const int32_t n = 3;
+  KernelRunner k(spec, n);
+  k.shared = &fx.shared;
+  check(k.reset(0x77u) == cudaSuccess, "kernel reset");
+  k.controls = make_actions(n, 5);
+  std::vector<float> held(k.controls.size(), 9.f);
+  check(rsc::rl::launch_rl_hold_controls(k.rl_state, k.controls.data(),
+                                         held.data(), n,
+                                         nullptr) == cudaSuccess,
+        "hold launch");
+  check(held == k.controls, "first action after a reset lands at once");
+  check(k.step(8) == cudaSuccess, "kernel step");
+  held.assign(held.size(), 9.f);
+  check(rsc::rl::launch_rl_hold_controls(k.rl_state, k.controls.data(),
+                                         held.data(), n,
+                                         nullptr) == cudaSuccess,
+        "hold launch");
+  check(held == std::vector<float>(held.size(), 9.f),
+        "later actions keep the held controls");
+  check(rsc::rl::launch_rl_step(k.state, k.controls.data(), fx.shared,
+                                k.accum.data(), k.scratch, n, 8, held.data(),
+                                8, nullptr) == cudaErrorInvalidValue,
+        "a delay as long as the step is rejected");
 }
 
 void run_decode_actions() {
@@ -883,6 +910,7 @@ int main(int argc, char** argv) {
   run_early_goal(fx);
   run_cold_touch(fx);
   run_large_ticks(fx);
+  run_hold_controls(fx);
   std::printf("rl kernel host simulation: %d checks, %d failures\n", g_checks,
               g_failures);
   return g_failures == 0 ? 0 : 1;

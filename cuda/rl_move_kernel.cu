@@ -28,9 +28,8 @@ struct DrivePhase {
   static constexpr int32_t kPerArena = 1;
   static __device__ void run(const StepArgs& p, int32_t tick, int32_t thread,
                              int32_t threads) {
-    (void)tick;
     (void)threads;
-    drive_arena(p, thread);
+    drive_arena(p, tick, thread);
   }
 };
 
