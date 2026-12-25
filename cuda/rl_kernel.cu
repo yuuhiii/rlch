@@ -1,5 +1,7 @@
 #include <cub/cub.cuh>
 
+#include "cold_retire.cuh"
+#include "env_kernel.h"
 #include "rl_kernel.h"
 #include "rsc/rl_device.h"
 
@@ -8,6 +10,8 @@ namespace rsc::rl {
 namespace {
 
 constexpr int32_t kBlockSize = 64;
+constexpr int32_t kWarpsPerBlock = kBlockSize / 32;
+constexpr int32_t kColdBlocksPerSm = 8;
 
 int32_t blocks_for(int32_t count) {
   return (count + kBlockSize - 1) / kBlockSize;
@@ -246,16 +250,12 @@ __global__ void rl_scatter_active_kernel(const int32_t* flags,
   if (flags[i] != 0) active[offsets[i] - 1] = i;
 }
 
-__global__ void __launch_bounds__(kBlockSize, 8)
-    rl_step_cold_kernel(env::Arena1v1Soa state, const float* controls,
-                        const __grid_constant__ env::Shared shared,
-                        StepAccum* accum, const int32_t* active,
-                        const int32_t* offsets, const uint8_t* remaining,
-                        int32_t count, int32_t ticks) {
-  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count) return;
-  if (i >= offsets[count - 1]) return;
-  const int32_t idx = active[i];
+__device__ inline void rl_step_cold_arena(const env::Arena1v1Soa& state,
+                                          const float* controls,
+                                          const env::Shared& shared,
+                                          StepAccum* accum,
+                                          const uint8_t* remaining, int32_t idx,
+                                          int32_t ticks) {
   env::Arena1v1Raw raw;
   env::Arena1v1& a = env::raw_arena(raw);
   env::load_arena1v1(state, idx, a);
@@ -269,6 +269,24 @@ __global__ void __launch_bounds__(kBlockSize, 8)
   step_cold_progress(a, ctrls, shared, rem, acc);
   env::store_arena1v1(state, idx, a);
   accum[idx] = acc;
+}
+
+__global__ void __launch_bounds__(kBlockSize, kColdBlocksPerSm)
+    rl_step_cold_kernel(env::Arena1v1Soa state, const float* controls,
+                        const __grid_constant__ env::Shared shared,
+                        StepAccum* accum, const int32_t* active,
+                        const int32_t* offsets, const uint8_t* remaining,
+                        int32_t count, int32_t ticks) {
+  const int32_t total_warps = gridDim.x * kWarpsPerBlock;
+  const int32_t warp = blockIdx.x * kWarpsPerBlock + threadIdx.x / 32;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t queued = offsets[count - 1];
+  const int32_t lanes = env::queue_lanes(queued, total_warps, 32);
+  if (lane >= lanes) return;
+  for (int32_t i = warp * lanes + lane; i < queued; i += total_warps * lanes) {
+    rl_step_cold_arena(state, controls, shared, accum, remaining, active[i],
+                       ticks);
+  }
 }
 
 __global__ void rl_finalize_kernel(
@@ -438,7 +456,10 @@ cudaError_t launch_rl_step(env::Arena1v1Soa state, const float* controls,
       scratch.flags, scratch.offsets, scratch.active, count);
   err = cudaGetLastError();
   if (err != cudaSuccess) return err;
-  rl_step_cold_kernel<<<blocks, kBlockSize, 0, stream>>>(
+  const int32_t cold_blocks = env::capped_blocks(
+      (count + kWarpsPerBlock - 1) / kWarpsPerBlock, kColdBlocksPerSm,
+      env::sm_count());
+  rl_step_cold_kernel<<<cold_blocks, kBlockSize, 0, stream>>>(
       state, controls, shared, accum, scratch.active, scratch.offsets,
       scratch.remaining, count, ticks);
   return cudaGetLastError();
