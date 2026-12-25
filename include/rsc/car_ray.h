@@ -155,106 +155,206 @@ RSC_HD inline bool ray_obb(Vec3 from, Vec3 to, Vec3 center, const Mat3 &basis,
   return true;
 }
 
+struct StaticRay {
+  Vec3 from;
+  Vec3 to;
+  RayHit hit;
+  bool found = false;
+  bool scan = false;
+};
+
+RSC_HD inline bool hit_plane(int32_t plane, StaticRay &ray) {
+  float f;
+  Vec3 n;
+  if (!ray_plane(plane, ray.from, ray.to, ray.hit.fraction, f, n))
+    return false;
+  ray.hit.fraction = f;
+  ray.hit.normal = n;
+  ray.found = true;
+  return true;
+}
+
+RSC_HD inline void hit_triangle(const Tri &tri, StaticRay &ray) {
+  float f;
+  Vec3 n;
+  if (ray_triangle(tri, ray.from, ray.to, ray.hit.fraction, f, n)) {
+    ray.hit.fraction = f;
+    ray.hit.normal = n;
+    ray.found = true;
+  }
+}
+
+RSC_HD inline void begin_static_ray(const ArenaView &arena, Vec3 from, Vec3 to,
+                                    StaticRay &ray) {
+  ray.from = from;
+  ray.to = to;
+  ray.found = false;
+  ray.hit.fraction = 1.f;
+  const int32_t plane =
+      flat_plane_for_ray(arena, vmin(from, to), vmax(from, to));
+  ray.scan = plane < 0;
+  if (plane >= 0)
+    hit_plane(plane, ray);
+}
+
+RSC_HD inline void finish_static_ray(StaticRay &ray) {
+  for (int32_t p = 0; p < kNumPlanes; ++p)
+    hit_plane(p, ray);
+}
+
+#if !defined(__CUDACC__)
+inline void walk_meshes(const ArenaView &arena, StaticRay &ray) {
+  const Vec3 lo = vmin(ray.from, ray.to);
+  const Vec3 hi = vmax(ray.from, ray.to);
+  for (int32_t m = 0; m < arena.num_meshes; ++m) {
+    const MeshQuant &q = arena.meshes[m];
+    if (hi.x < q.lo.x || lo.x > q.hi.x || hi.y < q.lo.y || lo.y > q.hi.y ||
+        hi.z < q.lo.z || lo.z > q.hi.z) {
+      continue;
+    }
+    walk_mesh_leaves(q, arena.subtrees, arena.leaves, lo, hi,
+                     [&](int32_t tri) { hit_triangle(arena.tris[tri], ray); });
+  }
+}
+#endif
+
+RSC_HD inline void scan_static_ray(const ArenaView &arena, StaticRay &ray) {
+  const bool gridded = for_grid_aabb_unordered(
+      arena.grid, vmin(ray.from, ray.to), vmax(ray.from, ray.to),
+      [&](int32_t tri) { hit_triangle(arena.tris[tri], ray); });
+#if !defined(__CUDACC__)
+  if (!gridded)
+    walk_meshes(arena, ray);
+#else
+  (void)gridded;
+#endif
+}
+
+struct RayCursor {
+  int32_t ray = -1;
+  int32_t c0[3] = {0, 0, 0};
+  int32_t c1[3] = {-1, -1, -1};
+  int32_t x = 0;
+  int32_t y = 0;
+  int32_t z = 0;
+  uint32_t at = 0;
+  uint32_t end = 0;
+};
+
+RSC_HD inline bool next_cell(RayCursor &cur) {
+  if (++cur.x <= cur.c1[0])
+    return true;
+  cur.x = cur.c0[0];
+  if (++cur.y <= cur.c1[1])
+    return true;
+  cur.y = cur.c0[1];
+  return ++cur.z <= cur.c1[2];
+}
+
+RSC_HD inline bool next_ray(const GridView &grid, const StaticRay *rays,
+                            int32_t count, RayCursor &cur) {
+  do {
+    if (++cur.ray >= count)
+      return false;
+  } while (!rays[cur.ray].scan);
+  const StaticRay &ray = rays[cur.ray];
+  grid_cell_bounds(grid, vmin(ray.from, ray.to), vmax(ray.from, ray.to), cur.c0,
+                   cur.c1);
+  cur.x = cur.c0[0];
+  cur.y = cur.c0[1];
+  cur.z = cur.c0[2];
+  return true;
+}
+
+RSC_HD inline void scan_static_rays(const ArenaView &arena, StaticRay *rays,
+                                    int32_t count) {
+#if !defined(__CUDACC__)
+  if (arena.grid.cell_offsets == nullptr) {
+    for (int32_t r = 0; r < count; ++r) {
+      if (rays[r].scan)
+        walk_meshes(arena, rays[r]);
+    }
+    return;
+  }
+#endif
+  RayCursor cur;
+  StaticRay ray;
+  while (true) {
+    while (cur.at >= cur.end) {
+      if (cur.ray < 0 || !next_cell(cur)) {
+        if (cur.ray >= 0)
+          rays[cur.ray] = ray;
+        if (!next_ray(arena.grid, rays, count, cur))
+          return;
+        ray = rays[cur.ray];
+      }
+      const int32_t cell = grid_flat(arena.grid, cur.x, cur.y, cur.z);
+      cur.at = arena.grid.cell_offsets[cell];
+      cur.end = arena.grid.cell_offsets[cell + 1];
+    }
+    hit_triangle(arena.tris[arena.grid.cell_tris[cur.at++]], ray);
+  }
+}
+
+RSC_HD inline bool ray_dynamic(Vec3 from, Vec3 to, RayHit &hit,
+                               const Vec3 *ball_pos, const State *cars,
+                               int32_t self_idx, int32_t num_cars,
+                               const Config *other_cfg) {
+  bool found = false;
+  float f;
+  Vec3 n;
+  if (ball_pos != nullptr &&
+      ray_sphere(from, to, *ball_pos, 91.25f * kUuToBt, hit.fraction, f, n)) {
+    hit.fraction = f;
+    hit.normal = n;
+    hit.is_static = false;
+    hit.hit_other = false;
+    found = true;
+  }
+  if (cars == nullptr || other_cfg == nullptr || num_cars <= 0)
+    return found;
+  const BoxDims d = box_dims(*other_cfg);
+  const Vec3 half = d.core + Vec3{d.margin, d.margin, d.margin};
+  for (int32_t j = 0; j < num_cars; ++j) {
+    if (j == self_idx || cars[j].is_demoed)
+      continue;
+    const Vec3 center =
+        cars[j].pos + apply(cars[j].basis, other_cfg->hitbox_offset * kUuToBt);
+    if (ray_obb(from, to, center, cars[j].basis, half, hit.fraction, f, n)) {
+      hit.fraction = f;
+      hit.normal = n;
+      hit.is_static = false;
+      hit.hit_other = true;
+      hit.hit_car = static_cast<int8_t>(j);
+      found = true;
+    }
+  }
+  return found;
+}
+
 RSC_HD inline bool ray_arena_multi(const ArenaView &arena, Vec3 from, Vec3 to,
                                    RayHit &hit, const Vec3 *ball_pos = nullptr,
                                    const State *cars = nullptr,
                                    int32_t self_idx = -1, int32_t num_cars = 0,
-                                   const Config *other_cfg = nullptr) {
-  const Vec3 lo = vmin(from, to);
-  const Vec3 hi = vmax(from, to);
-  const int32_t fast_plane = flat_plane_for_ray(arena, lo, hi);
-  if (fast_plane >= 0 && ball_pos == nullptr && cars == nullptr) {
-    float f;
-    Vec3 n;
-    if (!ray_plane(fast_plane, from, to, 1.f, f, n))
-      return false;
-    hit.fraction = f;
-    hit.normal = n;
-    hit.point = from + (to - from) * f;
-    return true;
-  }
-  bool found = false;
-  hit.fraction = 1.f;
-  if (fast_plane >= 0) {
-    float f;
-    Vec3 n;
-    if (ray_plane(fast_plane, from, to, hit.fraction, f, n)) {
-      hit.fraction = f;
-      hit.normal = n;
-      found = true;
-    }
+                                   const Config *other_cfg = nullptr,
+                                   const StaticRay *scanned = nullptr) {
+  StaticRay ray;
+  if (scanned != nullptr) {
+    ray = *scanned;
   } else {
-    auto tri_cb = [&](int32_t tri) {
-      float f;
-      Vec3 n;
-      if (ray_triangle(arena.tris[tri], from, to, hit.fraction, f, n)) {
-        hit.fraction = f;
-        hit.normal = n;
-        hit.is_static = true;
-        hit.hit_other = false;
-        found = true;
-      }
-    };
-    if (!for_grid_aabb_unordered(arena.grid, lo, hi, tri_cb)) {
-#if !defined(__CUDACC__)
-      for (int32_t m = 0; m < arena.num_meshes; ++m) {
-        const MeshQuant &q = arena.meshes[m];
-        if (hi.x < q.lo.x || lo.x > q.hi.x || hi.y < q.lo.y || lo.y > q.hi.y ||
-            hi.z < q.lo.z || lo.z > q.hi.z) {
-          continue;
-        }
-        walk_mesh_leaves(arena.meshes[m], arena.subtrees, arena.leaves, lo, hi,
-                         tri_cb);
-      }
-#endif
-    }
-    for (int32_t p = 0; p < kNumPlanes; ++p) {
-      float f;
-      Vec3 n;
-      if (ray_plane(p, from, to, hit.fraction, f, n)) {
-        hit.fraction = f;
-        hit.normal = n;
-        hit.is_static = true;
-        hit.hit_other = false;
-        found = true;
-      }
-    }
+    begin_static_ray(arena, from, to, ray);
+    if (ray.scan)
+      scan_static_ray(arena, ray);
   }
-  if (ball_pos != nullptr) {
-    float f;
-    Vec3 n;
-    if (ray_sphere(from, to, *ball_pos, 91.25f * kUuToBt, hit.fraction, f, n)) {
-      hit.fraction = f;
-      hit.normal = n;
-      hit.is_static = false;
-      hit.hit_other = false;
-      found = true;
-    }
-  }
-  if (cars != nullptr && other_cfg != nullptr && num_cars > 0) {
-    const BoxDims d = box_dims(*other_cfg);
-    const Vec3 half = d.core + Vec3{d.margin, d.margin, d.margin};
-    for (int32_t j = 0; j < num_cars; ++j) {
-      if (j == self_idx || cars[j].is_demoed)
-        continue;
-      const Vec3 center =
-          cars[j].pos +
-          apply(cars[j].basis, other_cfg->hitbox_offset * kUuToBt);
-      float f;
-      Vec3 n;
-      if (ray_obb(from, to, center, cars[j].basis, half, hit.fraction, f, n)) {
-        hit.fraction = f;
-        hit.normal = n;
-        hit.is_static = false;
-        hit.hit_other = true;
-        hit.hit_car = static_cast<int8_t>(j);
-        found = true;
-      }
-    }
-  }
-  if (found)
-    hit.point = from + (to - from) * hit.fraction;
-  return found;
+  if (ray.scan)
+    finish_static_ray(ray);
+  hit = ray.hit;
+  const bool dynamic =
+      ray_dynamic(from, to, hit, ball_pos, cars, self_idx, num_cars, other_cfg);
+  if (!ray.found && !dynamic)
+    return false;
+  hit.point = from + (to - from) * hit.fraction;
+  return true;
 }
 
 RSC_HD inline bool ray_arena(const ArenaView &arena, Vec3 from, Vec3 to,
