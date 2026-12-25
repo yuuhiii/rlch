@@ -5,12 +5,14 @@
 #include <random>
 
 #include "rsc/arena_geom.h"
+#include "rsc/ball_gather.h"
 #include "rsc/broadphase.h"
 #include "rsc/car_gather.h"
 #include "rsc/car_mesh.h"
 #include "rsc/car_wheels.h"
 #include "rsc/cmf.h"
 #include "rsc/grid_bp.h"
+#include "rsc/zone_build.h"
 
 namespace {
 
@@ -50,7 +52,8 @@ rsc::car::State random_car_near_surface(const rsc::ArenaView &arena,
   return s;
 }
 
-JointGatherStats check_joint_gather(const rsc::ArenaView &arena,
+JointGatherStats check_joint_gather(const rsc::ArenaView &reference,
+                                    const rsc::ArenaView &arena,
                                     int32_t num_tris,
                                     const rsc::BroadphaseView &bp) {
   JointGatherStats stats;
@@ -69,7 +72,7 @@ JointGatherStats check_joint_gather(const rsc::ArenaView &arena,
     for (int k = 0; k < 2; ++k) {
       rsc::world::CarContacts want;
       if (!cars[k].is_demoed)
-        rsc::world::gather_car_world(cars[k], cfg, arena, bp, want);
+        rsc::world::gather_car_world(cars[k], cfg, reference, bp, want);
       if (!same_contacts(want, joint[k]))
         ++stats.mismatches;
       if (want.count > 0)
@@ -95,7 +98,8 @@ struct WheelRayStats {
   int scanned = 0;
 };
 
-WheelRayStats check_wheel_rays(const rsc::ArenaView &arena, int32_t num_tris) {
+WheelRayStats check_wheel_rays(const rsc::ArenaView &reference,
+                               const rsc::ArenaView &arena, int32_t num_tris) {
   WheelRayStats stats;
   std::mt19937 rng(11);
   const rsc::car::Config cfg;
@@ -111,7 +115,7 @@ WheelRayStats check_wheel_rays(const rsc::ArenaView &arena, int32_t num_tris) {
       rsc::car::WheelFrame frames[2];
       for (int joint = 0; joint < 2; ++joint) {
         rsc::car::wheel_frame(s, cfg.wheels.w[r % 4], r % 4, frames[joint]);
-        rsc::car::raycast_wheel(s, cfg, r % 4, arena, wheels[joint],
+        rsc::car::raycast_wheel(s, cfg, r % 4, reference, wheels[joint],
                                 frames[joint], nullptr, nullptr, -1, 0, nullptr,
                                 joint ? rays + r / 4 * 4 : nullptr);
       }
@@ -131,6 +135,65 @@ WheelRayStats check_wheel_rays(const rsc::ArenaView &arena, int32_t num_tris) {
   return stats;
 }
 
+struct BallGatherStats {
+  int mismatches = 0;
+  int touching = 0;
+  int crowded = 0;
+};
+
+bool same_contacts(const rsc::ball::ContactList &a,
+                   const rsc::ball::ContactList &b) {
+  if (a.count != b.count || a.overflow != b.overflow)
+    return false;
+  for (int32_t i = 0; i < a.count; ++i) {
+    const bool same =
+        a.pts[i].dist == b.pts[i].dist &&
+        std::memcmp(&a.pts[i].normal, &b.pts[i].normal, 12) == 0 &&
+        std::memcmp(&a.pts[i].world_a, &b.pts[i].world_a, 12) == 0;
+    if (!same)
+      return false;
+  }
+  return true;
+}
+
+BallGatherStats check_ball_gather(const rsc::ArenaView &reference,
+                                  const rsc::ArenaView &arena, int32_t num_tris,
+                                  const rsc::BroadphaseView &bp) {
+  BallGatherStats stats;
+  std::mt19937 rng(13);
+  for (int i = 0; i < 80000; ++i) {
+    const rsc::Vec3 pos = random_car_near_surface(arena, num_tris, rng).pos;
+    rsc::ball::ContactList want;
+    rsc::ball::ContactList got;
+    rsc::ball::gather_contacts(reference, bp, pos, want);
+    rsc::ball::gather_contacts(arena, bp, pos, got);
+    stats.mismatches += same_contacts(want, got) ? 0 : 1;
+    stats.touching += want.count > 0 ? 1 : 0;
+    stats.crowded += want.count > 1 ? 1 : 0;
+  }
+  return stats;
+}
+
+bool check_gathers(const char *label, const rsc::ArenaView &reference,
+                   const rsc::ArenaView &arena, int32_t num_tris,
+                   const rsc::BroadphaseView &bp) {
+  const JointGatherStats cars =
+      check_joint_gather(reference, arena, num_tris, bp);
+  const WheelRayStats rays = check_wheel_rays(reference, arena, num_tris);
+  const BallGatherStats ball =
+      check_ball_gather(reference, arena, num_tris, bp);
+  std::printf("%s cars: mismatches=%d touching=%d refilled=%d max_tris=%d\n",
+              label, cars.mismatches, cars.touching, cars.refilled,
+              cars.max_tris);
+  std::printf("%s rays: mismatches=%d hits=%d scanned=%d\n", label,
+              rays.mismatches, rays.hits, rays.scanned);
+  std::printf("%s ball: mismatches=%d touching=%d crowded=%d\n", label,
+              ball.mismatches, ball.touching, ball.crowded);
+  return cars.mismatches == 0 && cars.touching > 0 && cars.refilled > 0 &&
+         rays.mismatches == 0 && rays.hits > 0 && rays.scanned > 0 &&
+         ball.mismatches == 0 && ball.touching > 0 && ball.crowded > 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -146,16 +209,16 @@ int main(int argc, char **argv) {
   const rsc::ArenaGrid grid = rsc::build_arena_grid(geom);
   rsc::ArenaView arena = geom.view();
   arena.grid = grid.view();
-  const JointGatherStats stats = check_joint_gather(
-      arena, static_cast<int32_t>(geom.tris.size()), bp.view());
-  std::printf("mismatches=%d touching=%d refilled=%d max_tris=%d\n",
-              stats.mismatches, stats.touching, stats.refilled, stats.max_tris);
-  const WheelRayStats rays =
-      check_wheel_rays(arena, static_cast<int32_t>(geom.tris.size()));
-  std::printf("wheel rays: mismatches=%d hits=%d scanned=%d\n", rays.mismatches,
-              rays.hits, rays.scanned);
-  const bool ok = stats.mismatches == 0 && stats.touching > 0 &&
-                  stats.refilled > 0 && rays.mismatches == 0 && rays.hits > 0 &&
-                  rays.scanned > 0;
-  return ok ? 0 : 1;
+  const auto zones = rsc::build_arena_zones(geom, rsc::car::Config{});
+  if (!zones) {
+    std::fprintf(stderr, "zone tables overflow their packing\n");
+    return 1;
+  }
+  rsc::ArenaView zoned = arena;
+  zoned.zones = zones->view();
+  const auto num_tris = static_cast<int32_t>(geom.tris.size());
+  const bool grid_ok = check_gathers("grid", arena, arena, num_tris, bp.view());
+  const bool zone_ok =
+      check_gathers("zones", arena, zoned, num_tris, bp.view());
+  return grid_ok && zone_ok ? 0 : 1;
 }

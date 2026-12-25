@@ -40,6 +40,7 @@ struct CarGather {
   Vec3 lo;
   Vec3 hi;
   uint32_t statics = 0;
+  ZoneSpan span;
   int32_t first_tri = 0;
   int32_t scan_mesh = 0;
   int32_t open_mesh = -1;
@@ -80,6 +81,12 @@ RSC_HD inline void begin_gather(const car::State &s, const car::Config &cfg,
   const Vec3 pad = {threshold, threshold, threshold};
   g.lo = lo - pad;
   g.hi = hi + pad;
+  if (has_zones(arena.zones)) {
+    g.span = zone_span(arena.zones.car, g.center);
+    g.searching = g.span.at < g.span.end;
+    g.statics = near_planes(g.lo, g.hi) << bp.num_meshes;
+    return;
+  }
   uint8_t pairs[kMaxStatics];
   const int32_t num_pairs = find_pairs(bp, g.lo, g.hi, pairs);
   for (int32_t slot = 0; slot < num_pairs; ++slot) {
@@ -101,28 +108,44 @@ RSC_HD inline void to_box_frame(const car::State &s, Vec3 center,
   q[2] = car::apply_transposed(s.basis, tri.c - center);
 }
 
+RSC_HD inline bool near_car(const car::State &s, const Tri &tri, Vec3 core,
+                            float max_gap, const CarGather &g) {
+  const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
+  const Vec3 tlo = vmin(vmin(tri.a, tri.b), tri.c);
+  const Vec3 thi = vmax(vmax(tri.a, tri.b), tri.c);
+  if (!boxes_overlap(tlo, thi, g.lo - eps, g.hi + eps))
+    return false;
+  Vec3 q[3];
+  to_box_frame(s, g.center, tri, q);
+  const Vec3 lmin = vmin(vmin(q[0], q[1]), q[2]);
+  const Vec3 lmax = vmax(vmax(q[0], q[1]), q[2]);
+  return !(aabb_box_dist2(core, lmin, lmax) > max_gap * max_gap + 1e-6f);
+}
+
+RSC_HD inline void collect_zone_tris(const car::State &s,
+                                     const ArenaView &arena, Vec3 core,
+                                     float max_gap, CarGather &g) {
+  while (g.span.at < g.span.end && g.batch.count < kTriBatch) {
+    const uint16_t tri_idx = arena.zones.car.tris[g.span.at++];
+    if (near_car(s, arena.tris[tri_idx], core, max_gap, g))
+      g.batch.ids[g.batch.count++] = tri_idx;
+  }
+  g.batch.full = g.span.at < g.span.end;
+}
+
 RSC_HD inline void collect_tris(const car::State &s, const ArenaView &arena,
                                 Vec3 core, float max_gap, CarGather &g) {
   g.batch.count = 0;
   g.batch.full = false;
-  const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
-  const Vec3 qlo = g.lo - eps;
-  const Vec3 qhi = g.hi + eps;
+  if (has_zones(arena.zones)) {
+    collect_zone_tris(s, arena, core, max_gap, g);
+    return;
+  }
   for_grid_aabb_unordered(arena.grid, g.lo, g.hi, [&](int32_t tri_idx) {
     if (tri_idx < g.first_tri)
       return;
     const Tri &tri = arena.tris[tri_idx];
-    const Vec3 tlo = vmin(vmin(tri.a, tri.b), tri.c);
-    const Vec3 thi = vmax(vmax(tri.a, tri.b), tri.c);
-    if (!boxes_overlap(tlo, thi, qlo, qhi))
-      return;
-    if (is_flat_plane_tri(tri))
-      return;
-    Vec3 q[3];
-    to_box_frame(s, g.center, tri, q);
-    const Vec3 lmin = vmin(vmin(q[0], q[1]), q[2]);
-    const Vec3 lmax = vmax(vmax(q[0], q[1]), q[2]);
-    if (aabb_box_dist2(core, lmin, lmax) > max_gap * max_gap + 1e-6f)
+    if (is_flat_plane_tri(tri) || !near_car(s, tri, core, max_gap, g))
       return;
     insert_tri(g.batch, tri_idx);
   });
@@ -131,11 +154,13 @@ RSC_HD inline void collect_tris(const car::State &s, const ArenaView &arena,
 RSC_HD inline bool test_tri(const car::State &s, const ArenaView &arena,
                             Vec3 core, float max_gap, CarGather &g,
                             int32_t tri_idx, TriTouch &touch) {
-  while (tri_idx >= arena.grid.mesh_tri_offsets[g.scan_mesh + 1]) {
-    ++g.scan_mesh;
+  if (!has_zones(arena.zones)) {
+    while (tri_idx >= arena.grid.mesh_tri_offsets[g.scan_mesh + 1]) {
+      ++g.scan_mesh;
+    }
+    if ((g.statics & (1u << g.scan_mesh)) == 0u)
+      return false;
   }
-  if ((g.statics & (1u << g.scan_mesh)) == 0u)
-    return false;
   touch.tri = tri_idx;
   to_box_frame(s, g.center, arena.tris[tri_idx], touch.q);
   touch.sat = sat_box_triangle(core, touch.q, max_gap);
@@ -164,6 +189,9 @@ RSC_HD inline void add_touch(const car::State &s, const ArenaView &arena,
                              const car::BoxDims &d, float threshold,
                              const TriTouch &touch, CarGather &g,
                              CarContacts &list) {
+  while (touch.tri >= arena.grid.mesh_tri_offsets[g.scan_mesh + 1]) {
+    ++g.scan_mesh;
+  }
   if (g.open_mesh != g.scan_mesh) {
     flush_manifold(g, list);
     g.open_mesh = g.scan_mesh;
@@ -197,6 +225,8 @@ RSC_HD inline bool finish_batches(CarGather *gathers, int32_t num_cars) {
 #if !defined(__CUDACC__)
 inline bool grid_covers_car(const car::State &s, const car::Config &cfg,
                             const ArenaView &arena, float threshold) {
+  if (has_zones(arena.zones))
+    return true;
   if (arena.grid.cell_offsets == nullptr)
     return false;
   Vec3 lo;
@@ -236,12 +266,14 @@ RSC_HD inline void gather_cars_world(const car::State *cars, int32_t num_cars,
   }
 #endif
   CarGather gathers[MaxC];
+  RSC_NO_UNROLL
   for (int32_t k = 0; k < num_cars; ++k) {
     if (cars[k].is_demoed)
       continue;
     begin_gather(cars[k], cfg, arena, bp, threshold, gathers[k], lo[k], hi[k]);
   }
   do {
+    RSC_NO_UNROLL
     for (int32_t k = 0; k < num_cars; ++k) {
       if (gathers[k].searching) {
         collect_tris(cars[k], arena, d.core, max_gap, gathers[k]);
@@ -253,10 +285,12 @@ RSC_HD inline void gather_cars_world(const car::State *cars, int32_t num_cars,
       add_touch(cars[k], arena, d, threshold, touch, gathers[k], lists[k]);
     }
   } while (finish_batches(gathers, num_cars));
+  RSC_NO_UNROLL
   for (int32_t k = 0; k < num_cars; ++k) {
     if (cars[k].is_demoed)
       continue;
     flush_manifold(gathers[k], lists[k]);
+    RSC_NO_UNROLL
     for (int32_t p = 0; p < kNumPlanes; ++p) {
       if ((gathers[k].statics & (1u << (bp.num_meshes + p))) == 0u)
         continue;

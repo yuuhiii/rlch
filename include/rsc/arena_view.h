@@ -6,6 +6,7 @@
 #include "rsc/hd.h"
 #include "rsc/qbvh.h"
 #include "rsc/vec3.h"
+#include "rsc/zone_view.h"
 
 namespace rsc {
 
@@ -55,6 +56,7 @@ struct ArenaView {
   FlatFloor flat;
   FlatFloor flat_boxes[kNumFlatBoxes];
   GridView grid;
+  ZoneSet zones;
 };
 
 RSC_HD inline bool boxes_overlap(Vec3 alo, Vec3 ahi, Vec3 blo, Vec3 bhi) {

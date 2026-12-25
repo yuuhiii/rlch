@@ -163,6 +163,17 @@ struct StaticRay {
   bool scan = false;
 };
 
+RSC_HD inline void cross_plane(float da, float db, Vec3 n, StaticRay &ray) {
+  if (da * db >= 0.f)
+    return;
+  const float frac = da / (da - db);
+  if (!(frac < ray.hit.fraction))
+    return;
+  ray.hit.fraction = frac;
+  ray.hit.normal = da > 0.f ? n : -n;
+  ray.found = true;
+}
+
 RSC_HD inline bool hit_plane(int32_t plane, StaticRay &ray) {
   float f;
   Vec3 n;
@@ -190,6 +201,10 @@ RSC_HD inline void begin_static_ray(const ArenaView &arena, Vec3 from, Vec3 to,
   ray.to = to;
   ray.found = false;
   ray.hit.fraction = 1.f;
+  if (has_zones(arena.zones)) {
+    ray.scan = true;
+    return;
+  }
   const int32_t plane =
       flat_plane_for_ray(arena, vmin(from, to), vmax(from, to));
   ray.scan = plane < 0;
@@ -198,8 +213,14 @@ RSC_HD inline void begin_static_ray(const ArenaView &arena, Vec3 from, Vec3 to,
 }
 
 RSC_HD inline void finish_static_ray(StaticRay &ray) {
-  for (int32_t p = 0; p < kNumPlanes; ++p)
-    hit_plane(p, ray);
+  const float ceiling = 2048.f * kUuToBt;
+  const float wall = 4096.f * kUuToBt;
+  const Vec3 a = ray.from;
+  const Vec3 b = ray.to;
+  cross_plane(a.z, b.z, {0.f, 0.f, 1.f}, ray);
+  cross_plane(ceiling - a.z, ceiling - b.z, {0.f, 0.f, -1.f}, ray);
+  cross_plane(a.x + wall, b.x + wall, {1.f, 0.f, 0.f}, ray);
+  cross_plane(wall - a.x, wall - b.x, {-1.f, 0.f, 0.f}, ray);
 }
 
 #if !defined(__CUDACC__)
@@ -218,7 +239,33 @@ inline void walk_meshes(const ArenaView &arena, StaticRay &ray) {
 }
 #endif
 
+RSC_HD inline ZoneSpan ray_span(const ArenaView &arena, const StaticRay &ray) {
+  return zone_span(arena.zones.ray, (ray.from + ray.to) * 0.5f);
+}
+
+RSC_HD inline void scan_zone_rays(const ArenaView &arena, StaticRay *rays,
+                                  int32_t count) {
+  ZoneSpan span;
+  StaticRay ray;
+  int32_t r = -1;
+  while (true) {
+    while (span.at >= span.end) {
+      if (r >= 0 && ray.found)
+        rays[r] = ray;
+      if (++r >= count)
+        return;
+      ray = rays[r];
+      span = ray.scan ? ray_span(arena, ray) : ZoneSpan{};
+    }
+    hit_triangle(arena.tris[arena.zones.ray.tris[span.at++]], ray);
+  }
+}
+
 RSC_HD inline void scan_static_ray(const ArenaView &arena, StaticRay &ray) {
+  if (has_zones(arena.zones)) {
+    scan_zone_rays(arena, &ray, 1);
+    return;
+  }
   const bool gridded = for_grid_aabb_unordered(
       arena.grid, vmin(ray.from, ray.to), vmax(ray.from, ray.to),
       [&](int32_t tri) { hit_triangle(arena.tris[tri], ray); });
@@ -268,6 +315,10 @@ RSC_HD inline bool next_ray(const GridView &grid, const StaticRay *rays,
 
 RSC_HD inline void scan_static_rays(const ArenaView &arena, StaticRay *rays,
                                     int32_t count) {
+  if (has_zones(arena.zones)) {
+    scan_zone_rays(arena, rays, count);
+    return;
+  }
 #if !defined(__CUDACC__)
   if (arena.grid.cell_offsets == nullptr) {
     for (int32_t r = 0; r < count; ++r) {

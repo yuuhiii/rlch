@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#if !defined(__GNUC__)
+#include <bit>
+#endif
 
 #include "rsc/hd.h"
 #include "rsc/units.h"
@@ -57,12 +60,30 @@ RSC_HD inline bool aabb_overlap(Vec3 alo, Vec3 ahi, Vec3 blo, Vec3 bhi) {
            alo.y > bhi.y || ahi.y < blo.y);
 }
 
+RSC_HD inline int32_t lowest_bit(uint32_t bits) {
+#if defined(__CUDA_ARCH__)
+  return __ffs(static_cast<int32_t>(bits)) - 1;
+#elif defined(__GNUC__)
+  return __builtin_ctz(bits);
+#else
+  return std::countr_zero(bits);
+#endif
+}
+
+RSC_HD inline uint32_t near_planes(Vec3 lo, Vec3 hi) {
+  constexpr float kSlack = 1e-3f;
+  const float wall = 4096.f * kUuToBt - kSlack;
+  const float ceiling = 2048.f * kUuToBt - kSlack;
+  return (lo.z <= kSlack ? 1u : 0u) | (hi.z >= ceiling ? 2u : 0u) |
+         (lo.x <= -wall ? 4u : 0u) | (hi.x >= wall ? 8u : 0u);
+}
+
 RSC_HD inline int32_t find_pairs(const BroadphaseView& bp, Vec3 lo, Vec3 hi,
                                  uint8_t* pairs) {
-  const uint32_t mask = bp.cell_mask[cell_of(bp, lo)];
   int32_t n = 0;
-  for (int32_t s = 0; s < bp.num_statics; ++s) {
-    if (!(mask & (1u << s))) continue;
+  for (uint32_t mask = bp.cell_mask[cell_of(bp, lo)]; mask != 0u;
+       mask &= mask - 1u) {
+    const int32_t s = lowest_bit(mask);
     if (aabb_overlap(lo, hi, bp.static_lo[s], bp.static_hi[s])) {
       pairs[n++] = static_cast<uint8_t>(s);
     }

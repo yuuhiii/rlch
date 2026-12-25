@@ -64,18 +64,22 @@ RSC_HD inline void wheel_frame(const Car &s, const WheelSpec &spec, int i,
   wheel_frame(s, spec, std::cos(a), std::sin(a), fr);
 }
 
+RSC_HD inline float wheel_ray_length(const WheelSpec &spec) {
+  return spec.rest_length + kMaxSuspensionTravel + spec.radius -
+         kSuspensionSubtraction;
+}
+
 template <class Car>
 RSC_HD inline Vec3 wheel_ray_target(const Car &s, const WheelSpec &spec,
                                     Vec3 hard_point) {
-  const float length = spec.rest_length + kMaxSuspensionTravel + spec.radius -
-                       kSuspensionSubtraction;
-  return hard_point + -up(s) * length;
+  return hard_point + -up(s) * wheel_ray_length(spec);
 }
 
 template <int32_t MaxC>
 RSC_HD inline void cast_wheel_rays(const State *cars, int32_t num_cars,
                                    const Config &cfg, const ArenaView &arena,
                                    StaticRay rays[MaxC * 4]) {
+  RSC_NO_UNROLL
   for (int32_t r = 0; r < num_cars * 4; ++r) {
     const State &s = cars[r / 4];
     if (s.is_demoed)

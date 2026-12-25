@@ -112,12 +112,91 @@ RSC_HD inline void plane_manifold(int32_t plane, Vec3 pos, float threshold,
   }
 }
 
+constexpr int32_t kNearTris = 32;
+
+struct NearSet {
+  uint16_t tris[kNearTris];
+  int32_t count = 0;
+  uint32_t statics = 0;
+  ZoneSpan span;
+};
+
+RSC_HD inline void find_near(const ArenaView& arena, Vec3 pos,
+                             const GatherBoxes& g, float threshold,
+                             NearSet& near) {
+  near.span = zone_span(arena.zones.ball, pos);
+  int32_t mesh = 0;
+  for (uint32_t at = near.span.at; at < near.span.end; ++at) {
+    const int32_t tri = arena.zones.ball.tris[at];
+    const Tri& t = arena.tris[tri];
+    if (!triangle_in_box(t, g.qlo, g.qhi)) continue;
+    if (plane_early_out(t, pos, threshold)) continue;
+    while (tri >= arena.grid.mesh_tri_offsets[mesh + 1]) ++mesh;
+    near.statics |= 1u << mesh;
+    if (near.count < kNearTris) {
+      near.tris[near.count] = static_cast<uint16_t>(tri);
+    }
+    ++near.count;
+  }
+  near.statics |= near_planes(g.bplo, g.bphi) << arena.num_meshes;
+}
+
+RSC_HD inline void near_manifold(const ArenaView& arena, int32_t mesh, Vec3 pos,
+                                 const GatherBoxes& g, float threshold,
+                                 const NearSet& near, Manifold& m) {
+  const int32_t first = arena.grid.mesh_tri_offsets[mesh];
+  const int32_t last = arena.grid.mesh_tri_offsets[mesh + 1];
+  const bool listed = near.count <= kNearTris;
+  const uint32_t end = listed ? static_cast<uint32_t>(near.count)
+                              : near.span.end - near.span.at;
+  const uint16_t* ids =
+      listed ? near.tris : arena.zones.ball.tris + near.span.at;
+  for (uint32_t i = 0; i < end; ++i) {
+    const int32_t tri = ids[i];
+    if (tri < first || tri >= last) continue;
+    collide_triangle(arena, tri, pos, g.qlo, g.qhi, threshold, m);
+  }
+  if (m.count > 0) refresh_manifold(m, threshold);
+}
+
+RSC_HD inline void gather_zone_contacts(const ArenaView& arena,
+                                        const BroadphaseView& bp, Vec3 pos,
+                                        ContactList& list) {
+  const float threshold = breaking_threshold();
+  const GatherBoxes g = gather_boxes(pos);
+  NearSet near;
+  find_near(arena, pos, g, threshold, near);
+  if (near.statics == 0u) return;
+  uint8_t pairs[kMaxPairs];
+  int32_t num_pairs = 1;
+  const bool ordered = (near.statics & (near.statics - 1u)) != 0u;
+  if (ordered) {
+    num_pairs = find_pairs(bp, g.bplo, g.bphi, pairs);
+  }
+  for (int32_t slot = 0; slot < num_pairs; ++slot) {
+    const int32_t s = ordered ? pairs[solver_slot(bp, num_pairs, slot)]
+                              : lowest_bit(near.statics);
+    if ((near.statics & (1u << s)) == 0u) continue;
+    Manifold m;
+    if (s < bp.num_meshes) {
+      near_manifold(arena, s, pos, g, threshold, near, m);
+    } else {
+      plane_manifold(s - bp.num_meshes, pos, threshold, m);
+    }
+    append_manifold(list, m);
+  }
+}
+
 RSC_HD inline void gather_contacts(const ArenaView& arena,
                                    const BroadphaseView& bp, Vec3 pos,
                                    ContactList& list) {
   const float threshold = breaking_threshold();
   list.count = 0;
   list.overflow = 0;
+  if (has_zones(arena.zones)) {
+    gather_zone_contacts(arena, bp, pos, list);
+    return;
+  }
   const GatherBoxes g = gather_boxes(pos);
 
   uint8_t pairs[kMaxPairs];
