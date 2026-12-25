@@ -12,12 +12,14 @@ template cudaError_t launch_match_set_state_t<2>(
     const int32_t *flags_in, const float *pads_in, const uint8_t *mask,
     int32_t num_cars, int32_t count, cudaStream_t stream);
 
+#ifndef RSC_RL_ONLY
 template cudaError_t
 launch_match_step_t<2>(SoaBuffer state, const float *controls,
                        const Shared &shared, unsigned long long *stats,
                        const StepScratch &scratch, int32_t num_cars,
                        int32_t count, int32_t ticks, cudaStream_t stream,
                        float *obs_out, uint16_t *obs_out_f16);
+#endif
 
 template cudaError_t
 launch_match_export_t<2>(const SoaBuffer state, int32_t num_cars,

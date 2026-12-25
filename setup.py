@@ -11,13 +11,16 @@ if "TORCH_CUDA_ARCH_LIST" not in os.environ and torch.cuda.is_available():
     major, minor = torch.cuda.get_device_capability()
     os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
 
+rl_only = os.environ.get("ROCKETSIM_RL_ONLY", "0") == "1"
+rl_flags = ["-DRSC_RL_ONLY"] if rl_only else []
+match_sources = [] if rl_only else ["cuda/env_kernel_4.cu", "cuda/env_kernel_6.cu"]
+
 sources = [
     "cuda/binding.cpp",
     "cuda/rl_binding.cpp",
     "cuda/env_kernel.cu",
     "cuda/env_kernel_2.cu",
-    "cuda/env_kernel_4.cu",
-    "cuda/env_kernel_6.cu",
+    *match_sources,
     "cuda/rl_kernel.cu",
     "cuda/rl_obs_kernel_opt.cu",
     "src/cmf.cpp",
@@ -39,7 +42,7 @@ setup(
             sources,
             include_dirs=[os.path.join(ROOT, "include"), os.path.join(ROOT, "cuda")],
             extra_compile_args={
-                "cxx": ["-O3", "-std=c++23"],
+                "cxx": ["-O3", "-std=c++23", *rl_flags],
                 "nvcc": [
                     "-O3",
                     "-std=c++20",
@@ -47,6 +50,7 @@ setup(
                     "--ptxas-options=-v",
                     "--threads=0",
                     "-lineinfo",
+                    *rl_flags,
                 ],
             },
         )

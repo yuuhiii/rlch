@@ -123,6 +123,7 @@ enum cudaError {
   cudaErrorInvalidValue = 1,
   cudaErrorInvalidConfiguration = 9,
   cudaErrorInvalidDeviceFunction = 98,
+  cudaErrorNotSupported = 801,
   cudaErrorUnknown = 999,
 };
 using cudaError_t = cudaError;
