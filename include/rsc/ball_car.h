@@ -194,19 +194,23 @@ RSC_HD inline void write_back_car(car::State &c, solve::Body &body,
 }
 
 template <class Sys>
+RSC_HD inline void add_car_world_row(Sys &sys, int32_t car_index, car::State &c,
+                                     const world::CarContact &wc) {
+  const Vec3 rel = wc.point - c.pos;
+  const auto row = solve::make_contact(
+      sys, car_index, -1, wc.normal, rel, Vec3{}, wc.depth,
+      world::kCarWorldFriction, world::kCarWorldRestitution, false);
+  solve::add_contact(sys, row, wc.normal, rel, Vec3{}, true);
+  c.world_contact = true;
+  c.world_normal = wc.normal;
+}
+
+template <class Sys>
 RSC_HD inline void add_car_world_rows(Sys &sys, int32_t car_index,
                                       car::State &c,
                                       const world::CarContacts &world_list) {
-  for (int32_t i = 0; i < world_list.count; ++i) {
-    const world::CarContact &wc = world_list.pts[i];
-    const Vec3 rel = wc.point - c.pos;
-    const auto row = solve::make_contact(
-        sys, car_index, -1, wc.normal, rel, Vec3{}, wc.depth,
-        world::kCarWorldFriction, world::kCarWorldRestitution, false);
-    solve::add_contact(sys, row, wc.normal, rel, Vec3{}, true);
-    c.world_contact = true;
-    c.world_normal = wc.normal;
-  }
+  for (int32_t i = 0; i < world_list.count; ++i)
+    add_car_world_row(sys, car_index, c, world_list.pts[i]);
 }
 
 RSC_HD inline void step_with_hit(ball::BallState &b, car::State &c,
@@ -337,6 +341,12 @@ template <int32_t MaxC> struct MatchContacts {
   bool coupled = false;
 };
 
+RSC_HD inline void tick_respawn(car::State &c, bool is_blue, uint32_t seed) {
+  c.demo_respawn_timer -= 1.f / 120.f;
+  if (c.demo_respawn_timer <= 0.f)
+    carcar::respawn_car(c, is_blue, seed);
+}
+
 template <int32_t MaxC>
 RSC_HD inline void tick_respawns(car::State cars[MaxC], int32_t num_blue,
                                  int32_t num_cars, uint32_t seed) {
@@ -344,11 +354,7 @@ RSC_HD inline void tick_respawns(car::State cars[MaxC], int32_t num_blue,
   for (int32_t k = 0; k < num_cars; ++k) {
     if (!cars[k].is_demoed)
       continue;
-    cars[k].demo_respawn_timer -= 1.f / 120.f;
-    if (cars[k].demo_respawn_timer <= 0.f) {
-      carcar::respawn_car(cars[k], k < num_blue,
-                          seed ^ static_cast<uint32_t>(k));
-    }
+    tick_respawn(cars[k], k < num_blue, seed ^ static_cast<uint32_t>(k));
   }
 }
 
@@ -421,19 +427,28 @@ find_car_contacts(const ball::BallState &b, const car::State cars[MaxC],
 }
 
 template <int32_t MaxC>
+RSC_HD inline Vec3 hit_velocities(const ball::BallState &b,
+                                  car::State cars[MaxC], uint32_t tick,
+                                  int32_t num_cars,
+                                  const HitContact hc[MaxC]) {
+  Vec3 cache;
+  RSC_NO_UNROLL
+  for (int32_t k = 0; k < num_cars; ++k) {
+    if (!hc[k].valid)
+      continue;
+    cache += hit_velocity(cars[k], b.pos, b.vel, tick, cars[k].last_extra_tick);
+  }
+  return cache;
+}
+
+template <int32_t MaxC>
 RSC_HD inline Vec3 start_ball(ball::BallState &b, car::State cars[MaxC],
                               const ArenaView &arena, const BroadphaseView &bp,
                               uint32_t tick, int32_t num_cars, bool asleep,
                               MatchContacts<MaxC> &found) {
-  Vec3 cache;
   if (found.ball_hit || !asleep)
     ball::apply_drag(b);
-  RSC_NO_UNROLL
-  for (int32_t k = 0; k < num_cars; ++k) {
-    if (!found.hc[k].valid)
-      continue;
-    cache += hit_velocity(cars[k], b.pos, b.vel, tick, cars[k].last_extra_tick);
-  }
+  const Vec3 cache = hit_velocities<MaxC>(b, cars, tick, num_cars, found.hc);
   if (!asleep)
     ball::gather_contacts(arena, bp, b.pos, found.ball);
   return cache;

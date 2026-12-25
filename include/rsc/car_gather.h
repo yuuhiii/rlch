@@ -35,10 +35,13 @@ RSC_HD inline void insert_tri(TriBatch &batch, int32_t tri) {
   ++batch.count;
 }
 
-struct CarGather {
+struct CarBox {
   Vec3 center;
   Vec3 lo;
   Vec3 hi;
+};
+
+struct CarGather : CarBox {
   uint32_t statics = 0;
   ZoneSpan span;
   int32_t first_tri = 0;
@@ -72,15 +75,22 @@ RSC_HD inline void flush_manifold(CarGather &g, CarContacts &list) {
   g.manifold.count = 0;
 }
 
+RSC_HD inline CarBox padded_box(const car::State &s, const car::Config &cfg,
+                                float threshold, Vec3 &lo, Vec3 &hi) {
+  CarBox box;
+  box.center = s.pos + car::apply(s.basis, cfg.hitbox_offset * kUuToBt);
+  car::aabb(s, cfg, lo, hi);
+  const Vec3 pad = {threshold, threshold, threshold};
+  box.lo = lo - pad;
+  box.hi = hi + pad;
+  return box;
+}
+
 RSC_HD inline void begin_gather(const car::State &s, const car::Config &cfg,
                                 const ArenaView &arena,
                                 const BroadphaseView &bp, float threshold,
                                 CarGather &g, Vec3 &lo, Vec3 &hi) {
-  g.center = s.pos + car::apply(s.basis, cfg.hitbox_offset * kUuToBt);
-  car::aabb(s, cfg, lo, hi);
-  const Vec3 pad = {threshold, threshold, threshold};
-  g.lo = lo - pad;
-  g.hi = hi + pad;
+  static_cast<CarBox &>(g) = padded_box(s, cfg, threshold, lo, hi);
   if (has_zones(arena.zones)) {
     g.span = zone_span(arena.zones.car, g.center);
     g.searching = g.span.at < g.span.end;
@@ -109,7 +119,7 @@ RSC_HD inline void to_box_frame(const car::State &s, Vec3 center,
 }
 
 RSC_HD inline bool near_car(const car::State &s, const Tri &tri, Vec3 core,
-                            float max_gap, const CarGather &g) {
+                            float max_gap, const CarBox &g) {
   const Vec3 eps = {1e-4f, 1e-4f, 1e-4f};
   const Vec3 tlo = vmin(vmin(tri.a, tri.b), tri.c);
   const Vec3 thi = vmax(vmax(tri.a, tri.b), tri.c);
