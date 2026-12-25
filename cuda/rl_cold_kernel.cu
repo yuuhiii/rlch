@@ -6,7 +6,7 @@ namespace {
 
 constexpr int32_t kBlockSize = 64;
 
-__global__ void __launch_bounds__(kBlockSize, 8)
+__global__ void __launch_bounds__(kBlockSize, 4)
     rl_step_cold_kernel(env::Arena1v1Soa state, const float* controls,
                         const __grid_constant__ env::Shared shared,
                         StepAccum* accum, const int32_t* active,
