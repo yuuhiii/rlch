@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "rsc/env_step.h"
+#include "rsc/match_work.h"
 #include "rsc/rl_obs.h"
 #include "rsc/rl_reset.h"
 #include "rsc/rl_reward.h"
@@ -24,13 +25,15 @@ enum RlStatIndex : int32_t {
 };
 
 struct RlStepScratch {
-  int32_t* flags = nullptr;
-  int32_t* offsets = nullptr;
-  int32_t* active = nullptr;
-  uint8_t* remaining = nullptr;
-  void* scan_temp = nullptr;
-  size_t scan_temp_bytes = 0;
+  uint32_t* work = nullptr;
+  uint32_t* queues = nullptr;
+  uint32_t* counters = nullptr;
+  int32_t max_ticks = 0;
 };
+
+constexpr size_t rl_counter_words(int32_t ticks) {
+  return static_cast<size_t>(ticks) * kNumQueues;
+}
 
 struct RlObsOutputDesc {
   int32_t output_id = 0;
@@ -41,8 +44,6 @@ struct RlObsOutputDesc {
   int64_t per_player_elements = 0;
   int64_t env_elements = 0;
 };
-
-size_t rl_scan_workspace_bytes(int32_t count);
 
 cudaError_t launch_rl_decode_actions(const int32_t* action_indices,
                                      const float* action_table, float* controls,
@@ -69,10 +70,14 @@ cudaError_t launch_rl_step(env::Arena1v1Soa state, const float* controls,
                            const RlStepScratch& scratch, int32_t count,
                            int32_t ticks, cudaStream_t stream);
 
-cudaError_t launch_rl_step_cold(env::Arena1v1Soa state, const float* controls,
-                                const env::Shared& shared, StepAccum* accum,
-                                const RlStepScratch& scratch, int32_t count,
-                                int32_t ticks, cudaStream_t stream);
+cudaError_t launch_move_phases(const StepArgs& p, int32_t tick,
+                               cudaStream_t stream);
+
+cudaError_t launch_contact_phases(const StepArgs& p, int32_t tick,
+                                  cudaStream_t stream);
+
+cudaError_t launch_solve_phases(const StepArgs& p, int32_t tick,
+                                cudaStream_t stream);
 
 cudaError_t launch_rl_finalize(env::Arena1v1Soa state, env::RlStateSoa rl_state,
                                env::RlStateSoa terminal_rl_state,

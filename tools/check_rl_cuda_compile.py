@@ -97,10 +97,15 @@ def _kernel_name_before(text: str, pos: int) -> tuple[int, str]:
     return start, name
 
 
+STEP_SOURCES = (
+    "cuda/rl_move_kernel.cu",
+    "cuda/rl_contact_kernel.cu",
+    "cuda/rl_solve_kernel.cu",
+)
+
 FIBER_KERNELS = (
     "step_match_hot_kernel",
     "step_match_wall_kernel",
-    "rl_step_cold_kernel",
 )
 
 
@@ -231,11 +236,11 @@ def main() -> int:
             args.source.append("cuda/rl_obs_kernel_opt.cu")
     sources = args.source or [
         "cuda/rl_kernel.cu",
-        "cuda/rl_cold_kernel.cu",
+        *STEP_SOURCES,
         "cuda/env_kernel.cu",
     ]
     if args.host_sim and "cuda/rl_kernel.cu" in sources:
-        sources = list(dict.fromkeys([*sources, "cuda/rl_cold_kernel.cu"]))
+        sources = list(dict.fromkeys([*sources, *STEP_SOURCES]))
     modes = [("host", [])]
     if not args.no_device_branch:
         modes.append(
@@ -305,7 +310,7 @@ def main() -> int:
                     (
                         "rl_kernel",
                         [lowered_sources["cuda/rl_kernel.cu"],
-                         lowered_sources["cuda/rl_cold_kernel.cu"]],
+                         *(lowered_sources[s] for s in STEP_SOURCES)],
                         STUB_DIR / "rl_kernel_host_sim_test.cpp",
                         "rl_kernel.hostsim.cpp",
                         "rl_kernel_host_sim.exe",

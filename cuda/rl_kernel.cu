@@ -1,5 +1,3 @@
-#include <cub/cub.cuh>
-
 #include "rl_kernel.h"
 #include "rsc/rl_device.h"
 
@@ -212,40 +210,6 @@ __global__ void rl_init_history_kernel(env::Arena1v1Soa state,
   initialize_history_from_state_soa(rl_state, i, state, i);
 }
 
-__global__ void __launch_bounds__(kBlockSize, 8)
-    rl_step_hot_kernel(env::Arena1v1Soa state, const float* controls,
-                       const __grid_constant__ env::Shared shared,
-                       StepAccum* accum, int32_t* flags, uint8_t* remaining,
-                       int32_t count, int32_t ticks) {
-  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count) return;
-  env::Arena1v1Raw raw;
-  env::Arena1v1& a = env::raw_arena(raw);
-  env::load_arena1v1(state, i, a);
-  const float* base = controls + i * (2 * env::kControlWidth);
-  const car::Controls ctrls[2] = {
-      env::decode_controls(base),
-      env::decode_controls(base + env::kControlWidth)};
-  StepAccum acc;
-  const int32_t done = step_hot_progress_rl(a, ctrls, shared, ticks, acc);
-  env::store_arena1v1(state, i, a);
-  accum[i] = acc;
-  const bool finished = done == ticks || a.goal != 0;
-  flags[i] = finished ? 0 : 1;
-  const int32_t left = ticks - done;
-  remaining[i] = (finished || ticks > 255 || left > 255 || left < 0)
-                     ? 0
-                     : static_cast<uint8_t>(left);
-}
-
-__global__ void rl_scatter_active_kernel(const int32_t* flags,
-                                         const int32_t* offsets,
-                                         int32_t* active, int32_t count) {
-  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count) return;
-  if (flags[i] != 0) active[offsets[i] - 1] = i;
-}
-
 __global__ void rl_finalize_kernel(
     env::Arena1v1Soa state, env::RlStateSoa rl_state,
     env::RlStateSoa terminal_rl_state, const StepAccum* accum,
@@ -345,14 +309,6 @@ __global__ void rl_obs_terminal_kernel(
 
 }  // namespace
 
-size_t rl_scan_workspace_bytes(int32_t count) {
-  if (count <= 0) return 0;
-  size_t bytes = 0;
-  int32_t* dummy = nullptr;
-  cub::DeviceScan::InclusiveSum(nullptr, bytes, dummy, dummy, count);
-  return bytes;
-}
-
 cudaError_t launch_rl_decode_actions(const int32_t* action_indices,
                                      const float* action_table, float* controls,
                                      int32_t rows, int32_t count,
@@ -398,23 +354,21 @@ cudaError_t launch_rl_step(env::Arena1v1Soa state, const float* controls,
                            const RlStepScratch& scratch, int32_t count,
                            int32_t ticks, cudaStream_t stream) {
   if (count <= 0) return cudaSuccess;
-  const int32_t blocks = blocks_for(count);
-  rl_step_hot_kernel<<<blocks, kBlockSize, 0, stream>>>(
-      state, controls, shared, accum, scratch.flags, scratch.remaining, count,
-      ticks);
-  cudaError_t err = cudaGetLastError();
-  if (err != cudaSuccess) return err;
-  size_t temp_bytes = scratch.scan_temp_bytes;
-  err = cub::DeviceScan::InclusiveSum(scratch.scan_temp, temp_bytes,
-                                      scratch.flags, scratch.offsets, count,
-                                      stream);
-  if (err != cudaSuccess) return err;
-  rl_scatter_active_kernel<<<blocks, kBlockSize, 0, stream>>>(
-      scratch.flags, scratch.offsets, scratch.active, count);
-  err = cudaGetLastError();
-  if (err != cudaSuccess) return err;
-  return launch_rl_step_cold(state, controls, shared, accum, scratch, count,
-                             ticks, stream);
+  if (ticks < 1 || ticks > scratch.max_ticks ||
+      !has_zones(shared.arena.zones)) {
+    return cudaErrorInvalidValue;
+  }
+  const StepArgs p = {state,    {scratch.work, count}, scratch.queues,
+                      scratch.counters, controls,      accum,
+                      count,    ticks,                 shared};
+  cudaError_t err =
+      cudaMemsetAsync(scratch.counters, 0, rl_counter_words(ticks) * 4, stream);
+  for (int32_t tick = 0; tick < ticks && err == cudaSuccess; ++tick) {
+    err = launch_move_phases(p, tick, stream);
+    if (err == cudaSuccess) err = launch_contact_phases(p, tick, stream);
+    if (err == cudaSuccess) err = launch_solve_phases(p, tick, stream);
+  }
+  return err == cudaSuccess ? launch_move_phases(p, ticks, stream) : err;
 }
 
 cudaError_t launch_rl_finalize(env::Arena1v1Soa state, env::RlStateSoa rl_state,
