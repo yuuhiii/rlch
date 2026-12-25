@@ -136,8 +136,9 @@ bool same_accum(const StepAccum& a, const StepAccum& b) {
   return true;
 }
 
-rsc::ArenaZones build_zones(const rsc::ArenaGeom& geom) {
-  auto zones = rsc::build_arena_zones(geom, rsc::car::Config{}, 2.f);
+rsc::ArenaZones build_zones(const rsc::ArenaGeom& geom,
+                            const rsc::car::Config& cfg) {
+  auto zones = rsc::build_arena_zones(geom, cfg, 2.f);
   if (!zones) {
     std::printf("setup failure: zone tables overflow their packing\n");
     std::exit(2);
@@ -155,13 +156,14 @@ struct Fixture {
   rsc::car::Config cfg;
   rsc::Vec3 bounds_pad;
 
-  explicit Fixture(const std::vector<rsc::TriMesh>& meshes)
+  explicit Fixture(const std::vector<rsc::TriMesh>& meshes,
+                   const rsc::car::Config& car_cfg = rsc::car::Config{})
       : geom(rsc::build_arena_geom(meshes)),
         bp(rsc::build_broadphase(meshes)),
         grid(rsc::build_arena_grid(geom)),
-        zones(build_zones(geom)),
+        zones(build_zones(geom, car_cfg)),
         layout(rsc::pads::make_pad_layout()),
-        cfg(rsc::car::Config{}) {
+        cfg(car_cfg) {
     shared.arena = geom.view();
     shared.arena.grid = grid.view();
     shared.arena.zones = zones.view();
@@ -911,6 +913,13 @@ int main(int argc, char** argv) {
   run_cold_touch(fx);
   run_large_ticks(fx);
   run_hold_controls(fx);
+  rsc::car::Config real_game;
+  rsc::car::enable_real_game(real_game);
+  const Fixture real_fx(*meshes, real_game);
+  run_kickoff_scenario("real_game_kickoff", make_spec(false, 900, 225), real_fx,
+                       0x5ca1ab1eu, 4, {8, 1, 64, 7, 8, 128});
+  run_early_goal(real_fx);
+  run_large_ticks(real_fx);
   std::printf("rl kernel host simulation: %d checks, %d failures\n", g_checks,
               g_failures);
   return g_failures == 0 ? 0 : 1;

@@ -185,6 +185,8 @@ int main(int argc, char** argv) {
   const ArenaGrid grid = build_arena_grid(geom);
   const pads::PadLayout layout = pads::make_pad_layout();
   env::Shared shared;
+  if (argc > 2 && std::strcmp(argv[2], "--real-game") == 0)
+    car::enable_real_game(shared.cfg);
   const auto zones = build_arena_zones(geom, shared.cfg, 2.f);
   if (!zones) {
     std::printf("zone tables overflow their packing\n");

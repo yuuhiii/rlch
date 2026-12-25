@@ -607,6 +607,8 @@ int main(int argc, char **argv) {
   sh.arena = geom.view();
   sh.bp = bp.view();
   sh.layout = &layout;
+  if (argc > 3 && std::strcmp(argv[3], "--real-game") == 0)
+    rsc::car::enable_real_game(sh.cfg);
   if (std::strcmp(argv[2], "--hot-cold") == 0) {
     rsc::env::fill_interior_boxes(sh, geom.tris.data(),
                                   static_cast<int32_t>(geom.tris.size()));

@@ -206,8 +206,8 @@ RSC_HD inline void drive_wheels(const StepArgs &p, int32_t i, int32_t k,
                                 const car::State &c, const car::State &other,
                                 const car::DriveInput &in,
                                 car::WheelSums &sums) {
-  const Vec3 ball_pos = load_as<Vec3>(p.state, i, 0);
-  const car::RayTargets targets = {&ball_pos, &other, -1, 1};
+  const ball::BallState b = load_as<ball::BallState>(p.state, i, 0);
+  const car::RayTargets targets = {&b, &other, -1, 1};
   RSC_NO_UNROLL
   for (int32_t w = 0; w < 4; ++w) {
     const car::WheelSpec &spec = p.shared.cfg.wheels.w[w];

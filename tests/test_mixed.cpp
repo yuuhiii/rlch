@@ -184,6 +184,8 @@ int main(int argc, char **argv) {
   sh.arena = geom.view();
   sh.bp = bp.view();
   sh.layout = &layout;
+  if (argc > 2 && std::strcmp(argv[2], "--real-game") == 0)
+    rsc::car::enable_real_game(sh.cfg);
   rsc::env::fill_interior_boxes(sh, geom.tris.data(),
                                 static_cast<int32_t>(geom.tris.size()));
   return run_mixed_parity(sh);
