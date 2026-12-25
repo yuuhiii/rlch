@@ -96,6 +96,12 @@ RSC_HD inline void finish_tick(BallState &s, Vec3 velocity_cache = Vec3{}) {
   }
 }
 
+RSC_HD inline void integrate_free(BallState &s) {
+  s.vel.z += kGravityZ * kUuToBt * kDt;
+  s.pos = s.pos + s.vel * kDt;
+  finish_tick(s);
+}
+
 RSC_HD inline void write_back(BallState &s, solve::Body &body,
                               Vec3 velocity_cache = Vec3{}) {
   body.lin += body.dlin;
@@ -263,9 +269,7 @@ RSC_HD inline StepStats step_into_sys(BallState &s, const ArenaView &arena,
   stats.contacts = list.count;
   stats.overflow = list.overflow;
   if (list.count == 0) {
-    s.vel.z += kGravityZ * kUuToBt * kDt;
-    s.pos = s.pos + s.vel * kDt;
-    finish_tick(s);
+    integrate_free(s);
     return stats;
   }
   stats.overflow += solve_ball_world_into_sys(s, list, sys);
