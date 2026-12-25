@@ -374,7 +374,6 @@ RSC_CUDA_STUB_FN float __cosf(float a) { return std::cos(a); }
 RSC_CUDA_STUB_FN float __expf(float a) { return std::exp(a); }
 RSC_CUDA_STUB_FN float __logf(float a) { return std::log(a); }
 RSC_CUDA_STUB_FN float __powf(float a, float b) { return std::pow(a, b); }
-RSC_CUDA_STUB_FN float __fabsf(float a) { return std::fabs(a); }
 RSC_CUDA_STUB_FN int __ffs(int x) { return __builtin_ffs(x); }
 RSC_CUDA_STUB_FN int __ffsll(long long x) { return __builtin_ffsll(x); }
 RSC_CUDA_STUB_FN int __popc(unsigned int x) { return __builtin_popcount(x); }
@@ -421,7 +420,6 @@ RSC_CUDA_STUB_FN void __threadfence_system() {}
 RSC_CUDA_STUB_FN void __trap() {}
 RSC_CUDA_STUB_FN void __brkpt() {}
 RSC_CUDA_STUB_FN unsigned int __activemask() { return 0xffffffffu; }
-RSC_CUDA_STUB_FN unsigned int __lanemask_lt() { return 0u; }
 #if defined(RSC_CUDA_STUB_HOST) && defined(RSC_CUDA_STUB_EXECUTE)
 #define RSC_CUDA_STUB_FIBERS 1
 #endif
