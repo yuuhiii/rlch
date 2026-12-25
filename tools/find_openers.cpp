@@ -62,6 +62,7 @@ struct Options {
   int32_t generations = 60;
   int32_t rows = 0;
   bool allow_jump = true;
+  bool real_game = false;
 };
 
 struct World {
@@ -369,7 +370,8 @@ int main(int argc, char** argv) {
   if (argc < 8) {
     std::printf(
         "usage: find_openers <mesh_dir> <table.txt> <out.json> <ticks> "
-        "<population> <generations> <delay> [rows] [--no-jump]\n");
+        "<population> <generations> <delay> [rows] [--no-jump] "
+        "[--real-game]\n");
     return 2;
   }
   Options options;
@@ -385,6 +387,8 @@ int main(int argc, char** argv) {
   for (int i = 8; i < argc; ++i) {
     if (std::string(argv[i]) == "--no-jump") {
       options.allow_jump = false;
+    } else if (std::string(argv[i]) == "--real-game") {
+      options.real_game = true;
     } else if (!read_int(argv[i], options.rows)) {
       std::printf("unknown argument %s\n", argv[i]);
       return 2;
@@ -398,6 +402,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   World world;
+  if (options.real_game) car::enable_real_game(world.shared.cfg);
   if (!load_world(argv[1], world)) {
     std::printf("cannot load arena meshes from %s\n", argv[1]);
     return 2;
@@ -407,8 +412,11 @@ int main(int argc, char** argv) {
     std::printf("cannot write %s\n", argv[3]);
     return 2;
   }
-  std::fprintf(f, "{\"ticks\": %d, \"delay\": %d, \"openers\": [\n",
-               options.ticks, options.delay);
+  std::fprintf(f,
+               "{\"ticks\": %d, \"delay\": %d, \"physics\": \"%s\", "
+               "\"openers\": [\n",
+               options.ticks, options.delay,
+               options.real_game ? "real_game" : "rocketsim");
   for (int32_t spawn = 0; spawn < kSpawns; ++spawn) {
     Search search(world, *table, options, spawn);
     const Scored s = search.best();
