@@ -119,7 +119,9 @@ struct StepArgs {
 RSC_HD inline uint32_t claim_slot(uint32_t *counter) {
 #if defined(__CUDA_ARCH__)
   const unsigned int mask = __activemask();
-  const int rank = __popc(mask & __lanemask_lt());
+  unsigned int below = 0u;
+  asm("mov.u32 %0, %%lanemask_lt;" : "=r"(below));
+  const int rank = __popc(mask & below);
   unsigned int base = 0u;
   if (rank == 0)
     base = atomicAdd(counter, static_cast<unsigned int>(__popc(mask)));
