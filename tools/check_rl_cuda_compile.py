@@ -229,7 +229,13 @@ def main() -> int:
             s.replace("\\", "/") for s in args.source
         ]:
             args.source.append("cuda/rl_obs_kernel_opt.cu")
-    sources = args.source or ["cuda/rl_kernel.cu", "cuda/env_kernel.cu"]
+    sources = args.source or [
+        "cuda/rl_kernel.cu",
+        "cuda/rl_cold_kernel.cu",
+        "cuda/env_kernel.cu",
+    ]
+    if args.host_sim and "cuda/rl_kernel.cu" in sources:
+        sources = list(dict.fromkeys([*sources, "cuda/rl_cold_kernel.cu"]))
     modes = [("host", [])]
     if not args.no_device_branch:
         modes.append(
@@ -298,7 +304,8 @@ def main() -> int:
                 sims.append(
                     (
                         "rl_kernel",
-                        lowered_sources["cuda/rl_kernel.cu"],
+                        [lowered_sources["cuda/rl_kernel.cu"],
+                         lowered_sources["cuda/rl_cold_kernel.cu"]],
                         STUB_DIR / "rl_kernel_host_sim_test.cpp",
                         "rl_kernel.hostsim.cpp",
                         "rl_kernel_host_sim.exe",
@@ -308,7 +315,7 @@ def main() -> int:
                 sims.append(
                     (
                         "rl_obs_opt",
-                        lowered_sources["cuda/rl_obs_kernel_opt.cu"],
+                        [lowered_sources["cuda/rl_obs_kernel_opt.cu"]],
                         STUB_DIR / "rl_obs_opt_host_sim_test.cpp",
                         "rl_obs_opt.hostsim.cpp",
                         "rl_obs_opt_host_sim.exe",
@@ -339,11 +346,14 @@ def main() -> int:
                 sim_name,
                 exe_name,
             ) in sims:
-                sim_source = temp_root / sim_name
-                sim_source.write_text(lowered_sim, encoding="utf-8")
+                sim_sources = []
+                for part, lowered in enumerate(lowered_sim):
+                    sim_source = temp_root / f"{part}_{sim_name}"
+                    sim_source.write_text(lowered, encoding="utf-8")
+                    sim_sources.append(sim_source)
                 sim_exe = temp_root / exe_name
                 total += 1
-                units = [sim_source, driver] + [
+                units = [*sim_sources, driver] + [
                     ROOT / source for source in cpu_sources
                 ]
                 objects: list[pathlib.Path] = []
@@ -377,7 +387,7 @@ def main() -> int:
                         "-o",
                         str(obj),
                     ]
-                    if unit == sim_source:
+                    if unit in sim_sources:
                         command = command[:1] + ["-x", "c++"] + command[1:]
                     commands.append(command)
                     objects.append(obj)

@@ -22,6 +22,7 @@ sources = [
     "cuda/env_kernel_2.cu",
     *match_sources,
     "cuda/rl_kernel.cu",
+    "cuda/rl_cold_kernel.cu",
     "cuda/rl_obs_kernel_opt.cu",
     "src/cmf.cpp",
     "src/bvh.cpp",
