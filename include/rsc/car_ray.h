@@ -13,6 +13,7 @@ struct RayHit {
   Vec3 normal;
   bool is_static = true;
   bool hit_other = false;
+  bool hit_ball = false;
   int8_t hit_car = -1;
 };
 
@@ -359,7 +360,7 @@ RSC_HD inline bool ray_dynamic(Vec3 from, Vec3 to, RayHit &hit,
     hit.fraction = f;
     hit.normal = n;
     hit.is_static = false;
-    hit.hit_other = false;
+    hit.hit_ball = true;
     found = true;
   }
   if (cars == nullptr || other_cfg == nullptr || num_cars <= 0)
@@ -375,6 +376,7 @@ RSC_HD inline bool ray_dynamic(Vec3 from, Vec3 to, RayHit &hit,
       hit.fraction = f;
       hit.normal = n;
       hit.is_static = false;
+      hit.hit_ball = false;
       hit.hit_other = true;
       hit.hit_car = static_cast<int8_t>(j);
       found = true;

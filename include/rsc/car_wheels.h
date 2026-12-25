@@ -1,5 +1,7 @@
 #pragma once
 
+#include "rsc/ball_solver.h"
+#include "rsc/ball_state.h"
 #include "rsc/car_ray.h"
 #include "rsc/car_state.h"
 
@@ -14,6 +16,9 @@ constexpr float kContactErp = 0.2f;
 constexpr float kBilateralDamping = 0.2f;
 constexpr float kRollingFrictionScale = 113.73963f;
 constexpr float kFrictionScale = kMass / 3.f;
+constexpr float kBallInvMass = 1.f / ball::kMass;
+constexpr float kBallInvInertia =
+    1.f / (0.4f * ball::kMass * ball::kRadius * ball::kRadius);
 
 template <class Car> RSC_HD inline Vec3 velocity_at(const Car &s, Vec3 rel) {
   return s.vel + cross(s.ang_vel, rel);
@@ -66,7 +71,7 @@ RSC_HD inline void wheel_frame(const Car &s, const WheelSpec &spec, int i,
 
 RSC_HD inline float wheel_ray_length(const WheelSpec &spec) {
   return spec.rest_length + kMaxSuspensionTravel + spec.radius -
-         kSuspensionSubtraction;
+         kSuspensionSubtraction + spec.extra_reach;
 }
 
 template <class Car>
@@ -106,7 +111,9 @@ raycast_wheel(const Car &s, const Config &cfg, int i, const ArenaView &arena,
   RayHit hit;
   fr.contact = ray_arena_multi(arena, fr.hard_point, target, hit, ball_pos,
                                cars, self_idx, num_cars, &cfg, ray);
+  fr.on_arena = fr.contact && hit.is_static;
   fr.hit_other = fr.contact && hit.hit_other;
+  fr.hit_ball = fr.contact && hit.hit_ball;
   if (hit_car != nullptr)
     *hit_car = fr.hit_other ? hit.hit_car : -1;
   fr.contact_point = fr.contact ? hit.point : target;
@@ -129,8 +136,10 @@ raycast_wheel(const Car &s, const Config &cfg, int i, const ArenaView &arena,
       dot(fr.contact_normal, velocity_at(s, fr.contact_point - s.pos));
   fr.relative_vel = denom > 0.1f ? proj * (1.f / denom) : 0.f;
   fr.clipped_inv = denom > 0.1f ? 1.f / denom : 10.f;
-  w.extra_pushback =
-      hit.is_static ? extra_pushback(s, local_inertia(cfg), spec, w, fr) : 0.f;
+  if (cfg.real_game)
+    w.extra_pushback = 0.f;
+  if (hit.is_static)
+    w.extra_pushback = extra_pushback(s, local_inertia(cfg), spec, w, fr);
 }
 
 template <class Car>
@@ -141,16 +150,29 @@ RSC_HD inline float body_diag_inv(const Car &s, Vec3 inertia, Vec3 rel,
          aj.z * aj.z / inertia.z;
 }
 
+RSC_HD inline float ball_diag_inv(Vec3 rel, Vec3 axis) {
+  return kBallInvMass + length2(cross(rel, axis)) * kBallInvInertia;
+}
+
+struct Ground {
+  const State *car = nullptr;
+  const ball::BallState *ball_body = nullptr;
+};
+
 template <class Car>
 RSC_HD inline float bilateral_impulse(const Car &s, Vec3 inertia, Vec3 point,
-                                      Vec3 axis, const State *other = nullptr) {
+                                      Vec3 axis, const Ground &ground) {
   const Vec3 rel1 = point - s.pos;
   Vec3 v_rel = velocity_at(s, rel1);
   float diag = body_diag_inv(s, inertia, rel1, axis);
-  if (other != nullptr) {
-    const Vec3 rel2 = point - other->pos;
-    v_rel = v_rel - velocity_at(*other, rel2);
-    diag += body_diag_inv(*other, inertia, rel2, axis);
+  if (ground.car != nullptr) {
+    const Vec3 rel2 = point - ground.car->pos;
+    v_rel = v_rel - velocity_at(*ground.car, rel2);
+    diag += body_diag_inv(*ground.car, inertia, rel2, axis);
+  } else if (ground.ball_body != nullptr) {
+    const Vec3 rel2 = point - ground.ball_body->pos;
+    v_rel = v_rel - velocity_at(*ground.ball_body, rel2);
+    diag += ball_diag_inv(rel2, axis);
   }
   return -kBilateralDamping * dot(axis, v_rel) * (1.f / diag);
 }
@@ -163,16 +185,17 @@ RSC_HD inline Vec3 safe_normalized(Vec3 v) {
 
 template <class Car>
 RSC_HD inline float rolling_friction(const Car &s, const WheelFrame &fr,
-                                     Vec3 forward_dir,
-                                     const State *other = nullptr) {
+                                     Vec3 forward_dir, const Ground &ground) {
   if (s.engine_force != 0.f)
     return -s.engine_force / kFrictionScale;
   if (s.brake == 0.f)
     return 0.f;
   const Vec3 rel = fr.contact_point - s.pos;
   Vec3 v_rel = velocity_at(s, rel);
-  if (other != nullptr)
-    v_rel = v_rel - velocity_at(*other, rel);
+  if (ground.car != nullptr)
+    v_rel = v_rel - velocity_at(*ground.car, rel);
+  else if (ground.ball_body != nullptr)
+    v_rel = v_rel - velocity_at(*ground.ball_body, rel);
   const float rel_vel = dot(v_rel, forward_dir);
   const float v = -rel_vel * kRollingFrictionScale;
   return v < -s.brake ? -s.brake : (v > s.brake ? s.brake : v);
@@ -181,7 +204,8 @@ RSC_HD inline float rolling_friction(const Car &s, const WheelFrame &fr,
 template <class Car>
 RSC_HD inline void calc_friction_impulse(const Car &s, Vec3 inertia,
                                          const Wheel &w, WheelFrame &fr,
-                                         const State *other = nullptr) {
+                                         const State *other = nullptr,
+                                         const ball::BallState *b = nullptr) {
   if (!fr.contact) {
     fr.impulse = {};
     return;
@@ -190,9 +214,11 @@ RSC_HD inline void calc_friction_impulse(const Car &s, Vec3 inertia,
   const Vec3 axle =
       safe_normalized(fr.lateral_dir - n * dot(fr.lateral_dir, n));
   const Vec3 forward_dir = safe_normalized(cross(n, axle));
-  const State *dyn = fr.hit_other ? other : nullptr;
-  const float side = bilateral_impulse(s, inertia, fr.contact_point, axle, dyn);
-  const float roll = rolling_friction(s, fr, forward_dir, dyn);
+  const Ground ground = {fr.hit_other ? other : nullptr,
+                         fr.hit_ball ? b : nullptr};
+  const float side =
+      bilateral_impulse(s, inertia, fr.contact_point, axle, ground);
+  const float roll = rolling_friction(s, fr, forward_dir, ground);
   const Vec3 total =
       forward_dir * roll * w.long_friction + axle * side * w.lat_friction;
   fr.impulse = total * kFrictionScale;
@@ -245,29 +271,6 @@ RSC_HD inline void apply_friction_impulses(State &s, const Config &cfg,
     const Vec3 offset = fr.contact_point - s.pos;
     const Vec3 rel = offset - up_dir * dot(up_dir, offset);
     apply_impulse(s, inertia, fr.impulse * dt, rel);
-  }
-}
-
-RSC_HD inline void vehicle_first(State &s, const Config &cfg,
-                                 const ArenaView &arena, WheelFrames &fs,
-                                 const Vec3 *ball_pos = nullptr,
-                                 const State *cars = nullptr,
-                                 int32_t self_idx = -1, int32_t num_cars = 0) {
-  const Vec3 inertia = local_inertia(cfg);
-  const float front_c = std::cos(s.steer_angle);
-  const float front_s = std::sin(s.steer_angle);
-#if defined(__CUDACC__)
-#pragma unroll 1
-#endif
-  for (int i = 0; i < 4; ++i) {
-    int8_t hit_car = -1;
-    wheel_frame(s, cfg.wheels.w[i], i < 2 ? front_c : 1.f,
-                i < 2 ? front_s : 0.f, fs.f[i]);
-    raycast_wheel(s, cfg, i, arena, s.wheels[i], fs.f[i], ball_pos, cars,
-                  self_idx, num_cars, &hit_car);
-    const State *dyn =
-        (cars != nullptr && hit_car >= 0) ? &cars[hit_car] : nullptr;
-    calc_friction_impulse(s, inertia, s.wheels[i], fs.f[i], dyn);
   }
 }
 

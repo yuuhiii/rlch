@@ -135,6 +135,11 @@ RSC_HD inline Vec3 upwards_from_contacts(const State &s,
   return is_zero(sum) ? up(s) : safe_normalized(sum);
 }
 
+RSC_HD inline bool touches_arena(const WheelFrames &fs) {
+  return fs.f[0].on_arena || fs.f[1].on_arena || fs.f[2].on_arena ||
+         fs.f[3].on_arena;
+}
+
 RSC_HD inline void apply_sticky_force(Vec3 up_dir, float real_throttle,
                                       float fwd_uu, Forces &f) {
   const bool full_stick =
@@ -145,15 +150,34 @@ RSC_HD inline void apply_sticky_force(Vec3 up_dir, float real_throttle,
   f.force += up_dir * scale * (kGravityZ * kUuToBt) * kMass;
 }
 
-RSC_HD inline void update_wheels(State &s, const WheelFrames &fs,
-                                 const Controls &c, float dt, int contacts,
-                                 float fwd_uu, Forces &f) {
+template <class Car>
+RSC_HD inline float wheel_throttle(const Car &s, const Controls &c) {
+  return (c.boost && s.boost > 0.f) ? 1.f : c.throttle;
+}
+
+template <class Car>
+RSC_HD inline void drive_before_wheels(Car &s, const Controls &c,
+                                       const Config &cfg, float dt) {
+  if (!cfg.real_game)
+    return;
+  const float fwd_uu = dot(s.vel, forward(s)) * kBtToUu;
   update_handbrake(s, c, dt);
-  const float real_throttle = (c.boost && s.boost > 0.f) ? 1.f : c.throttle;
-  update_drive_forces(s, c, real_throttle, contacts, fwd_uu);
+  update_drive_forces(s, c, wheel_throttle(s, c), s.is_on_ground ? 4 : 0,
+                      fwd_uu);
   update_steering(s, c, abs_f(fwd_uu));
-  update_wheel_friction(s, fs, real_throttle);
-  if (contacts == 0)
+}
+
+RSC_HD inline void update_wheels(State &s, const WheelFrames &fs,
+                                 const Controls &c, const Config &cfg, float dt,
+                                 int contacts, float fwd_uu, Forces &f) {
+  const float real_throttle = wheel_throttle(s, c);
+  if (!cfg.real_game) {
+    update_handbrake(s, c, dt);
+    update_drive_forces(s, c, real_throttle, contacts, fwd_uu);
+    update_steering(s, c, abs_f(fwd_uu));
+    update_wheel_friction(s, fs, real_throttle);
+  }
+  if (!touches_arena(fs))
     return;
   apply_sticky_force(upwards_from_contacts(s, fs), real_throttle, fwd_uu, f);
 }
@@ -215,8 +239,39 @@ RSC_HD inline void update_auto_flip_ext(Car &s, Vec3 world_normal,
   auto_flip_timer -= dt;
 }
 
-RSC_HD inline void update_auto_flip(State &s, bool pressed, float dt) {
-  update_auto_flip_ext(s, s.world_normal, s.auto_flip_timer, pressed, dt);
+struct WheelTouch {
+  int contacts = 0;
+  bool on_arena = false;
+  bool just_left = false;
+};
+
+template <class Car>
+RSC_HD inline bool just_left_ground(const Car &s, const Config &cfg,
+                                    int contacts) {
+  return cfg.real_game && s.is_on_ground && contacts < 3;
+}
+
+template <class Car>
+RSC_HD inline void
+update_jump_and_air(Car &s, const Controls &c, Vec3 inertia, const Config &cfg,
+                    WheelTouch touch, bool pressed, float fwd_uu,
+                    Vec3 world_normal, float &auto_flip_timer, float dt,
+                    Forces &f) {
+  const bool airborne = touch.contacts < 3;
+  const bool full_control = touch.contacts == 0;
+  if (!airborne)
+    s.is_flipping = false;
+  else if (!cfg.real_game)
+    update_air_torque(s, c, inertia, full_control, false, f);
+  update_jump(s, c, pressed, dt, cfg.real_game, f);
+  update_auto_flip_ext(s, world_normal, auto_flip_timer, pressed, dt);
+  update_double_jump_or_flip(s, c, cfg, pressed, fwd_uu, dt);
+  if (!cfg.real_game)
+    return;
+  if (airborne && !touch.just_left)
+    update_air_torque(s, c, inertia, full_control, true, f);
+  else if (!touch.on_arena)
+    apply_sticky_force(up(s), c.throttle, fwd_uu, f);
 }
 
 RSC_HD inline int count_contacts(const WheelFrames &fs) {
@@ -243,17 +298,13 @@ RSC_HD inline void pre_tick_after_wheels(State &s, Controls in,
   const Vec3 inertia = local_inertia(cfg);
   const bool pressed = c.jump && !s.last_jump();
   const int contacts = count_contacts(fs);
+  const bool just_left = just_left_ground(s, cfg, contacts);
   s.is_on_ground = contacts >= 3;
   const float fwd_uu = dot(s.vel, forward(s)) * kBtToUu;
-  update_wheels(s, fs, c, dt, contacts, fwd_uu, f);
-  if (contacts < 3) {
-    update_air_torque(s, c, inertia, contacts == 0, f);
-  } else {
-    s.is_flipping = false;
-  }
-  update_jump(s, c, pressed, dt, f);
-  update_auto_flip(s, pressed, dt);
-  update_double_jump_or_flip(s, c, cfg, pressed, fwd_uu, dt);
+  update_wheels(s, fs, c, cfg, dt, contacts, fwd_uu, f);
+  update_jump_and_air(s, c, inertia, cfg,
+                      {contacts, touches_arena(fs), just_left}, pressed,
+                      fwd_uu, s.world_normal, s.auto_flip_timer, dt, f);
   if (c.throttle != 0.f &&
       ((contacts > 0 && contacts < 4) || s.world_contact)) {
     update_auto_roll(s, fs, inertia, f, contacts);
@@ -261,7 +312,7 @@ RSC_HD inline void pre_tick_after_wheels(State &s, Controls in,
   s.world_contact = false;
   update_suspension(s, cfg, fs, dt);
   apply_friction_impulses(s, cfg, fs, dt);
-  update_boost(s, c, dt, f);
+  update_boost(s, c, dt, s.is_on_ground || just_left, f);
   if (s.car_contact_cooldown > 0.f) {
     s.car_contact_cooldown =
         s.car_contact_cooldown > dt ? s.car_contact_cooldown - dt : 0.f;
@@ -280,6 +331,7 @@ struct DriveInput {
 
 struct WheelSums {
   int contacts = 0;
+  bool on_arena = false;
   Vec3 normal;
   Vec3 susp_dvel;
   Vec3 susp_dang;
@@ -288,7 +340,7 @@ struct WheelSums {
 };
 
 struct RayTargets {
-  const Vec3 *ball_pos = nullptr;
+  const ball::BallState *ground_ball = nullptr;
   const State *cars = nullptr;
   int32_t self_idx = -1;
   int32_t num_cars = 0;
@@ -300,11 +352,13 @@ RSC_HD inline DriveInput begin_drive(Car &s, Controls in, const Config &cfg,
   DriveInput d;
   d.c = clamp_controls(in);
   d.inertia = local_inertia(cfg);
+  drive_before_wheels(s, d.c, cfg, dt);
   d.front_c = std::cos(s.steer_angle);
   d.front_s = std::sin(s.steer_angle);
   d.fwd_uu = dot(s.vel, forward(s)) * kBtToUu;
-  update_handbrake(s, d.c, dt);
-  d.throttle = (d.c.boost && s.boost > 0.f) ? 1.f : d.c.throttle;
+  if (!cfg.real_game)
+    update_handbrake(s, d.c, dt);
+  d.throttle = wheel_throttle(s, d.c);
   return d;
 }
 
@@ -346,17 +400,23 @@ RSC_HD inline void drive_wheel(const Car &s, const DriveInput &d,
   WheelFrame fr;
   int8_t hit_car = -1;
   wheel_frame(s, spec, i < 2 ? d.front_c : 1.f, i < 2 ? d.front_s : 0.f, fr);
-  raycast_wheel(s, cfg, i, arena, w, fr, targets.ball_pos, targets.cars,
-                targets.self_idx, targets.num_cars, &hit_car, ray);
+  raycast_wheel(
+      s, cfg, i, arena, w, fr,
+      targets.ground_ball != nullptr ? &targets.ground_ball->pos : nullptr,
+      targets.cars, targets.self_idx, targets.num_cars, &hit_car, ray);
   const State *dyn = nullptr;
   if (targets.cars != nullptr && hit_car >= 0)
     dyn = targets.num_cars == 1 ? targets.cars : &targets.cars[hit_car];
-  calc_friction_impulse(s, d.inertia, w, fr, dyn);
+  if (cfg.real_game && fr.contact)
+    update_single_wheel_friction(s, w, fr, d.throttle);
+  calc_friction_impulse(s, d.inertia, w, fr, dyn, targets.ground_ball);
   if (!fr.contact)
     return;
   ++sums.contacts;
+  sums.on_arena |= fr.on_arena;
   sums.normal += fr.contact_normal;
-  update_single_wheel_friction(s, w, fr, d.throttle);
+  if (!cfg.real_game)
+    update_single_wheel_friction(s, w, fr, d.throttle);
   add_wheel_impulses(s, d.inertia, spec, w, fr, dt, sums);
 }
 
@@ -368,21 +428,19 @@ RSC_HD inline void finish_drive(Car &s, const DriveInput &d, const Config &cfg,
   const Controls &c = d.c;
   const int contacts = sums.contacts;
   const bool pressed = c.jump && !s.last_jump();
+  const bool just_left = just_left_ground(s, cfg, contacts);
   s.is_on_ground = contacts >= 3;
-  update_drive_forces(s, c, d.throttle, contacts, d.fwd_uu);
-  update_steering(s, c, abs_f(d.fwd_uu));
+  if (!cfg.real_game) {
+    update_drive_forces(s, c, d.throttle, contacts, d.fwd_uu);
+    update_steering(s, c, abs_f(d.fwd_uu));
+  }
   const Vec3 up_dir =
       is_zero(sums.normal) ? up(s) : safe_normalized(sums.normal);
-  if (contacts > 0)
+  if (sums.on_arena)
     apply_sticky_force(up_dir, d.throttle, d.fwd_uu, f);
-  if (contacts < 3) {
-    update_air_torque(s, c, d.inertia, contacts == 0, f);
-  } else {
-    s.is_flipping = false;
-  }
-  update_jump(s, c, pressed, dt, f);
-  update_auto_flip_ext(s, world_normal, auto_flip_timer, pressed, dt);
-  update_double_jump_or_flip(s, c, cfg, pressed, d.fwd_uu, dt);
+  update_jump_and_air(s, c, d.inertia, cfg,
+                      {contacts, sums.on_arena, just_left}, pressed, d.fwd_uu,
+                      world_normal, auto_flip_timer, dt, f);
   if (c.throttle != 0.f &&
       ((contacts > 0 && contacts < 4) || s.world_contact)) {
     update_auto_roll_dir(s, contacts > 0 ? up_dir : world_normal, d.inertia, f);
@@ -392,7 +450,7 @@ RSC_HD inline void finish_drive(Car &s, const DriveInput &d, const Config &cfg,
   s.ang_vel += sums.susp_dang;
   s.vel += sums.fric_dvel;
   s.ang_vel += sums.fric_dang;
-  update_boost(s, c, dt, f);
+  update_boost(s, c, dt, s.is_on_ground || just_left, f);
   s.set_last_jump(c.jump);
 }
 
@@ -400,11 +458,11 @@ template <class Car>
 RSC_HD inline void
 pre_tick_body(Car &s, Controls in, const Config &cfg, const ArenaView &arena,
               float dt, Forces &f, Vec3 world_normal, float &auto_flip_timer,
-              const Vec3 *ball_pos = nullptr, const State *cars = nullptr,
-              int32_t self_idx = -1, int32_t num_cars = 0,
-              const StaticRay *rays = nullptr) {
+              const ball::BallState *ground_ball = nullptr,
+              const State *cars = nullptr, int32_t self_idx = -1,
+              int32_t num_cars = 0, const StaticRay *rays = nullptr) {
   const DriveInput d = begin_drive(s, in, cfg, dt);
-  const RayTargets targets = {ball_pos, cars, self_idx, num_cars};
+  const RayTargets targets = {ground_ball, cars, self_idx, num_cars};
   WheelSums sums;
   RSC_NO_UNROLL
   for (int i = 0; i < 4; ++i) {
@@ -423,12 +481,12 @@ RSC_HD inline void tick_contact_cooldown(State &s, float dt) {
 
 RSC_HD inline void pre_tick(State &s, Controls in, const Config &cfg,
                             const ArenaView &arena, float dt, Forces &f,
-                            const Vec3 *ball_pos = nullptr,
+                            const ball::BallState *ground_ball = nullptr,
                             const State *cars = nullptr, int32_t self_idx = -1,
                             int32_t num_cars = 0,
                             const StaticRay *rays = nullptr) {
   pre_tick_body(s, in, cfg, arena, dt, f, s.world_normal, s.auto_flip_timer,
-                ball_pos, cars, self_idx, num_cars, rays);
+                ground_ball, cars, self_idx, num_cars, rays);
   tick_contact_cooldown(s, dt);
 }
 

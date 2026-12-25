@@ -127,6 +127,7 @@ warp_vehicle_wheels(ArenaScratch<C> &ws, const Shared &shared, int32_t num_cars,
   if (cs.is_demoed)
     return;
   const Vec3 inertia = car::local_inertia(shared.cfg);
+  const car::Controls c = car::clamp_controls(ws.ctrls[k]);
   car::Wheel &w = cs.wheels[wi];
   car::WheelFrame &fr = wheel_frames(ws)[k].f[wi];
   car::wheel_frame(cs, shared.cfg.wheels.w[wi], wi, fr);
@@ -139,7 +140,10 @@ warp_vehicle_wheels(ArenaScratch<C> &ws, const Shared &shared, int32_t num_cars,
                      self_idx, n_others, &hit_car);
   const car::State *dyn =
       (others != nullptr && hit_car >= 0) ? &others[hit_car] : nullptr;
-  car::calc_friction_impulse(cs, inertia, w, fr, dyn);
+  if (shared.cfg.real_game && fr.contact)
+    car::update_single_wheel_friction(cs, w, fr, car::wheel_throttle(cs, c));
+  car::calc_friction_impulse(cs, inertia, w, fr, dyn,
+                             with_ball_and_cars ? &ws.a.ball : nullptr);
 }
 
 template <int32_t C>
@@ -308,6 +312,12 @@ step_match_cold_warp_tick(ArenaScratch<C> &ws, const Shared &shared,
       carcar::respawn_car(ws.a.cars[lane], lane < num_blue,
                           ws.tick_seed ^ static_cast<uint32_t>(lane));
     }
+  }
+  __syncwarp();
+  if (lane < num_cars && !ws.a.cars[lane].is_demoed) {
+    car::drive_before_wheels(ws.a.cars[lane],
+                             car::clamp_controls(ws.ctrls[lane]), shared.cfg,
+                             kDt);
   }
   __syncwarp();
   warp_vehicle_wheels(ws, shared, num_cars, lane, true);

@@ -369,8 +369,8 @@ RSC_HD inline void drive_cars(const ball::BallState &b, car::State cars[MaxC],
   for (int32_t k = 0; k < num_cars; ++k) {
     if (cars[k].is_demoed)
       continue;
-    car::pre_tick(cars[k], controls[k], cfg, arena, 1.f / 120.f, f[k], &b.pos,
-                  cars, k, num_cars, rays + k * 4);
+    car::pre_tick(cars[k], controls[k], cfg, arena, 1.f / 120.f, f[k], &b, cars,
+                  k, num_cars, rays + k * 4);
   }
 }
 

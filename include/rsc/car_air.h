@@ -18,6 +18,13 @@ constexpr float kJumpMinTime = 0.025f;
 constexpr float kJumpMaxTime = 0.2f;
 constexpr float kJumpResetTimePad = 1.f / 40.f;
 constexpr float kJumpPreMinAccelScale = 0.62f;
+constexpr float kRealJumpFirstAccelScale = 0.335f;
+constexpr float kRealJumpResetTime = 12.5f / 120.f;
+constexpr float kRealFlipPitchlockEnd = 115.5f / 120.f;
+constexpr float kRealFlipTorqueTime = 79.5f / 120.f;
+constexpr float kRealFlipZDampStart = 18.5f / 120.f;
+constexpr float kRealFlipZDampEnd = 26.5f / 120.f;
+constexpr float kRealFlipCancelStart = 5.5f / 120.f;
 constexpr float kDoubleJumpMaxDelay = 1.25f;
 constexpr float kFlipZDamp = 0.35f;
 constexpr float kFlipZDampStart = 0.15f;
@@ -59,12 +66,14 @@ RSC_HD inline void update_handbrake(Car& s, const Controls& c, float dt) {
 
 template <class Car>
 RSC_HD inline bool apply_flip_torque(const Car& s, const Controls& c,
-                                     Vec3 inertia, Forces& f) {
+                                     Vec3 inertia, bool can_cancel,
+                                     Forces& f) {
   Vec3 rel = s.flip_rel_torque;
   if (is_zero(rel)) return true;
   float pitch_scale = 1.f;
   bool air_control = false;
-  if (rel.y != 0.f && c.pitch != 0.f && sgn(rel.y) == sgn(c.pitch)) {
+  if (can_cancel && rel.y != 0.f && c.pitch != 0.f &&
+      sgn(rel.y) == sgn(c.pitch)) {
     const float ap = abs_f(c.pitch);
     pitch_scale = 1.f - (ap < 1.f ? ap : 1.f);
     air_control = true;
@@ -75,9 +84,19 @@ RSC_HD inline bool apply_flip_torque(const Car& s, const Controls& c,
   return air_control;
 }
 
+RSC_HD inline float jump_reset_time(bool real_game) {
+  return real_game ? kRealJumpResetTime : kJumpMinTime + kJumpResetTimePad;
+}
+
+RSC_HD inline float pitchlock_end(bool real_game) {
+  return real_game ? kRealFlipPitchlockEnd
+                   : kFlipTorqueTime + kFlipPitchlockExtraTime;
+}
+
 template <class Car>
 RSC_HD inline void apply_air_control(const Car& s, const Controls& c,
-                                     Vec3 inertia, Forces& f) {
+                                     Vec3 inertia, bool real_game,
+                                     Forces& f) {
   const Vec3 pitch_dir = -right(s);
   const Vec3 yaw_dir = up(s);
   const Vec3 roll_dir = -forward(s);
@@ -86,8 +105,7 @@ RSC_HD inline void apply_air_control(const Car& s, const Controls& c,
   if (c.pitch != 0.f || c.yaw != 0.f || c.roll != 0.f) {
     if (s.is_flipping) {
       pitch_scale = 0.f;
-    } else if (s.has_flipped &&
-               s.flip_time < kFlipTorqueTime + kFlipPitchlockExtraTime) {
+    } else if (s.has_flipped && s.flip_time < pitchlock_end(real_game)) {
       pitch_scale = 0.f;
     }
     torque = (pitch_dir * c.pitch * pitch_scale * kAirTorquePitch) +
@@ -105,30 +123,46 @@ RSC_HD inline void apply_air_control(const Car& s, const Controls& c,
       world_inertia_apply(s.basis, inertia, torque - damping) * kTorqueScale;
 }
 
+RSC_HD inline float flip_torque_time(bool real_game) {
+  return real_game ? kRealFlipTorqueTime : kFlipTorqueTime;
+}
+
+template <class Car>
+RSC_HD inline bool damps_flip_rise(const Car& s, bool real_game) {
+  const float start = real_game ? kRealFlipZDampStart : kFlipZDampStart;
+  const float end = real_game ? kRealFlipZDampEnd : kFlipZDampEnd;
+  return s.flip_time >= start && (s.vel.z < 0.f || s.flip_time < end) &&
+         s.flip_time <= flip_torque_time(real_game);
+}
+
 template <class Car>
 RSC_HD inline void update_air_torque(Car& s, const Controls& c, Vec3 inertia,
-                                     bool update_control, Forces& f) {
+                                     bool update_control, bool real_game,
+                                     Forces& f) {
   bool air_control = false;
   if (s.is_flipping) {
-    s.is_flipping = s.has_flipped && s.flip_time < kFlipTorqueTime;
+    s.is_flipping = s.has_flipped && s.flip_time < flip_torque_time(real_game);
   }
   if (s.is_flipping) {
-    air_control = apply_flip_torque(s, c, inertia, f);
+    const bool can_cancel = !real_game || s.flip_time > kRealFlipCancelStart;
+    air_control = apply_flip_torque(s, c, inertia, can_cancel, f) || real_game;
   } else {
     air_control = true;
   }
   air_control = air_control && !s.is_auto_flipping() && update_control;
-  if (air_control) apply_air_control(s, c, inertia, f);
-  if (c.throttle != 0.f) {
+  if (air_control) apply_air_control(s, c, inertia, real_game, f);
+  const bool boost_only =
+      real_game && s.boost > 0.f && (c.boost || s.is_boosting());
+  if (c.throttle != 0.f && !boost_only) {
     f.force += forward(s) * c.throttle * kThrottleAirAccel * kUuToBt * kMass;
   }
 }
 
 template <class Car>
 RSC_HD inline void update_jump(Car& s, const Controls& c, bool pressed,
-                               float dt, Forces& f) {
+                               float dt, bool real_game, Forces& f) {
   if (s.is_on_ground && !s.is_jumping) {
-    if (!(s.has_jumped && s.jump_time < kJumpMinTime + kJumpResetTimePad)) {
+    if (!(s.has_jumped && s.jump_time < jump_reset_time(real_game))) {
       s.has_jumped = false;
       s.jump_time = 0.f;
     }
@@ -144,7 +178,11 @@ RSC_HD inline void update_jump(Car& s, const Controls& c, bool pressed,
   if (s.is_jumping) {
     s.has_jumped = true;
     Vec3 total = up(s) * kJumpAccel;
-    if (s.jump_time < kJumpMinTime) total = total * kJumpPreMinAccelScale;
+    if (real_game) {
+      if (s.jump_time == 0.f) total = total * kRealJumpFirstAccelScale;
+    } else if (s.jump_time < kJumpMinTime) {
+      total = total * kJumpPreMinAccelScale;
+    }
     f.force += total * kUuToBt * kMass;
   }
   if (s.is_jumping || s.has_jumped) s.jump_time += dt;
@@ -214,9 +252,7 @@ RSC_HD inline void update_double_jump_or_flip(Car& s, const Controls& c,
   }
   if (s.is_flipping) {
     s.flip_time += dt;
-    const bool damp = s.flip_time >= kFlipZDampStart &&
-                      (s.vel.z < 0.f || s.flip_time < kFlipZDampEnd);
-    if (s.flip_time <= kFlipTorqueTime && damp) {
+    if (damps_flip_rise(s, cfg.real_game)) {
       s.vel.z *= std::pow(1.f - kFlipZDamp, dt / (1.f / 120.f));
     }
   } else if (s.has_flipped) {
@@ -226,7 +262,7 @@ RSC_HD inline void update_double_jump_or_flip(Car& s, const Controls& c,
 
 template <class Car>
 RSC_HD inline void update_boost(Car& s, const Controls& c, float dt,
-                                Forces& f) {
+                                bool ground_push, Forces& f) {
   if (s.boost > 0.f) {
     if (s.is_boosting()) {
       s.set_boosting(c.boost || s.boosting_time < kBoostMinTime);
@@ -240,7 +276,7 @@ RSC_HD inline void update_boost(Car& s, const Controls& c, float dt,
   if (s.is_boosting()) {
     const float used = s.boost - kBoostUsedPerSecond * dt;
     s.boost = used > 0.f ? used : 0.f;
-    const float accel = s.is_on_ground ? kBoostAccelGround : kBoostAccelAir;
+    const float accel = ground_push ? kBoostAccelGround : kBoostAccelAir;
     f.force += forward(s) * (accel * kUuToBt) * kMass;
     s.time_since_boosted = 0.f;
   } else {

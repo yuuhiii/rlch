@@ -40,6 +40,7 @@ struct WheelSpec {
   Vec3 connection;
   float radius = 0.f;
   float rest_length = 0.f;
+  float extra_reach = 0.f;
   float force_scale = 0.f;
 };
 
@@ -71,8 +72,17 @@ struct Config {
   Vec3 hitbox_size = {120.507f, 86.6994f, 38.6591f};
   Vec3 hitbox_offset = {13.8757f, 0.f, 20.755f};
   float dodge_deadzone = 0.5f;
+  bool real_game = false;
   WheelSet wheels = octane_wheels();
 };
+
+constexpr float kRealWheelExtraReach = 2.5f * kUuToBt;
+
+inline void enable_real_game(Config &cfg) {
+  cfg.real_game = true;
+  for (WheelSpec &spec : cfg.wheels.w)
+    spec.extra_reach = kRealWheelExtraReach;
+}
 
 struct Wheel {
   float lat_friction = 0.f;
@@ -89,7 +99,9 @@ constexpr uint8_t kCarAuxAutoFlipMask = kCarAuxAutoFlipPos | kCarAuxAutoFlipNeg;
 
 struct WheelFrame {
   bool contact = false;
+  bool on_arena = false;
   bool hit_other = false;
+  bool hit_ball = false;
   Vec3 hard_point;
   Vec3 contact_point;
   Vec3 contact_normal;
