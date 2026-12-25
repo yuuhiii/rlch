@@ -139,7 +139,16 @@ struct BallGatherStats {
   int mismatches = 0;
   int touching = 0;
   int crowded = 0;
+  int wide = 0;
 };
+
+bool exceeds_grid_merge(const rsc::GridView &grid, rsc::Vec3 pos) {
+  const rsc::ball::GatherBoxes box = rsc::ball::gather_boxes(pos);
+  int32_t c0[3];
+  int32_t c1[3];
+  return rsc::grid_cell_bounds(grid, box.qlo, box.qhi, c0, c1) >
+         rsc::kMaxMergeCells;
+}
 
 bool same_contacts(const rsc::ball::ContactList &a,
                    const rsc::ball::ContactList &b) {
@@ -170,6 +179,8 @@ BallGatherStats check_ball_gather(const rsc::ArenaView &reference,
     stats.mismatches += same_contacts(want, got) ? 0 : 1;
     stats.touching += want.count > 0 ? 1 : 0;
     stats.crowded += want.count > 1 ? 1 : 0;
+    if (want.count > 0 && exceeds_grid_merge(reference.grid, pos))
+      ++stats.wide;
   }
   return stats;
 }
@@ -187,11 +198,12 @@ bool check_gathers(const char *label, const rsc::ArenaView &reference,
               cars.max_tris);
   std::printf("%s rays: mismatches=%d hits=%d scanned=%d\n", label,
               rays.mismatches, rays.hits, rays.scanned);
-  std::printf("%s ball: mismatches=%d touching=%d crowded=%d\n", label,
-              ball.mismatches, ball.touching, ball.crowded);
+  std::printf("%s ball: mismatches=%d touching=%d crowded=%d wide=%d\n", label,
+              ball.mismatches, ball.touching, ball.crowded, ball.wide);
   return cars.mismatches == 0 && cars.touching > 0 && cars.refilled > 0 &&
          rays.mismatches == 0 && rays.hits > 0 && rays.scanned > 0 &&
-         ball.mismatches == 0 && ball.touching > 0 && ball.crowded > 0;
+         ball.mismatches == 0 && ball.touching > 0 && ball.crowded > 0 &&
+         ball.wide > 0;
 }
 
 } // namespace
