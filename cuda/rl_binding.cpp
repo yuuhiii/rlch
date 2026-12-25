@@ -29,6 +29,7 @@
 #include "rsc/interior_box.h"
 #include "rsc/rl_obs_lower.h"
 #include "rsc/rl_reward_lower.h"
+#include "rsc/zone_build.h"
 
 namespace rsc::rl {
 namespace {
@@ -898,11 +899,24 @@ std::optional<ActionSpec> parse_optional_action_spec(py::handle obj) {
   return parse_action_spec(schema_to_dict(obj, "action_spec"), "action_spec");
 }
 
+rsc::ZoneTable upload_zone(const rsc::ZoneLists& lists,
+                           const torch::Device& device,
+                           torch::Tensor& cells, torch::Tensor& tris) {
+  cells = upload(lists.cells, device);
+  tris = upload(lists.tris, device);
+  rsc::ZoneTable zone = lists.shape;
+  zone.cells = device_ptr<uint32_t>(cells);
+  zone.tris = device_ptr<uint16_t>(tris);
+  return zone;
+}
+
 struct GeometryBuffers {
   rsc::env::Shared shared;
   torch::Tensor tris, edges, tri_local, leaves, subtrees, meshes;
   torch::Tensor cell_mask, static_lo, static_hi, perm, layout;
   torch::Tensor grid_offsets, grid_tris, grid_mesh_offsets;
+  torch::Tensor ray_cells, ray_tris, ball_cells, ball_tris;
+  torch::Tensor car_cells, car_tris;
 
   void init(const std::string& soccar_dir, const torch::Device& device) {
     auto meshes_cpu = rsc::load_arena_meshes(soccar_dir);
@@ -936,10 +950,17 @@ struct GeometryBuffers {
     v.meshes = device_ptr<rsc::MeshQuant>(meshes);
     v.num_meshes = static_cast<int32_t>(geom.meshes.size());
     v.flat = geom.flat;
+    for (int32_t i = 0; i < rsc::kNumFlatBoxes; ++i)
+      v.flat_boxes[i] = geom.flat_boxes[i];
     v.grid = grid.view();
     v.grid.cell_offsets = device_ptr<uint32_t>(grid_offsets);
     v.grid.cell_tris = device_ptr<uint16_t>(grid_tris);
     v.grid.mesh_tri_offsets = device_ptr<int32_t>(grid_mesh_offsets);
+    const auto zones = rsc::build_arena_zones(geom, shared.cfg);
+    TORCH_CHECK(zones.has_value(), "arena zone tables overflow their packing");
+    v.zones.ray = upload_zone(zones->ray, device, ray_cells, ray_tris);
+    v.zones.ball = upload_zone(zones->ball, device, ball_cells, ball_tris);
+    v.zones.car = upload_zone(zones->car, device, car_cells, car_tris);
     shared.bp = bp.params;
     shared.bp.cell_mask = device_ptr<uint32_t>(cell_mask);
     shared.bp.static_lo = device_ptr<rsc::Vec3>(static_lo);
