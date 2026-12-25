@@ -117,6 +117,7 @@ _TRAINER_DEFAULTS: dict[str, Any] = {
     "reward_spec": None,
     "reset_spec": None,
     "action_spec": None,
+    "physics": "rocketsim",
 }
 _TRAINER_ARG_NAMES = tuple(_TRAINER_DEFAULTS)
 _NULLABLE_TRAINER_ARGS = frozenset(
@@ -1144,7 +1145,7 @@ class RLTrainEnv:
                      action_table=None, ticks=8, max_episode_steps=900,
                      max_steps_since_touch=225, collect_final_obs=False,
                      obs_spec=None, reward_spec=None, reset_spec=None,
-                     action_spec=None)
+                     action_spec=None, physics="rocketsim")
 
     Profiles:
       * ``obs_profile``: ``"raw_flat"`` (``[N,2,81]``), ``"nexto"``
@@ -1174,7 +1175,10 @@ class RLTrainEnv:
         the constructor using the binding's strict schema parser; the step
         path is unchanged. Discrete ``action_spec`` still requires
         ``action_table`` with rows matching the spec. The wrapper stores and
-        forwards the original objects unchanged.
+forwards the original objects unchanged.
+      * ``physics``: ``"rocketsim"`` matches the original simulator;
+        ``"real_game"`` uses the jump, flip, boost and wheel timing measured
+        in the live game.
 
     ``reset()``/``set_state()`` refresh ``obs`` immediately from the updated
     state on the current stream. With ``collect_final_obs=True`` they zero
@@ -1223,6 +1227,7 @@ class RLTrainEnv:
         reward_spec: Any = _UNSET,
         reset_spec: Any = _UNSET,
         action_spec: Any = _UNSET,
+        physics: Any = _UNSET,
         profile: Any = None,
     ) -> None:
         cfg: dict[str, Any] = dict(_TRAINER_DEFAULTS)
@@ -1246,6 +1251,7 @@ class RLTrainEnv:
             "reward_spec": reward_spec,
             "reset_spec": reset_spec,
             "action_spec": action_spec,
+            "physics": physics,
         }
         for name, value in explicit.items():
             if value is not _UNSET:
@@ -1317,6 +1323,7 @@ class RLTrainEnv:
             reward_spec=reward_spec,
             reset_spec=reset_spec,
             action_spec=action_spec,
+            physics=cfg["physics"],
         )
 
     @classmethod

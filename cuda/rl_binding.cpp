@@ -918,7 +918,12 @@ struct GeometryBuffers {
   torch::Tensor ray_cells, ray_tris, ball_cells, ball_tris;
   torch::Tensor car_cells, car_tris;
 
-  void init(const std::string& soccar_dir, const torch::Device& device) {
+  void init(const std::string& soccar_dir, const std::string& physics,
+            const torch::Device& device) {
+    TORCH_CHECK(physics == "rocketsim" || physics == "real_game",
+                "unknown physics '", physics,
+                "' (expected rocketsim or real_game)");
+    if (physics == "real_game") rsc::car::enable_real_game(shared.cfg);
     auto meshes_cpu = rsc::load_arena_meshes(soccar_dir);
     TORCH_CHECK(meshes_cpu.has_value(), "failed to load arena meshes from ",
                 soccar_dir);
@@ -1033,7 +1038,8 @@ class TrainStepper {
                int64_t ticks, int64_t max_episode_steps,
                int64_t max_steps_since_touch, bool collect_final_obs,
                py::object obs_spec, py::object reward_spec,
-               py::object reset_spec, py::object action_spec)
+               py::object reset_spec, py::object action_spec,
+               const std::string& physics)
       : count_(count),
         count32_(static_cast<int32_t>(count)),
         seed_(static_cast<uint32_t>(seed)),
@@ -1047,7 +1053,7 @@ class TrainStepper {
         parse_optional_reset_spec(reset_spec);
     const std::optional<ActionSpec> custom_action =
         parse_optional_action_spec(action_spec);
-    geom_.init(soccar_dir, device_);
+    geom_.init(soccar_dir, physics, device_);
     init_action_table(action_profile, custom_action, action_table);
     configure(obs_profile, reward_profile, reset_profile, action_profile,
               custom_obs, custom_reward, custom_reset, custom_action, ticks,
@@ -1963,7 +1969,8 @@ void register_rl(pybind11::module_& m) {
       .def(py::init<const std::string&, int64_t, int64_t, int64_t,
                     const std::string&, const std::string&, const std::string&,
                     const std::string&, py::object, int64_t, int64_t, int64_t,
-                    bool, py::object, py::object, py::object, py::object>(),
+                    bool, py::object, py::object, py::object, py::object,
+                    const std::string&>(),
            py::arg("soccar_dir"), py::arg("count"), py::arg("device_index") = 0,
            py::arg("seed") = 0, py::arg("obs_profile") = "raw_flat",
            py::arg("reward_profile") = "nexto",
@@ -1976,7 +1983,8 @@ void register_rl(pybind11::module_& m) {
            py::arg("obs_spec") = py::none(),
            py::arg("reward_spec") = py::none(),
            py::arg("reset_spec") = py::none(),
-           py::arg("action_spec") = py::none())
+           py::arg("action_spec") = py::none(),
+           py::arg("physics") = "rocketsim")
       .def("reset", &TrainStepper::reset, py::arg("mask") = py::none(),
            py::arg("seed") = py::none())
       .def("set_state", &TrainStepper::set_state, py::arg("ball"),
