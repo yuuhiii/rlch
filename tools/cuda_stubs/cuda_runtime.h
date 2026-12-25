@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #if defined(RSC_CUDA_STUB_HOST) && defined(RSC_CUDA_STUB_EXECUTE)
 #include <atomic>
@@ -201,8 +202,9 @@ RSC_CUDA_STUB_FN cudaError_t cudaMemcpy(void*, const void*, size_t,
   return cudaSuccess;
 }
 
-RSC_CUDA_STUB_FN cudaError_t cudaMemsetAsync(void*, int, size_t,
+RSC_CUDA_STUB_FN cudaError_t cudaMemsetAsync(void* dst, int value, size_t bytes,
                                              cudaStream_t = nullptr) {
+  std::memset(dst, value, bytes);
   return cudaSuccess;
 }
 
@@ -419,6 +421,7 @@ RSC_CUDA_STUB_FN void __threadfence_system() {}
 RSC_CUDA_STUB_FN void __trap() {}
 RSC_CUDA_STUB_FN void __brkpt() {}
 RSC_CUDA_STUB_FN unsigned int __activemask() { return 0xffffffffu; }
+RSC_CUDA_STUB_FN unsigned int __lanemask_lt() { return 0u; }
 #if defined(RSC_CUDA_STUB_HOST) && defined(RSC_CUDA_STUB_EXECUTE)
 #define RSC_CUDA_STUB_FIBERS 1
 #endif

@@ -22,6 +22,7 @@
 #include "rsc/rl_host_env.h"
 #include "rsc/rl_obs_lower.h"
 #include "rsc/rl_reward_lower.h"
+#include "rsc/zone_build.h"
 
 namespace {
 
@@ -135,10 +136,20 @@ bool same_accum(const StepAccum& a, const StepAccum& b) {
   return true;
 }
 
+rsc::ArenaZones build_zones(const rsc::ArenaGeom& geom) {
+  auto zones = rsc::build_arena_zones(geom, rsc::car::Config{}, 2.f);
+  if (!zones) {
+    std::printf("setup failure: zone tables overflow their packing\n");
+    std::exit(2);
+  }
+  return std::move(*zones);
+}
+
 struct Fixture {
   rsc::ArenaGeom geom;
   rsc::Broadphase bp;
   rsc::ArenaGrid grid;
+  rsc::ArenaZones zones;
   rsc::pads::PadLayout layout;
   rsc::env::Shared shared;
   rsc::car::Config cfg;
@@ -148,15 +159,19 @@ struct Fixture {
       : geom(rsc::build_arena_geom(meshes)),
         bp(rsc::build_broadphase(meshes)),
         grid(rsc::build_arena_grid(geom)),
+        zones(build_zones(geom)),
         layout(rsc::pads::make_pad_layout()),
         cfg(rsc::car::Config{}) {
     shared.arena = geom.view();
     shared.arena.grid = grid.view();
+    shared.arena.zones = zones.view();
     shared.bp = bp.view();
     shared.layout = &layout;
     shared.cfg = cfg;
   }
 };
+
+constexpr int32_t kSimMaxTicks = 300;
 
 struct KernelRunner {
   int32_t n = 0;
@@ -172,11 +187,9 @@ struct KernelRunner {
   std::vector<uint32_t> rl_words;
   std::vector<uint32_t> rl_terminal_words;
   std::vector<StepAccum> accum;
-  std::vector<int32_t> flags;
-  std::vector<int32_t> scan_offsets;
-  std::vector<int32_t> active;
-  std::vector<uint8_t> remaining;
-  std::vector<uint8_t> scan_temp;
+  std::vector<uint32_t> work;
+  std::vector<uint32_t> queues;
+  std::vector<uint32_t> counters;
   std::vector<float> controls;
   std::vector<float> rewards;
   std::vector<uint8_t> terminated;
@@ -234,12 +247,9 @@ struct KernelRunner {
     state = Arena1v1Soa{arena_words.data(), n};
     rl_state = RlStateSoa{rl_words.data(), n};
     rl_terminal_state = RlStateSoa{rl_terminal_words.data(), n};
-    flags.assign(n, 0);
-    scan_offsets.assign(n, 0);
-    active.assign(n, 0);
-    remaining.assign(n, 0);
-    const size_t temp_bytes = rsc::rl::rl_scan_workspace_bytes(n);
-    scan_temp.assign(temp_bytes > 0 ? temp_bytes : 1u, 0u);
+    work.assign(static_cast<size_t>(n) * rsc::rl::kWorkWords, 0u);
+    queues.assign(static_cast<size_t>(n) * rsc::rl::kQueueWords, 0u);
+    counters.assign(rsc::rl::rl_counter_words(kSimMaxTicks), 0u);
     controls.assign(static_cast<size_t>(n) * 2 * rsc::env::kControlWidth, 0.f);
     rewards.assign(static_cast<size_t>(n) * 2, 0.f);
     terminated.assign(n, 0);
@@ -247,12 +257,10 @@ struct KernelRunner {
     done.assign(n, 0);
     reset_mask.assign(n, 0);
     terminal_state.resize(n);
-    scratch.flags = flags.data();
-    scratch.offsets = scan_offsets.data();
-    scratch.active = active.data();
-    scratch.remaining = remaining.data();
-    scratch.scan_temp = scan_temp.data();
-    scratch.scan_temp_bytes = temp_bytes;
+    scratch.work = work.data();
+    scratch.queues = queues.data();
+    scratch.counters = counters.data();
+    scratch.max_ticks = kSimMaxTicks;
   }
 
   cudaError_t reset(uint32_t seed) {
@@ -712,6 +720,10 @@ void run_large_ticks(const Fixture& fx) {
   auto refs = make_refs(spec, fx, n);
   check(k.reset(0x5eed1234u) == cudaSuccess, "kernel reset");
   compare_reset(k, refs, 0x5eed1234u, -1, name);
+  check(rsc::rl::launch_rl_step(k.state, k.controls.data(), fx.shared,
+                                k.accum.data(), k.scratch, n, kSimMaxTicks + 1,
+                                nullptr) == cudaErrorInvalidValue,
+        "step beyond the counter buffer is rejected");
   const std::vector<int32_t> tick_values = {256, 257, 300};
   for (size_t t = 0; t < tick_values.size(); ++t) {
     const int32_t ticks = tick_values[t];
@@ -782,9 +794,6 @@ void run_decode_actions() {
   zeros = true;
   for (float v : out) zeros = zeros && v == 0.f;
   check(zeros, "decode zero rows produces zeros");
-  check(rsc::rl::rl_scan_workspace_bytes(0) == 0, "scan bytes zero count");
-  check(rsc::rl::rl_scan_workspace_bytes(-3) == 0, "scan bytes negative count");
-  check(rsc::rl::rl_scan_workspace_bytes(7) > 0, "scan bytes positive count");
 }
 
 void run_decode_actions_i64() {

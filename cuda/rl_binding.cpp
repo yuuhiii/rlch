@@ -1649,13 +1649,11 @@ class TrainStepper {
         {static_cast<int64_t>(rsc::env::soa::kRlStateWords), count_}, i32);
     accum_ = torch::zeros(
         {count_ * static_cast<int64_t>(sizeof(rsc::rl::StepAccum))}, u8);
-    flags_ = torch::zeros({count_}, i32);
-    offsets_ = torch::zeros({count_}, i32);
-    active_ = torch::zeros({count_}, i32);
-    remaining_ = torch::zeros({count_}, u8);
-    scan_bytes_ = rsc::rl::rl_scan_workspace_bytes(count32_);
-    scan_temp_ = torch::zeros(
-        {static_cast<int64_t>(scan_bytes_ > 0 ? scan_bytes_ : 1)}, u8);
+    work_ = torch::zeros({count_, int64_t{rsc::rl::kWorkWords}}, i32);
+    queues_ = torch::zeros({count_, int64_t{rsc::rl::kQueueWords}}, i32);
+    counters_ = torch::zeros({static_cast<int64_t>(rsc::rl::rl_counter_words(
+                                 rsc::rl::kMaxTicksPerStep))},
+                             i32);
     controls_ = torch::zeros({count_, 2, rsc::env::kControlWidth}, f32);
     rewards_ = torch::zeros({count_, 2}, f32);
     terminated_ = torch::zeros({count_}, u8);
@@ -1718,12 +1716,10 @@ class TrainStepper {
 
   rsc::rl::RlStepScratch scratch_view() {
     rsc::rl::RlStepScratch s;
-    s.flags = flags_.data_ptr<int32_t>();
-    s.offsets = offsets_.data_ptr<int32_t>();
-    s.active = active_.data_ptr<int32_t>();
-    s.remaining = remaining_.data_ptr<uint8_t>();
-    s.scan_temp = scan_temp_.data_ptr<uint8_t>();
-    s.scan_temp_bytes = scan_bytes_;
+    s.work = reinterpret_cast<uint32_t*>(work_.data_ptr<int32_t>());
+    s.queues = reinterpret_cast<uint32_t*>(queues_.data_ptr<int32_t>());
+    s.counters = reinterpret_cast<uint32_t*>(counters_.data_ptr<int32_t>());
+    s.max_ticks = rsc::rl::kMaxTicksPerStep;
     return s;
   }
 
@@ -1920,7 +1916,7 @@ class TrainStepper {
   rsc::obs::ObsSectionList obs_sections_;
   torch::Tensor obs_outputs_dev_, obs_offsets_dev_;
   torch::Tensor state_, rl_state_, rl_state_terminal_;
-  torch::Tensor accum_, flags_, offsets_, active_, remaining_, scan_temp_;
+  torch::Tensor accum_, work_, queues_, counters_;
   torch::Tensor controls_, indices_, indices_i64_, action_table_, rewards_;
   torch::Tensor terminated_, truncated_, done_;
   torch::Tensor reset_mask_, stats_, terminal_state_;
