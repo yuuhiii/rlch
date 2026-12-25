@@ -6,6 +6,7 @@
 #include "rsc/ball_step.h"
 #include "rsc/car_car.h"
 #include "rsc/car_drive.h"
+#include "rsc/car_gather.h"
 #include "rsc/car_mesh.h"
 #include "rsc/car_world.h"
 #include "rsc/hd.h"
@@ -436,13 +437,14 @@ RSC_HD inline void step_match(ball::BallState &b, car::State cars[MaxC],
     world::CarContacts wl[MaxC];
     Vec3 clo[MaxC];
     Vec3 chi[MaxC];
+    world::gather_cars_world<MaxC>(cars, num_cars, cfg, arena, bp, wl, clo,
+                                   chi);
     bool need_coupled = false;
     for (int32_t k = 0; k < num_cars; ++k) {
       if (cars[k].is_demoed)
         continue;
       hc[k] = sphere_vs_car(b.pos, cars[k], cfg);
       ev.touch[k] = hc[k].valid;
-      world::gather_car_world(cars[k], cfg, arena, bp, wl[k], &clo[k], &chi[k]);
       if (hc[k].valid)
         need_coupled = true;
     }
